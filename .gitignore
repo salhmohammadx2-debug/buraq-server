@@ -1,0 +1,7 @@
+node_modules/
+.env
+buraq.config.json
+data/*.db
+data/*.db-journal
+*.log
+.DS_Store
