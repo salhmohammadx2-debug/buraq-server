@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: buraq-server
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      # Pilot mode for the trial: admin endpoints stay in the scaffold's
+      # permissive pilot mode. Before any real use, set ADMIN_TOKEN and
+      # REQUIRE_AUTH=true in the Render dashboard (never in this file).
+      - key: ALLOW_DEV_OTP
+        value: "true"
