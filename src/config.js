@@ -45,6 +45,12 @@ export const config = {
   adminToken: process.env.ADMIN_TOKEN || fileCfg.adminToken || '',
   requireAuth: bool(process.env.REQUIRE_AUTH ?? fileCfg.requireAuth, false),
   allowDevOtp: bool(process.env.ALLOW_DEV_OTP ?? fileCfg.allowDevOtp, true),
+  // Dispatch timing (ms). Offer timeout: how long one driver has to answer
+  // before the offer passes to the next. Location freshness: a driver whose
+  // last GPS update is older than this is invisible to availability/dispatch.
+  offerTimeoutMs: Number(process.env.OFFER_TIMEOUT_MS || fileCfg.offerTimeoutMs || 30000),
+  offerSweepMs: Number(process.env.OFFER_SWEEP_MS || fileCfg.offerSweepMs || 1000),
+  locationFreshMs: Number(process.env.LOCATION_FRESH_MS || fileCfg.locationFreshMs || 120000),
   root: ROOT,
 };
 

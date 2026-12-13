@@ -1,8 +1,11 @@
 // One-time seeding: runs on first start when tables are empty.
 // Safe to run on every start — inserts only when empty.
+// Seeds ONLY regions + vehicle types/fares config. No drivers and no feed
+// posts are ever seeded: drivers exist only by real captain registration,
+// feed posts only when the admin publishes them.
 import { randomUUID } from 'node:crypto';
 import { row, run } from './db.js';
-import { GOVERNORATES, VEHICLE_TYPES, DEMO_DRIVERS, FEED_SEED } from './seed-data.js';
+import { GOVERNORATES, VEHICLE_TYPES } from './seed-data.js';
 
 export function seedIfEmpty() {
   if (!row('SELECT COUNT(*) AS c FROM regions').c) {
@@ -34,19 +37,7 @@ export function seedIfEmpty() {
     }
   }
 
-  if (!row('SELECT COUNT(*) AS c FROM drivers').c) {
-    const qus = row("SELECT id FROM regions WHERE kind='markaz' AND name_ar='قوص'");
-    for (const d of DEMO_DRIVERS) {
-      run('INSERT INTO drivers (id, name, verified, rating, trips_count, vehicle_type_key, vehicle_model, plate, region_id, lat, lng, online, is_demo) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-        randomUUID(), d.name, d.verified, d.rating, d.trips_count, d.vehicle_type_key, d.vehicle_model, d.plate, qus?.id || null, d.lat, d.lng, 1, 1);
-    }
-  }
 
-  if (!row('SELECT COUNT(*) AS c FROM feed_posts').c) {
-    for (const p of FEED_SEED) {
-      run('INSERT INTO feed_posts (id, kind, title, body) VALUES (?,?,?,?)', randomUUID(), p.kind, p.title, p.body);
-    }
-  }
 
   if (!row("SELECT * FROM admin_settings WHERE key='fares_source'")) {
     run("INSERT INTO admin_settings (key, value) VALUES ('fares_source','placeholder — real fares are set by the admin app later')");

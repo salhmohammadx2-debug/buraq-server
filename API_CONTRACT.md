@@ -1,21 +1,32 @@
-# Buraq API Contract — v1 (pilot)
+# Buraq API Contract — v1 (real drivers, no demo data)
 
 Base URL: one configurable address, e.g. `http://localhost:3000` on the pilot PC.
 It is the ONLY address the apps talk to. Moving the server (PC → free cloud → VPS)
 means changing this one address — no app rebuild.
 
 - All requests/responses are JSON. Errors: `{ "error": "<code>" }` with an HTTP status.
-- Auth: `Authorization: Bearer <token>`. Tokens are issued by `/auth/register` and
-  `/auth/otp/verify`. Admin endpoints ALWAYS need an admin token. While
-  `REQUIRE_AUTH=false` (local pilot default), non-admin requests without a token
-  are allowed and logged as demo identity. TODO before public launch: require
-  auth everywhere, short-lived signed tokens, rate limits.
+- Auth: `Authorization: Bearer <token>`. Rider tokens are issued by
+  `/auth/register` and `/auth/otp/verify`; driver tokens by
+  `/drivers/register`. Admin endpoints ALWAYS need an admin token, and driver
+  self-service (online/location/offer-respond) ALWAYS needs that driver's own
+  token. While `REQUIRE_AUTH=false` (local pilot default), other requests
+  without a token are allowed and logged as anonymous pilot identity. TODO
+  before public launch: require auth everywhere, short-lived signed tokens,
+  rate limits.
 - Privacy rule (enforced server-side): driver phone numbers are NEVER returned
   to riders. Chat is in-app only. No WhatsApp with drivers.
 - Money rule: cash only. There is no wallet and no electronic payment endpoint.
 - Fares: `fare_source: "placeholder"` until the admin app sets real numbers.
   The meter is a floor: `fare = flag_fall + per_km × distance_km`.
-- Dispatch rule: sequential, nearest driver first, one driver at a time, never broadcast.
+- Dispatch rule: sequential, nearest driver first, one driver at a time, never
+  broadcast. Only REAL registered drivers who are active (not suspended),
+  online, and have a fresh GPS fix (≤2 min) are ever offered work or counted
+  in availability. Each offer expires after 30s (`OFFER_TIMEOUT_MS`) and
+  passes to the next driver; when nobody remains the trip is `no_driver`.
+- No demo data: the seed creates only regions + vehicle types/fares. Drivers
+  exist only by captain registration; feed posts only from the admin. A boot
+  migration removes the old seeded demo drivers/feed posts from existing
+  databases exactly once (exact-match, real records untouched).
 - A trip ends only by rider cancel or completion. Closing the app never ends it
   (the app restores its local state; the server keeps the trip row).
 
@@ -26,7 +37,7 @@ means changing this one address — no app rebuild.
 | `id` | UUID string |
 | `region_id` | `gov:<slug>` for governorates, `markaz:<gov>:<n>` for markazes |
 | `kind` (trips) | `ride` \| `shipping` \| `order` \| `shared` |
-| `status` (trips) | `requested` → `offered` → `accepted` → `en_route` → `arrived` → `boarded` → `completed` \| `cancelled` |
+| `status` (trips) | `requested` → `offered` → `accepted` → `en_route` → `arrived` → `boarded` → `completed` \| `cancelled` \| `no_driver` (nobody available/accepted; rider may `retry-offer`) |
 | `section` (vehicle types) | `ride` \| `shipping` \| `shared` |
 | Timestamps | ISO 8601 UTC |
 
@@ -55,17 +66,58 @@ means changing this one address — no app rebuild.
 ### `GET /api/v1/fares?region_id=&distance_km=`
 → `{ region_id, distance_km, fares: [VehicleType & { fare }] }` — `fare` is `null` when no distance is given.
 
-## Drivers (demo until real drivers onboard)
+## Drivers (real registered captains only)
+
+`DriverPublic` (rider-facing) = `{ id, name, verified (0|1 badge), rating,
+trips_count, vehicle_type_key, vehicle_model, plate, region_id, lat, lng,
+online (0|1), tier ("verified"|"unverified"), status ("active"|"suspended"),
+location_updated_at, created_at, updated_at }` — NO phone, NO documents, ever.
+The captain's own view (`DriverSelf`, registration/online responses) adds his
+own `phone` and `documents` (metadata object). The admin view adds
+`completed_trips`.
+
+### `POST /api/v1/drivers/register` (alias `POST /drivers/register`)
+Body: `{ name, phone, vehicle_type, tier: "verified"|"unverified",
+documents?: {…metadata}, region_id?, vehicle_model?, plate? }`
+(`vehicle_type_key` also accepted for `vehicle_type`.)
+- Phone is normalised (Arabic-Indic digits, spaces, `+20`/`0020` accepted)
+  and must be an Egyptian mobile `01[0125]xxxxxxxx`, else `400 invalid_phone`.
+  Unknown type → `400 bad_vehicle_type`; bad tier → `400 bad_tier`.
+- New captain → `201 { driver: DriverSelf, token, existing: false }`.
+  `verified` badge starts `0` whatever the tier — only admin approval grants
+  it. The captain may go online and receive offers immediately.
+- Same phone + same vehicle type again → re-login, NO duplicate row:
+  `200 { driver, token, existing: true }` (name/documents refreshed, tier
+  only ever upgraded, badge/status/trips preserved).
+
+### `POST /api/v1/drivers/:id/online` (alias `POST /drivers/:id/online`)
+### `PUT /api/v1/drivers/:id/location`
+Header: `Authorization: Bearer <driver token>` (or admin token) — required.
+Body: `{ online?: bool, lat?, lng? }` → `{ driver: DriverSelf }`.
+Going online needs coordinates (in this call or already stored), else
+`400 location_required`. Suspended driver going online →
+`403 driver_suspended`. No/wrong token → `403 driver_token_required`.
+Location updates stamp `location_updated_at`; a fix older than 2 minutes
+makes the driver invisible to availability and dispatch.
 
 ### `GET /api/v1/drivers?region_id=&vehicle_type_key=&online=1`
-→ `{ drivers: [DriverPublic] }` — `DriverPublic` has NO phone field, ever.
+→ `{ drivers: [DriverPublic] }` — real, active drivers only; `online=1`
+additionally requires a fresh GPS fix.
 
 ### `POST /api/v1/drivers` — admin only
-Body: `{ name, phone?, verified?, rating?, vehicle_type_key, vehicle_model?, plate?, region_id?, lat?, lng?, online?, is_demo? }`
-→ `201 { driver }`
+Body: `{ name, phone?, verified?, rating?, vehicle_type_key, vehicle_model?, plate?, region_id?, lat?, lng?, online?, tier?, status?, documents? }`
+→ `201 { driver }` (admin view).
 
-### `PUT /api/v1/drivers/:id/location`
-Body: `{ lat, lng, online? }` → `{ driver }` (also broadcast on WebSocket).
+## Availability
+
+### `GET /api/v1/availability?region_id=&lat=&lng=` (alias `GET /availability`)
+→ `{ region_id, availability: [{ type, vehicle_type_key, name_ar, section,
+online_count, nearest_eta_min, nearest_distance_km }] }` — one entry per
+active vehicle type. `online_count` counts only real, active, online drivers
+with GPS ≤2 min old in the region (a governorate id includes its markazes).
+`nearest_eta_min` is from the nearest such driver at a town speed per type
+(tuk-tuk/tricycle 25, motorcycle/quarter-truck/microbus 35, car/toyota
+40 km/h), minimum 1; `null` when nobody is available or no `lat/lng` given.
 
 ## Auth / registration (OTP STUBBED — no real SMS is sent)
 
@@ -93,8 +145,11 @@ Body:
 - `kind=shipping`: fare is `null` (price by agreement).
 - `voice_request=true`: the nearest driver auto-accepts at once; the driver
   determines the destination from the voice recording (see `set-destination`).
-→ `201 { trip, offer: { offered, driver? | reason } }` — the trip is immediately
-offered to the nearest online driver of that type in the region.
+→ `201 { trip, offer: { offered, driver?, offer_expires_at? | reason } }` — the
+trip is immediately offered to the nearest eligible real driver of that type
+in the region. If none is eligible (or all reject/time out) the trip status
+is `no_driver` with `offer: { offered: false, reason: "none_available" }`.
+Trip fields include `offered_at` and `offer_expires_at` (30s offer window).
 
 ### `GET /api/v1/trips/:id`
 → `{ trip, driver, offered_driver, confirmations: [] }`
@@ -103,14 +158,21 @@ offered to the nearest online driver of that type in the region.
 → `{ trips: [Trip] }` (history, latest 100).
 
 ### `POST /api/v1/trips/:id/offer/respond`
+Header: `Authorization: Bearer <driver token>` — required, must be the
+offered driver himself (else `403 driver_token_required`).
 Body: `{ driver_id, decision: "accept" | "reject" }`
 - `accept` → trip `accepted`, driver assigned.
 - `reject` → the offer passes to the NEXT nearest driver automatically.
+- No answer within 30s → the offer times out and passes on the same way
+  (persisted `offer_expires_at` + sweeper, so it survives restarts; a late
+  accept gets `409 no_pending_offer_for_driver`). Already-offered drivers
+  are excluded for the rest of that search cycle.
 → `{ trip, next_offer? }` or `409 { error: "no_pending_offer_for_driver" }`.
 
 ### `POST /api/v1/trips/:id/retry-offer`
-Re-runs the sequential offer (e.g. when no driver was available).
-→ `{ trip, offer }`
+From `no_driver`/`requested` only: starts a NEW search cycle (previously
+offered drivers may be offered again). While an offer is pending →
+`409 offer_pending`. → `{ trip, offer }`
 
 ### `POST /api/v1/trips/:id/progress`
 Body: `{ status: "en_route" | "arrived" | "boarded" | "completed" }`
@@ -184,6 +246,21 @@ Every notification the server WOULD send is recorded here (channel `stub`).
 ## Admin (remote config — the admin app controls the rider & captain apps)
 
 All endpoints require an admin token.
+
+### `GET /api/v1/admin/drivers` (alias `GET /admin/drivers`)
+→ `{ drivers: [DriverAdmin] }` — all real drivers incl. `phone` (admin-only),
+`tier`, `verified`, `status`, `online`, `trips_count`, `completed_trips`,
+`documents`. Suspended drivers are listed but excluded from dispatch.
+### `POST /api/v1/admin/drivers/:id/verify` (alias `/admin/drivers/:id/verify`)
+Grants the verified badge (`verified: 1`, tier `verified`). Body
+`{ verified: false }` removes the badge. → `{ driver }`
+### `POST /api/v1/admin/drivers/:id/suspend` (alias `/admin/drivers/:id/suspend`)
+`status: "suspended"`, forced offline, cannot go online or receive offers;
+a pending offer passes to the next driver. → `{ driver }`
+### `POST /api/v1/admin/drivers/:id/activate` (alias `/admin/drivers/:id/activate`)
+`status: "active"` (stays offline until the captain goes online). → `{ driver }`
+### `GET /api/v1/admin/riders` (alias `GET /admin/riders`)
+→ `{ riders: [{ id, name, phone, phone_verified, created_at, trips_count }] }`
 
 ### `GET /api/v1/admin/settings` → `{ settings: { key: value } }`
 ### `PUT /api/v1/admin/settings`
@@ -263,7 +340,8 @@ max 5 rapid retries, then it stays down and `status` reports
   only with `ALLOW_DEV_OTP=true` (local pilot). A real provider is required
   before any real registration.
 - **Push (FCM)**: `src/notify.js` logs only and records `notifications_log`.
-- **Drivers**: seeded demo drivers only. Real driver onboarding comes with the
-  captain app + verification flow.
+- **Drivers**: real registration only — no demo/seeded drivers exist. Phone
+  ownership is not yet verified by SMS (see OTP stub above); the verified
+  badge is an admin decision. Documents are metadata only (no file upload).
 - **Payments**: none. Cash only, by design.
 - **Fares**: placeholders until the admin app sets them.

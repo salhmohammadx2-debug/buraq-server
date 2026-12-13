@@ -46,10 +46,13 @@ export const VEHICLE_TYPES = [
   { key: 'toyota', name_ar: 'تويوتا', section: 'shared', flag_fall: 20, per_km: 15 },
 ];
 
-// Demo drivers around Qus center (25.9157, 32.7630). DEMO ONLY — no real drivers yet.
-// Phone numbers are NEVER exposed to riders (privacy by design); stored here
-// only so the future admin/dispatch side can reach drivers.
-export const DEMO_DRIVERS = [
+// LEGACY identifiers only — these demo drivers are NEVER seeded anymore.
+// The list is kept solely so the boot migration (src/migrate.js) can recognise
+// and delete the exact rows an old version seeded into an existing database.
+// A row is treated as seeded demo only when ALL of these match: is_demo=1,
+// phone IS NULL, and name + vehicle_type_key + plate exactly equal an entry
+// below. Real registered drivers (is_demo=0, phone set) can never match.
+export const LEGACY_DEMO_DRIVERS = [
   { name: 'أحمد محمود حسن', verified: 1, rating: 4.8, trips_count: 127, vehicle_type_key: 'tuk-tuk', vehicle_model: 'توك توك', plate: 'ق ن أ ٤١٢٧', lat: 25.9180, lng: 32.7600 },
   { name: 'محمد عبد الله', verified: 1, rating: 4.6, trips_count: 84, vehicle_type_key: 'tuk-tuk', vehicle_model: 'توك توك', plate: 'ق ن أ ٥٣٠١', lat: 25.9120, lng: 32.7680 },
   { name: 'خالد سيد علي', verified: 0, rating: 4.2, trips_count: 31, vehicle_type_key: 'motorcycle', vehicle_model: 'موتوسيكل', plate: 'ق ن ب ٧٧٤٥', lat: 25.9210, lng: 32.7550 },
@@ -57,7 +60,10 @@ export const DEMO_DRIVERS = [
   { name: 'سيد رمضان', verified: 0, rating: 4.4, trips_count: 52, vehicle_type_key: 'tricycle', vehicle_model: 'تروسيكل', plate: 'ق ن د ٣٣٨٨', lat: 25.9160, lng: 32.7520 },
 ];
 
-export const FEED_SEED = [
+// LEGACY identifiers only — never seeded anymore. Kept so the boot migration
+// can delete the exact seeded posts (kind + title + body exact match) from
+// existing databases. Real admin posts are untouched.
+export const LEGACY_FEED_POSTS = [
   { kind: 'found_item', title: 'محفظة بني وُجدت في توك توك', body: 'وُجدت محفظة بني في توك توك بعد مشوار في قوص. صاحبها يتواصل مع الإدارة مع الدليل.' },
   { kind: 'news', title: 'أهلًا بكم في بُراق — قوص أولًا', body: 'بدأنا التجربة في مركز قوص بمحافظة قنا. الدفع كاش فقط، والأسعار بالعدّاد أرضية لا يُنزَل عنها.' },
 ];

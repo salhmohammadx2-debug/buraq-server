@@ -1,10 +1,12 @@
 // Token auth for the pilot backend.
 // Scheme: Authorization: Bearer <token>. Tokens are random strings stored
 // in auth_tokens with a role (rider/driver/admin) and subject id.
-// TODO (before any public launch): replace demo tokens with short-lived
+// TODO (before any public launch): replace pilot tokens with short-lived
 // signed tokens, rate-limit auth endpoints, and enforce REQUIRE_AUTH=true.
 // While requireAuth=false (local pilot default), requests without a token
-// are allowed and treated as a demo identity — logged, never silent.
+// are allowed and treated as an anonymous pilot identity — logged, never silent.
+// Driver endpoints (online/location/offer-respond) and admin endpoints
+// ALWAYS require their real token, even in pilot mode.
 import { randomUUID } from 'node:crypto';
 import { row, run } from './db.js';
 import { config } from './config.js';
@@ -35,7 +37,7 @@ export function authenticate(req) {
     return null; // bad token
   }
   if (config.requireAuth) return null;
-  return { role: 'demo', subjectId: 'demo', via: 'permissive-pilot' };
+  return { role: 'anonymous', subjectId: 'anonymous', via: 'permissive-pilot' };
 }
 
 export function requireRole(auth, ...roles) {

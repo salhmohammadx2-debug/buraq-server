@@ -10,9 +10,9 @@
   "name": "buraq-server",
   "scripts": {
     "start": "node src/server.js",
-    "test": "node test/e2e.js && node test/supervisor.js",
+    "test": "node test/e2e.js && node test/migration.js && node test/supervisor.js",
     "supervisor": "node src/supervisor.js"
   },
   "type": "module",
-  "version": "0.1.0"
+  "version": "0.2.0"
 }

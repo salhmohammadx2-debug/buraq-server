@@ -1,4 +1,4 @@
-// Buraq backend server — pilot version.
+// Buraq backend server — real-driver version (no demo data anywhere).
 // Plain Node.js HTTP + WebSocket, SQLite storage. No build step.
 // Runs identically on a local PC, a free cloud VM, or a VPS (config only).
 //
@@ -8,19 +8,27 @@
 //  - Privacy: driver phone numbers are NEVER sent to riders.
 //  - Cash only: no wallet, no electronic payment anywhere.
 //  - A trip ends only by rider cancel (or completion); closing the app never ends it.
+//  - Drivers exist only by real captain registration. No seeded/demo drivers,
+//    no seeded feed posts (old seeded rows are removed by src/migrate.js).
+//  - Dispatch offers only to real, active (not suspended), online drivers
+//    whose GPS location is fresh (<= LOCATION_FRESH_MS, default 2 min).
+//    Each offer expires after OFFER_TIMEOUT_MS (default 30s) and passes to
+//    the next driver; when nobody is left the trip is honestly 'no_driver'.
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { WebSocketServer } from 'ws';
 import { config } from './config.js';
 import { db, row, all, run, nowIso } from './db.js';
 import { seedIfEmpty, qusRegionId } from './seed.js';
+import { runDemoCleanup } from './migrate.js';
 import { authenticate, requireRole, ensureAdminToken, issueToken } from './auth.js';
 import { requestOtp, verifyOtp } from './otp.js';
 import { sendPush, notifyTripEvent } from './notify.js';
 
 seedIfEmpty();
+runDemoCleanup(); // remove old seeded demo drivers/feed from existing DBs (once, exact-match)
 const ADMIN_TOKEN = ensureAdminToken();
-const VERSION = '0.1.0-pilot';
+const VERSION = '0.2.0-real-drivers';
 
 // ---------- helpers ----------
 function send(res, status, obj) {
@@ -46,8 +54,62 @@ function haversineKm(aLat, aLng, bLat, bLng) {
 }
 function publicDriver(d) {
   if (!d) return null;
-  const { phone, ...rest } = d; // phone NEVER leaves the server toward riders
-  return rest;
+  // Rider-facing view: phone and documents NEVER leave the server toward riders.
+  const { phone, documents_meta, is_demo, ...rest } = d;
+  return { ...rest, verified: d.verified ? 1 : 0, online: d.online ? 1 : 0 };
+}
+function selfDriver(d) {
+  // The captain's own view (registration / online responses): includes his
+  // own phone and submitted-documents metadata.
+  if (!d) return null;
+  const { documents_meta, is_demo, ...rest } = d;
+  let documents = {};
+  try { documents = JSON.parse(documents_meta || '{}'); } catch { documents = {}; }
+  return { ...rest, documents };
+}
+function adminDriver(d) {
+  if (!d) return null;
+  const completed = row("SELECT COUNT(*) AS c FROM trips WHERE driver_id=? AND status='completed'", d.id).c;
+  return { ...selfDriver(d), completed_trips: completed };
+}
+// Egyptian mobile: accept Arabic-Indic digits, spaces/dashes, +20 / 0020 / 20
+// prefixes. Normalised form is the local 01xxxxxxxxx (11 digits).
+function normalizeEgyptianPhone(raw) {
+  if (raw === undefined || raw === null) return null;
+  let v = String(raw).replace(/[٠-٩]/g, (c) => '٠١٢٣٤٥٦٧٨٩'.indexOf(c))
+    .replace(/[۰-۹]/g, (c) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(c))
+    .replace(/[\s\-()]/g, '');
+  if (v.startsWith('+20')) v = '0' + v.slice(3);
+  else if (v.startsWith('0020')) v = '0' + v.slice(4);
+  else if (/^20\d{10}$/.test(v)) v = '0' + v.slice(2);
+  return /^01[0125]\d{8}$/.test(v) ? v : null;
+}
+// Region scope: a markaz matches itself; a governorate matches itself plus
+// all its markazes (drivers/trips carry markaz ids in the pilot).
+function regionScopeIds(regionId) {
+  if (!regionId) return null; // no filtering
+  const ids = [regionId];
+  for (const r of all('SELECT id FROM regions WHERE parent_id=?', regionId)) ids.push(r.id);
+  return ids;
+}
+function locationFresh(d, now = Date.now()) {
+  if (!d || d.lat == null || d.lng == null || !d.location_updated_at) return false;
+  return now - new Date(d.location_updated_at).getTime() <= config.locationFreshMs;
+}
+// A driver who may be offered work / counted in availability right now:
+// real (never demo), not suspended, online, fresh GPS, in region scope.
+function eligibleDrivers({ vehicleTypeKey = null, regionId = null } = {}) {
+  let sql = "SELECT * FROM drivers WHERE is_demo=0 AND status='active' AND online=1 AND lat IS NOT NULL AND lng IS NOT NULL";
+  const params = [];
+  if (vehicleTypeKey) { sql += ' AND vehicle_type_key=?'; params.push(vehicleTypeKey); }
+  const scope = regionScopeIds(regionId);
+  if (scope) { sql += ` AND region_id IN (${scope.map(() => '?').join(',')})`; params.push(...scope); }
+  const now = Date.now();
+  return all(sql, ...params).filter((d) => locationFresh(d, now));
+}
+function validCoords(lat, lng) {
+  return Number.isFinite(Number(lat)) && Number.isFinite(Number(lng)) &&
+    Math.abs(Number(lat)) <= 90 && Math.abs(Number(lng)) <= 180;
 }
 function publicTrip(t) {
   if (!t) return null;
@@ -82,18 +144,21 @@ function broadcastTrip(trip) {
 function getTrip(id) { return row('SELECT * FROM trips WHERE id=?', id); }
 
 // ---------- sequential dispatch ----------
+// One driver at a time, nearest first. Already-offered drivers are excluded
+// for the whole search cycle (reject and timeout both move to the next).
+// When no eligible driver remains the trip ends honestly as 'no_driver'
+// (the rider may retry-offer, which starts a fresh search cycle).
 function offerNextDriver(trip) {
   const offered = JSON.parse(trip.offered_driver_ids || '[]');
-  const drivers = all(
-    `SELECT * FROM drivers WHERE online=1 AND vehicle_type_key=? AND region_id=? AND lat IS NOT NULL`,
-    trip.vehicle_type_key, trip.region_id);
+  const drivers = eligibleDrivers({ vehicleTypeKey: trip.vehicle_type_key, regionId: trip.region_id });
   const ranked = drivers
     .filter((d) => !offered.includes(d.id))
     .map((d) => ({ d, dist: haversineKm(trip.from_lat, trip.from_lng, d.lat, d.lng) }))
     .sort((a, b) => a.dist - b.dist);
   if (!ranked.length) {
-    run('UPDATE trips SET status=?, offer_status=?, current_offer_driver_id=NULL, updated_at=? WHERE id=?',
-      'requested', 'none_available', nowIso(), trip.id);
+    run(`UPDATE trips SET status='no_driver', offer_status='none_available',
+           current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`,
+      nowIso(), trip.id);
     const t = getTrip(trip.id);
     broadcastTrip(t);
     notifyTripEvent(t, 'لا يوجد سواق متاح', 'لا يوجد سواق متاح من هذا النوع الآن. حاول مرة أخرى.');
@@ -101,14 +166,35 @@ function offerNextDriver(trip) {
   }
   const next = ranked[0].d;
   offered.push(next.id);
+  const offeredAt = new Date();
+  const expiresAt = new Date(offeredAt.getTime() + config.offerTimeoutMs);
   run(`UPDATE trips SET status='offered', offer_status='pending', current_offer_driver_id=?,
-      offered_driver_ids=?, driver_id=NULL, updated_at=? WHERE id=?`,
-    next.id, JSON.stringify(offered), nowIso(), trip.id);
+      offered_driver_ids=?, driver_id=NULL, offered_at=?, offer_expires_at=?, updated_at=? WHERE id=?`,
+    next.id, JSON.stringify(offered), offeredAt.toISOString(), expiresAt.toISOString(), nowIso(), trip.id);
   const t = getTrip(trip.id);
   broadcastTrip(t);
   emitToTrip(trip.id, { type: 'trip.offered', trip: publicTrip(t), driver: publicDriver(next), distance_km: +ranked[0].dist.toFixed(2) });
   sendPush({ subjectRole: 'driver', subjectId: next.id, tripId: trip.id, title: 'طلب جديد', body: `طلب ${trip.kind} في منطقتك` });
-  return { offered: true, driver: publicDriver(next) };
+  return { offered: true, driver: publicDriver(next), offer_expires_at: expiresAt.toISOString() };
+}
+
+// Offer expiry: a driver who does not answer within OFFER_TIMEOUT_MS loses
+// the offer to the next driver. Driven by the persisted offer_expires_at
+// timestamp (periodic sweeper + lazy check on read/respond), so it survives
+// server restarts — an offer that expired while the server was down is
+// advanced on the first sweep after boot.
+function expireOfferIfNeeded(trip) {
+  if (!trip || trip.status !== 'offered' || !trip.offer_expires_at) return trip;
+  if (new Date(trip.offer_expires_at).getTime() > Date.now()) return trip;
+  run("UPDATE trips SET offer_status='timeout', updated_at=? WHERE id=?", nowIso(), trip.id);
+  offerNextDriver(getTrip(trip.id));
+  return getTrip(trip.id);
+}
+function sweepExpiredOffers() {
+  const stale = all("SELECT * FROM trips WHERE status='offered' AND offer_expires_at IS NOT NULL AND offer_expires_at <= ?",
+    new Date().toISOString());
+  for (const t of stale) expireOfferIfNeeded(t);
+  return stale.length;
 }
 
 // ---------- routes ----------
@@ -134,7 +220,7 @@ function matchRoute(method, path) {
 route('GET', '/health', () => ({ ok: true, version: VERSION, service: 'buraq-server',
   regions: row('SELECT COUNT(*) AS c FROM regions').c, db: 'sqlite', realtime: 'websocket' }));
 route('GET', '/version', () => ({ version: VERSION, api: 'v1', pilot: true,
-  note: 'Pilot backend. SMS/push/real dispatch are stubs until providers exist.' }));
+  note: 'Real drivers only (registration). SMS/push are stubs until providers exist.' }));
 
 // Regions
 route('GET', '/api/v1/regions', (req) => {
@@ -175,32 +261,150 @@ route('GET', '/api/v1/fares', (req) => {
   return { region_id: regionId, distance_km: distanceKm, fares };
 });
 
-// Drivers (public view never includes phone numbers)
+// Drivers (public view never includes phone numbers or documents)
 route('GET', '/api/v1/drivers', (req) => {
   const { region_id, vehicle_type_key, online } = req.query;
-  let sql = 'SELECT * FROM drivers WHERE 1=1', p = [];
-  if (region_id) { sql += ' AND region_id=?'; p.push(region_id); }
+  let sql = "SELECT * FROM drivers WHERE is_demo=0 AND status='active'", p = [];
+  const scope = regionScopeIds(region_id || null);
+  if (scope) { sql += ` AND region_id IN (${scope.map(() => '?').join(',')})`; p.push(...scope); }
   if (vehicle_type_key) { sql += ' AND vehicle_type_key=?'; p.push(vehicle_type_key); }
   if (online === '1') { sql += ' AND online=1'; }
-  return { drivers: all(sql, ...p).map(publicDriver) };
+  let drivers = all(sql, ...p);
+  // "Online" honestly means online AND fresh GPS (same rule as dispatch).
+  if (online === '1') drivers = drivers.filter((d) => locationFresh(d));
+  return { drivers: drivers.map(publicDriver) };
 });
 route('POST', '/api/v1/drivers', (req, params, body, auth) => {
   if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
   const id = randomUUID();
-  run('INSERT INTO drivers (id, name, phone, verified, rating, trips_count, vehicle_type_key, vehicle_model, plate, region_id, lat, lng, online, is_demo) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-    id, body.name, body.phone || null, body.verified ? 1 : 0, body.rating || 5, 0,
-    body.vehicle_type_key, body.vehicle_model || '', body.plate || '', body.region_id || null,
-    body.lat ?? null, body.lng ?? null, body.online ? 1 : 0, body.is_demo === false ? 0 : 1);
-  return { status: 201, driver: publicDriver(row('SELECT * FROM drivers WHERE id=?', id)) };
+  const phone = body.phone ? normalizeEgyptianPhone(body.phone) : null;
+  if (body.phone && !phone) return { status: 400, error: 'invalid_phone' };
+  run(`INSERT INTO drivers (id, name, phone, verified, rating, trips_count, vehicle_type_key, vehicle_model, plate,
+       region_id, lat, lng, online, is_demo, tier, status, documents_meta, location_updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    id, body.name, phone, body.verified ? 1 : 0, body.rating || 5, 0,
+    body.vehicle_type_key, body.vehicle_model || '', body.plate || '', body.region_id || qusRegionId(),
+    body.lat ?? null, body.lng ?? null, body.online ? 1 : 0, 0,
+    body.tier === 'verified' ? 'verified' : 'unverified',
+    body.status === 'suspended' ? 'suspended' : 'active',
+    JSON.stringify(body.documents || body.documents_meta || {}),
+    body.lat != null && body.lng != null ? nowIso() : null);
+  return { status: 201, driver: adminDriver(row('SELECT * FROM drivers WHERE id=?', id)) };
 });
-route('PUT', '/api/v1/drivers/:id/location', (req, params, body) => {
-  const d = row('SELECT * FROM drivers WHERE id=?', params.id);
+
+// Captain registration (real driver). Duplicate phone+vehicle type is a
+// re-login of the same driver, never a second row. The verified BADGE
+// (verified=1) is granted only by admin approval, whatever tier was chosen;
+// a registered captain may go online and receive offers immediately.
+function registerDriver(req, params, body) {
+  const name = String(body.name || '').trim();
+  const phone = normalizeEgyptianPhone(body.phone);
+  const vehicleType = body.vehicle_type || body.vehicle_type_key;
+  const tier = body.tier === undefined ? 'unverified' : body.tier;
+  if (!name) return { status: 400, error: 'name_required' };
+  if (!phone) return { status: 400, error: 'invalid_phone' };
+  if (!vehicleType) return { status: 400, error: 'vehicle_type_required' };
+  if (!['verified', 'unverified'].includes(tier)) return { status: 400, error: 'bad_tier' };
+  if (!row('SELECT id FROM vehicle_types WHERE key=? AND active=1 LIMIT 1', vehicleType)) {
+    return { status: 400, error: 'bad_vehicle_type' };
+  }
+  const documents = body.documents || body.documents_meta || {};
+  if (typeof documents !== 'object' || Array.isArray(documents)) {
+    return { status: 400, error: 'documents_must_be_object' };
+  }
+  const regionId = body.region_id || qusRegionId();
+  if (body.region_id && !row('SELECT id FROM regions WHERE id=?', body.region_id)) {
+    return { status: 400, error: 'region_not_found' };
+  }
+  const existing = row('SELECT * FROM drivers WHERE phone=? AND vehicle_type_key=? AND is_demo=0', phone, vehicleType);
+  if (existing) {
+    // Re-login: refresh name/tier/documents, keep badge/status/trips as-is.
+    // Tier may be upgraded (unverified -> verified documents submitted);
+    // it is never silently downgraded, and the badge still needs the admin.
+    const newTier = existing.tier === 'verified' || tier === 'verified' ? 'verified' : 'unverified';
+    run('UPDATE drivers SET name=?, tier=?, documents_meta=?, vehicle_model=?, plate=?, region_id=?, updated_at=? WHERE id=?',
+      name, newTier,
+      JSON.stringify({ ...JSON.parse(existing.documents_meta || '{}'), ...documents }),
+      body.vehicle_model ?? existing.vehicle_model, body.plate ?? existing.plate,
+      body.region_id || existing.region_id, nowIso(), existing.id);
+    const driver = row('SELECT * FROM drivers WHERE id=?', existing.id);
+    return { status: 200, driver: selfDriver(driver), token: issueToken('driver', driver.id), existing: true };
+  }
+  const id = randomUUID();
+  run(`INSERT INTO drivers (id, name, phone, verified, rating, trips_count, vehicle_type_key, vehicle_model, plate,
+       region_id, lat, lng, online, is_demo, tier, status, documents_meta)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    id, name, phone, 0, 5.0, 0, vehicleType, body.vehicle_model || '', body.plate || '',
+    regionId, null, null, 0, 0, tier, 'active', JSON.stringify(documents));
+  const driver = row('SELECT * FROM drivers WHERE id=?', id);
+  return { status: 201, driver: selfDriver(driver), token: issueToken('driver', driver.id), existing: false };
+}
+route('POST', '/api/v1/drivers/register', registerDriver);
+route('POST', '/drivers/register', registerDriver);
+
+// Driver self-service (online / location). Requires the driver's own token
+// (Authorization: Bearer <token> from registration) or an admin token.
+function authorizeDriverSelf(auth, driverId) {
+  if (requireRole(auth, 'admin')) return true;
+  return auth && auth.role === 'driver' && auth.subjectId === driverId;
+}
+function updateDriverPresence(params, body, auth) {
+  const d = row('SELECT * FROM drivers WHERE id=? AND is_demo=0', params.id);
   if (!d) return { status: 404, error: 'driver_not_found' };
-  run('UPDATE drivers SET lat=?, lng=?, online=? WHERE id=?', body.lat, body.lng, body.online === undefined ? d.online : (body.online ? 1 : 0), d.id);
+  if (!authorizeDriverSelf(auth, d.id)) return { status: 403, error: 'driver_token_required' };
+  const wantOnline = body.online === undefined ? d.online === 1 : !!body.online;
+  if (wantOnline && d.status === 'suspended') return { status: 403, error: 'driver_suspended' };
+  const hasCoords = body.lat !== undefined && body.lng !== undefined && body.lat !== null && body.lng !== null;
+  if (hasCoords && !validCoords(body.lat, body.lng)) return { status: 400, error: 'invalid_coordinates' };
+  const lat = hasCoords ? Number(body.lat) : d.lat;
+  const lng = hasCoords ? Number(body.lng) : d.lng;
+  if (wantOnline && (lat == null || lng == null)) return { status: 400, error: 'location_required' };
+  run('UPDATE drivers SET lat=?, lng=?, online=?, location_updated_at=?, updated_at=? WHERE id=?',
+    lat, lng, wantOnline ? 1 : 0,
+    hasCoords ? nowIso() : d.location_updated_at, nowIso(), d.id);
   const updated = row('SELECT * FROM drivers WHERE id=?', d.id);
   emitToAdmins({ type: 'driver.location', driver: publicDriver(updated) });
-  return { driver: publicDriver(updated) };
-});
+  return { driver: selfDriver(updated) };
+}
+route('PUT', '/api/v1/drivers/:id/location', (req, params, body, auth) => updateDriverPresence(params, body, auth));
+route('POST', '/api/v1/drivers/:id/online', (req, params, body, auth) => updateDriverPresence(params, body, auth));
+route('POST', '/drivers/:id/online', (req, params, body, auth) => updateDriverPresence(params, body, auth));
+
+// Availability per vehicle type: only real, active, online drivers with a
+// fresh GPS fix (<=2 min). ETA from the nearest such driver at a sensible
+// town speed per type; null when nobody is available or no coords are given.
+const ETA_SPEED_KMH = { 'tuk-tuk': 25, motorcycle: 35, 'private-car': 40, tricycle: 25, 'quarter-truck': 35, microbus: 35, toyota: 40 };
+function availability(req) {
+  const regionId = req.query.region_id || qusRegionId();
+  const hasCoords = req.query.lat !== undefined && req.query.lng !== undefined;
+  if (hasCoords && !validCoords(req.query.lat, req.query.lng)) return { status: 400, error: 'invalid_coordinates' };
+  const lat = hasCoords ? Number(req.query.lat) : null;
+  const lng = hasCoords ? Number(req.query.lng) : null;
+  const typeRows = all('SELECT * FROM vehicle_types WHERE (region_id=? OR region_id IS NULL) AND active=1 ORDER BY section, key', regionId);
+  const byKey = new Map();
+  for (const r of typeRows) { if (!byKey.has(r.key) || r.region_id) byKey.set(r.key, r); }
+  const drivers = eligibleDrivers({ regionId });
+  const availabilityList = [...byKey.values()].map((vt) => {
+    const ofType = drivers.filter((d) => d.vehicle_type_key === vt.key);
+    let nearestKm = null;
+    if (hasCoords && ofType.length) {
+      nearestKm = Math.min(...ofType.map((d) => haversineKm(lat, lng, d.lat, d.lng)));
+    }
+    const speed = ETA_SPEED_KMH[vt.key] || 30;
+    return {
+      type: vt.key,
+      vehicle_type_key: vt.key,
+      name_ar: vt.name_ar,
+      section: vt.section,
+      online_count: ofType.length,
+      nearest_eta_min: nearestKm == null ? null : Math.max(1, Math.round(nearestKm / speed * 60)),
+      nearest_distance_km: nearestKm == null ? null : +nearestKm.toFixed(2),
+    };
+  });
+  return { region_id: regionId, availability: availabilityList };
+}
+route('GET', '/api/v1/availability', availability);
+route('GET', '/availability', availability);
 
 // Auth / registration (OTP stubbed — see src/otp.js)
 route('POST', '/api/v1/auth/register', (req, params, body) => {
@@ -250,7 +454,7 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
   const offered = offerNextDriver(trip);
   trip = getTrip(id);
   if (body.voice_request && offered.offered) {
-    run(`UPDATE trips SET status='accepted', offer_status='accepted', driver_id=?, updated_at=? WHERE id=?`,
+    run(`UPDATE trips SET status='accepted', offer_status='accepted', driver_id=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
       trip.current_offer_driver_id, nowIso(), id);
     trip = getTrip(id);
     notifyTripEvent(trip, 'السواق قبل طلبك الصوتي', 'السواق في الطريق إليك وسيحدد المكان من التسجيل.');
@@ -259,7 +463,7 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
   return { status: 201, trip: publicTrip(trip), offer: offered };
 });
 route('GET', '/api/v1/trips/:id', (req, params) => {
-  const t = getTrip(params.id);
+  const t = expireOfferIfNeeded(getTrip(params.id));
   if (!t) return { status: 404, error: 'trip_not_found' };
   const driver = t.driver_id ? publicDriver(row('SELECT * FROM drivers WHERE id=?', t.driver_id)) : null;
   const offeredDriver = t.current_offer_driver_id ? publicDriver(row('SELECT * FROM drivers WHERE id=?', t.current_offer_driver_id)) : null;
@@ -275,14 +479,24 @@ route('GET', '/api/v1/trips', (req) => {
   sql += ' ORDER BY created_at DESC LIMIT 100';
   return { trips: all(sql, ...p).map(publicTrip) };
 });
-route('POST', '/api/v1/trips/:id/offer/respond', (req, params, body) => {
-  const trip = getTrip(params.id);
+route('POST', '/api/v1/trips/:id/offer/respond', (req, params, body, auth) => {
+  const trip = expireOfferIfNeeded(getTrip(params.id));
   if (!trip) return { status: 404, error: 'trip_not_found' };
+  // Only the offered driver himself (his registration token) may respond.
+  if (!authorizeDriverSelf(auth, body.driver_id)) {
+    return { status: 403, error: 'driver_token_required' };
+  }
   if (trip.status !== 'offered' || trip.current_offer_driver_id !== body.driver_id) {
     return { status: 409, error: 'no_pending_offer_for_driver', trip: publicTrip(trip) };
   }
+  const driver = row('SELECT * FROM drivers WHERE id=?', body.driver_id);
+  if (!driver || driver.is_demo || driver.status === 'suspended') {
+    run("UPDATE trips SET offer_status='driver_unavailable', updated_at=? WHERE id=?", nowIso(), trip.id);
+    const next = offerNextDriver(getTrip(trip.id));
+    return { status: 409, error: 'driver_suspended', trip: publicTrip(getTrip(trip.id)), next_offer: next };
+  }
   if (body.decision === 'accept') {
-    run(`UPDATE trips SET status='accepted', offer_status='accepted', driver_id=?, updated_at=? WHERE id=?`,
+    run(`UPDATE trips SET status='accepted', offer_status='accepted', driver_id=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
       body.driver_id, nowIso(), trip.id);
     const t = getTrip(trip.id);
     notifyTripEvent(t, 'السواق قبل طلبك', 'السواق في الطريق إليك.');
@@ -298,19 +512,34 @@ route('POST', '/api/v1/trips/:id/offer/respond', (req, params, body) => {
   return { status: 400, error: 'decision_must_be_accept_or_reject' };
 });
 route('POST', '/api/v1/trips/:id/retry-offer', (req, params) => {
-  const trip = getTrip(params.id);
+  const trip = expireOfferIfNeeded(getTrip(params.id));
   if (!trip) return { status: 404, error: 'trip_not_found' };
-  if (!['requested', 'offered'].includes(trip.status)) return { status: 409, error: 'trip_not_offerable', trip: publicTrip(trip) };
-  const next = offerNextDriver(trip);
+  if (trip.status === 'offered') return { status: 409, error: 'offer_pending', trip: publicTrip(trip) };
+  if (!['requested', 'no_driver'].includes(trip.status)) {
+    return { status: 409, error: 'trip_not_offerable', trip: publicTrip(trip) };
+  }
+  // A retry is a NEW search cycle: previously offered drivers may be offered
+  // again (within one cycle they are always excluded).
+  run("UPDATE trips SET offered_driver_ids='[]', offer_status='', updated_at=? WHERE id=?", nowIso(), trip.id);
+  const next = offerNextDriver(getTrip(trip.id));
   return { trip: publicTrip(getTrip(trip.id)), offer: next };
 });
 const PROGRESS_ORDER = ['accepted', 'en_route', 'arrived', 'boarded', 'completed'];
-route('POST', '/api/v1/trips/:id/progress', (req, params, body) => {
+route('POST', '/api/v1/trips/:id/progress', (req, params, body, auth) => {
   const trip = getTrip(params.id);
   if (!trip) return { status: 404, error: 'trip_not_found' };
   if (!PROGRESS_ORDER.includes(body.status)) return { status: 400, error: 'bad_status' };
-  if (trip.status === 'cancelled' || trip.status === 'completed') return { status: 409, error: 'trip_ended', trip: publicTrip(trip) };
+  if (trip.status === 'cancelled' || trip.status === 'completed' || trip.status === 'no_driver') {
+    return { status: 409, error: 'trip_ended', trip: publicTrip(trip) };
+  }
+  // A driver token may only progress its own assigned trip.
+  if (auth && auth.role === 'driver' && trip.driver_id && auth.subjectId !== trip.driver_id) {
+    return { status: 403, error: 'not_your_trip' };
+  }
   run('UPDATE trips SET status=?, updated_at=? WHERE id=?', body.status, nowIso(), trip.id);
+  if (body.status === 'completed' && trip.driver_id) {
+    run('UPDATE drivers SET trips_count = trips_count + 1, updated_at=? WHERE id=?', nowIso(), trip.driver_id);
+  }
   const t = getTrip(trip.id);
   const titles = { en_route: 'السواق في الطريق إليك', arrived: 'السواق وصل', boarded: 'ركبت — المشوار بدأ', completed: 'تمت الرحلة بنجاح' };
   if (titles[body.status]) notifyTripEvent(t, titles[body.status], `مشوارك: ${titles[body.status]}`);
@@ -321,7 +550,7 @@ route('POST', '/api/v1/trips/:id/cancel', (req, params, body) => {
   const trip = getTrip(params.id);
   if (!trip) return { status: 404, error: 'trip_not_found' };
   if (trip.status === 'completed' || trip.status === 'cancelled') return { status: 409, error: 'trip_ended', trip: publicTrip(trip) };
-  run(`UPDATE trips SET status='cancelled', cancelled_by=?, updated_at=? WHERE id=?`, 'rider', nowIso(), trip.id);
+  run(`UPDATE trips SET status='cancelled', cancelled_by=?, current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`, 'rider', nowIso(), trip.id);
   const t = getTrip(trip.id);
   notifyTripEvent(t, 'تم إلغاء المشوار', 'ألغيت المشوار بنفسك.');
   broadcastTrip(t);
@@ -359,7 +588,7 @@ route('POST', '/api/v1/trips/:id/messages', (req, params, body, auth) => {
   if (!['text', 'voice', 'photo'].includes(body.kind)) return { status: 400, error: 'bad_kind' };
   const id = randomUUID();
   run('INSERT INTO trip_messages (id, trip_id, sender_role, sender_id, kind, body, media_meta) VALUES (?,?,?,?,?,?,?)',
-    id, trip.id, body.sender_role || auth.role, body.sender_id || auth.subjectId, body.kind, body.body || '', body.media_meta || '');
+    id, trip.id, body.sender_role || (['rider', 'driver', 'admin'].includes(auth.role) ? auth.role : 'rider'), body.sender_id || auth.subjectId, body.kind, body.body || '', body.media_meta || '');
   const m = row('SELECT * FROM trip_messages WHERE id=?', id);
   emitToTrip(trip.id, { type: 'chat.message', trip_id: trip.id, message: m });
   return { status: 201, message: m };
@@ -369,7 +598,7 @@ route('POST', '/api/v1/trips/:id/messages', (req, params, body, auth) => {
 const SEAT_CAPACITY = { microbus: 14, toyota: 11 };
 route('GET', '/api/v1/shared/vehicles', (req) => {
   const regionId = req.query.region_id || qusRegionId();
-  const vehicles = all('SELECT * FROM drivers WHERE region_id=? AND vehicle_type_key IN (?,?) AND online=1', regionId, 'microbus', 'toyota');
+  const vehicles = eligibleDrivers({ regionId }).filter((v) => ['microbus', 'toyota'].includes(v.vehicle_type_key));
   const out = vehicles.map((v) => {
     const booked = row(`SELECT COUNT(*) AS c FROM trips WHERE kind='shared' AND driver_id=? AND status IN ('requested','offered','accepted')`, v.id).c;
     const cap = SEAT_CAPACITY[v.vehicle_type_key] || 14;
@@ -472,6 +701,53 @@ route('GET', '/api/v1/notifications', (req) => {
 
 // Admin: remote config + regions + fares (admin token required)
 function adminOnly(auth) { return requireRole(auth, 'admin'); }
+
+// Admin: real drivers + riders (admin token only; phone is admin-only here,
+// it still never reaches rider-facing payloads).
+function adminListDrivers(req, params, body, auth) {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const drivers = all('SELECT * FROM drivers WHERE is_demo=0 ORDER BY created_at');
+  return { drivers: drivers.map(adminDriver) };
+}
+route('GET', '/api/v1/admin/drivers', adminListDrivers);
+route('GET', '/admin/drivers', adminListDrivers);
+function adminDriverAction(action) {
+  return (req, params, body, auth) => {
+    if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+    const d = row('SELECT * FROM drivers WHERE id=? AND is_demo=0', params.id);
+    if (!d) return { status: 404, error: 'driver_not_found' };
+    if (action === 'verify') {
+      const verified = body.verified === false ? 0 : 1;
+      run('UPDATE drivers SET verified=?, tier=?, updated_at=? WHERE id=?',
+        verified, verified ? 'verified' : d.tier, nowIso(), d.id);
+    } else if (action === 'suspend') {
+      run("UPDATE drivers SET status='suspended', online=0, updated_at=? WHERE id=?", nowIso(), d.id);
+      // A pending offer to a just-suspended driver passes to the next driver.
+      const pending = all("SELECT * FROM trips WHERE status='offered' AND current_offer_driver_id=?", d.id);
+      for (const t of pending) {
+        run("UPDATE trips SET offer_status='driver_suspended', updated_at=? WHERE id=?", nowIso(), t.id);
+        offerNextDriver(getTrip(t.id));
+      }
+    } else if (action === 'activate') {
+      run("UPDATE drivers SET status='active', updated_at=? WHERE id=?", nowIso(), d.id);
+    }
+    return { driver: adminDriver(row('SELECT * FROM drivers WHERE id=?', d.id)) };
+  };
+}
+for (const action of ['verify', 'suspend', 'activate']) {
+  route('POST', `/api/v1/admin/drivers/:id/${action}`, adminDriverAction(action));
+  route('POST', `/admin/drivers/:id/${action}`, adminDriverAction(action));
+}
+function adminListRiders(req, params, body, auth) {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const riders = all('SELECT * FROM riders ORDER BY created_at').map((r) => ({
+    ...r,
+    trips_count: row('SELECT COUNT(*) AS c FROM trips WHERE rider_id=?', r.id).c,
+  }));
+  return { riders };
+}
+route('GET', '/api/v1/admin/riders', adminListRiders);
+route('GET', '/admin/riders', adminListRiders);
 route('GET', '/api/v1/admin/settings', (req, params, body, auth) => {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
   const rows = all('SELECT * FROM admin_settings');
@@ -571,7 +847,11 @@ wss.on('connection', (ws, req) => {
     }
     if (msg.type === 'location' && msg.trip_id) {
       // Driver live location: stored on the driver row, broadcast to the trip room.
-      if (msg.driver_id) run('UPDATE drivers SET lat=?, lng=? WHERE id=?', msg.lat, msg.lng, msg.driver_id);
+      if (msg.driver_id && validCoords(msg.lat, msg.lng) && (role !== 'driver' || subjectId === msg.driver_id)) {
+        run(`UPDATE drivers SET lat=?, lng=?, location_updated_at=?, updated_at=?
+             WHERE id=? AND is_demo=0 AND status='active'`,
+          Number(msg.lat), Number(msg.lng), nowIso(), nowIso(), msg.driver_id);
+      }
       emitToTrip(msg.trip_id, { type: 'trip.location', trip_id: msg.trip_id, lat: msg.lat, lng: msg.lng, driver_id: msg.driver_id || null });
     }
     if (msg.type === 'chat' && msg.trip_id && msg.kind) {
@@ -589,10 +869,14 @@ wss.on('connection', (ws, req) => {
   ws.send(JSON.stringify({ type: 'connected', role, version: VERSION }));
 });
 
+// Offer-timeout sweeper (persisted timestamps => restart-safe).
+sweepExpiredOffers();
+setInterval(sweepExpiredOffers, config.offerSweepMs).unref();
+
 server.listen(config.port, config.host, () => {
   console.log(`[buraq] server ${VERSION} listening on http://${config.host}:${config.port}`);
   console.log(`[buraq] public base URL: ${config.publicBaseUrl}`);
   console.log(`[buraq] database: ${config.dbPath}`);
   console.log(`[buraq] auth required: ${config.requireAuth} | dev OTP: ${config.allowDevOtp}`);
-  console.log('[buraq] PILOT: demo drivers, placeholder fares, SMS/push stubbed. See README.md.');
+  console.log('[buraq] real drivers only (no demo data); placeholder fares until admin sets them; SMS/push stubbed. See README.md.');
 });

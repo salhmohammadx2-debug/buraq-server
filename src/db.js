@@ -51,8 +51,20 @@ CREATE TABLE IF NOT EXISTS drivers (
   region_id TEXT REFERENCES regions(id),
   lat REAL, lng REAL,
   online INTEGER NOT NULL DEFAULT 0,
-  is_demo INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  -- Legacy flag: 1 only on the old seeded demo rows (removed by the boot
+  -- migration in src/migrate.js). Real registered drivers are always 0.
+  is_demo INTEGER NOT NULL DEFAULT 0,
+  -- Registration tier the captain chose: 'verified' (documents submitted,
+  -- badge only after admin approval) or 'unverified'.
+  tier TEXT NOT NULL DEFAULT 'unverified' CHECK (tier IN ('verified','unverified')),
+  -- 'active' | 'suspended' (admin). Suspended drivers cannot go online
+  -- and never receive offers.
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended')),
+  -- JSON metadata about submitted documents (names/types only, no binaries).
+  documents_meta TEXT NOT NULL DEFAULT '{}',
+  location_updated_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS riders (
@@ -77,7 +89,7 @@ CREATE TABLE IF NOT EXISTS trips (
   region_id TEXT REFERENCES regions(id),
   vehicle_type_key TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'requested'
-    CHECK (status IN ('requested','offered','accepted','en_route','arrived','boarded','completed','cancelled')),
+    CHECK (status IN ('requested','offered','accepted','en_route','arrived','boarded','completed','cancelled','no_driver')),
   from_name TEXT DEFAULT '', from_lat REAL, from_lng REAL,
   to_name TEXT DEFAULT '', to_lat REAL, to_lng REAL,
   distance_km REAL, fare REAL,
@@ -87,6 +99,8 @@ CREATE TABLE IF NOT EXISTS trips (
   offered_driver_ids TEXT NOT NULL DEFAULT '[]',
   current_offer_driver_id TEXT REFERENCES drivers(id),
   offer_status TEXT DEFAULT '',
+  offered_at TEXT,
+  offer_expires_at TEXT,
   voice_request INTEGER NOT NULL DEFAULT 0,
   cancelled_by TEXT DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -188,6 +202,89 @@ CREATE TABLE IF NOT EXISTS notifications_log (
 `;
 
 db.exec(SCHEMA);
+
+// ---------- idempotent schema migrations (existing DBs, e.g. on the phone) ----------
+// Safe to run on every boot: each step checks before it changes anything.
+function tableColumns(table) {
+  return db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+}
+function addColumnIfMissing(table, column, ddl) {
+  if (!tableColumns(table).includes(column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+    console.log(`[migrate] added column ${table}.${column}`);
+  }
+}
+addColumnIfMissing('drivers', 'tier', "TEXT NOT NULL DEFAULT 'unverified'");
+addColumnIfMissing('drivers', 'status', "TEXT NOT NULL DEFAULT 'active'");
+addColumnIfMissing('drivers', 'documents_meta', "TEXT NOT NULL DEFAULT '{}'");
+addColumnIfMissing('drivers', 'location_updated_at', 'TEXT');
+// SQLite forbids non-constant defaults in ADD COLUMN: add plain, then backfill.
+addColumnIfMissing('drivers', 'updated_at', 'TEXT');
+db.exec("UPDATE drivers SET updated_at = COALESCE(updated_at, created_at, datetime('now'))");
+addColumnIfMissing('trips', 'offered_at', 'TEXT');
+addColumnIfMissing('trips', 'offer_expires_at', 'TEXT');
+
+// The trips.status CHECK constraint must allow 'no_driver'. SQLite cannot
+// alter a CHECK in place, so rebuild the table once when the old constraint
+// is found. Column intersection is copied, so no data is lost.
+{
+  const tripsSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='trips'").get()?.sql || '';
+  if (!tripsSql.includes("'no_driver'")) {
+    const oldCols = tableColumns('trips');
+    console.log('[migrate] rebuilding trips table to allow status=no_driver');
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      db.exec('BEGIN');
+      db.exec(`CREATE TABLE trips_new (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('ride','shipping','order','shared')),
+        rider_id TEXT REFERENCES riders(id),
+        region_id TEXT REFERENCES regions(id),
+        vehicle_type_key TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'requested'
+          CHECK (status IN ('requested','offered','accepted','en_route','arrived','boarded','completed','cancelled','no_driver')),
+        from_name TEXT DEFAULT '', from_lat REAL, from_lng REAL,
+        to_name TEXT DEFAULT '', to_lat REAL, to_lng REAL,
+        distance_km REAL, fare REAL,
+        weight_kg REAL,
+        cargo_description TEXT DEFAULT '',
+        driver_id TEXT REFERENCES drivers(id),
+        offered_driver_ids TEXT NOT NULL DEFAULT '[]',
+        current_offer_driver_id TEXT REFERENCES drivers(id),
+        offer_status TEXT DEFAULT '',
+        offered_at TEXT,
+        offer_expires_at TEXT,
+        voice_request INTEGER NOT NULL DEFAULT 0,
+        cancelled_by TEXT DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`);
+      const newCols = tableColumns('trips_new');
+      const common = oldCols.filter((c) => newCols.includes(c)).join(', ');
+      db.exec(`INSERT INTO trips_new (${common}) SELECT ${common} FROM trips`);
+      db.exec('DROP TABLE trips');
+      db.exec('ALTER TABLE trips_new RENAME TO trips');
+      db.exec('COMMIT');
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch { /* already rolled back */ }
+      throw e;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+    const violations = db.prepare('PRAGMA foreign_key_check').all();
+    if (violations.length) console.error('[migrate] foreign_key_check violations after trips rebuild:', violations);
+  }
+}
+
+// One real driver per (phone, vehicle type): duplicate registration is a
+// re-login, never a second row. Partial index so legacy phone-less rows and
+// any pre-existing duplicates cannot break boot.
+try {
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_drivers_phone_vehicle
+           ON drivers(phone, vehicle_type_key) WHERE phone IS NOT NULL AND is_demo = 0`);
+} catch (e) {
+  console.error('[migrate] could not create unique phone+vehicle index (existing duplicates?):', e.message);
+}
 
 export function row(sql, ...params) { return db.prepare(sql).get(...params); }
 export function all(sql, ...params) { return db.prepare(sql).all(...params); }
