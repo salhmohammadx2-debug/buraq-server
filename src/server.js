@@ -1077,11 +1077,25 @@ route('PUT', '/api/v1/admin/regions/:id', (req, params, body, auth) => {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
   const r = row('SELECT * FROM regions WHERE id=?', params.id);
   if (!r) return { status: 404, error: 'region_not_found' };
+  const newActive = body.is_active === undefined ? r.is_active : (body.is_active ? 1 : 0);
   run('UPDATE regions SET is_active=?, is_pilot=?, name_ar=COALESCE(?, name_ar) WHERE id=?',
-    body.is_active === undefined ? r.is_active : (body.is_active ? 1 : 0),
+    newActive,
     body.is_pilot === undefined ? r.is_pilot : (body.is_pilot ? 1 : 0),
     body.name_ar || null, r.id);
-  return { region: row('SELECT * FROM regions WHERE id=?', r.id) };
+  // Activating/deactivating a GOVERNORATE cascades to all its markazes in
+  // one tap (Saleh's order: «تفعيل القاهرة كلها» must not mean tapping every
+  // markaz/village). Individual markaz toggles still work on their own.
+  // body.cascade === false opts out (rename/pilot-only edits never cascade).
+  let cascaded = 0;
+  if (r.kind === 'governorate' && body.is_active !== undefined && body.cascade !== false) {
+    const before = row('SELECT COUNT(*) AS c FROM regions WHERE parent_id=? AND is_active<>?', r.id, newActive).c;
+    run('UPDATE regions SET is_active=? WHERE parent_id=?', newActive, r.id);
+    cascaded = before;
+  }
+  const region = row('SELECT * FROM regions WHERE id=?', r.id);
+  const children = r.kind === 'governorate'
+    ? all('SELECT * FROM regions WHERE parent_id=? ORDER BY name_ar', r.id) : [];
+  return { region, cascaded, regions: [region, ...children] };
 });
 route('POST', '/api/v1/admin/regions', (req, params, body, auth) => {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };

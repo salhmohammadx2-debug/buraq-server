@@ -33,6 +33,23 @@ export const GOVERNORATES = [
   ['south-sinai', 'جنوب سيناء', ['الطور', 'شرم الشيخ', 'دهب', 'نويبع', 'سانت كاترين', 'رأس سدر', 'أبو رديس', 'أبو زنيمة']],
 ];
 
+
+// Governorate capital coordinates (public knowledge) — used by the apps to
+// match a GPS point to its governorate when the admin activates a whole
+// governorate. Markaz coordinates are NOT invented here; only Qus (pilot)
+// has field coordinates, others are added by the admin when known.
+export const GOV_CENTERS = {
+  cairo: [30.04, 31.24], giza: [30.01, 31.21], qalyubia: [30.47, 31.18],
+  alexandria: [31.20, 29.92], beheira: [31.04, 30.47], matrouh: [31.35, 27.24],
+  damietta: [31.42, 31.81], dakahlia: [31.04, 31.38], 'kafr-elsheikh': [31.11, 30.94],
+  gharbia: [30.79, 31.00], monufia: [30.60, 30.99], sharqia: [30.59, 31.50],
+  'port-said': [31.26, 32.30], ismailia: [30.60, 32.27], suez: [29.97, 32.55],
+  fayoum: [29.31, 30.84], 'beni-suef': [29.07, 31.10], minya: [28.11, 30.75],
+  asyut: [27.18, 31.18], sohag: [26.56, 31.69], qena: [26.16, 32.72],
+  luxor: [25.69, 32.64], aswan: [24.09, 32.90], 'red-sea': [27.26, 33.81],
+  'new-valley': [25.45, 30.55], 'north-sinai': [31.13, 33.80], 'south-sinai': [28.24, 33.62],
+};
+
 // Vehicle types. Fares are PLACEHOLDERS ONLY (fare_source='placeholder')
 // until Saleh dictates real numbers from the admin app. Never present as final.
 // 7 types: NO tumnaya entry exists yet — it is added from the admin app later.

@@ -5,15 +5,16 @@
 // feed posts only when the admin publishes them.
 import { randomUUID } from 'node:crypto';
 import { row, run } from './db.js';
-import { GOVERNORATES, VEHICLE_TYPES } from './seed-data.js';
+import { GOVERNORATES, GOV_CENTERS, VEHICLE_TYPES } from './seed-data.js';
 
 export function seedIfEmpty() {
   if (!row('SELECT COUNT(*) AS c FROM regions').c) {
-    const insGov = 'INSERT INTO regions (id, kind, parent_id, name_ar, is_active, is_pilot) VALUES (?,?,?,?,?,?)';
+    const insGov = 'INSERT INTO regions (id, kind, parent_id, name_ar, lat, lng, is_active, is_pilot) VALUES (?,?,?,?,?,?,?,?)';
     const insMarkaz = 'INSERT INTO regions (id, kind, parent_id, name_ar, is_active, is_pilot) VALUES (?,?,?,?,?,?)';
     for (const [govId, govName, markazes] of GOVERNORATES) {
       const isQena = govId === 'qena';
-      run(insGov, `gov:${govId}`, 'governorate', null, govName, isQena ? 1 : 0, 0);
+      const c = GOV_CENTERS[govId] || [null, null];
+      run(insGov, `gov:${govId}`, 'governorate', null, govName, c[0], c[1], isQena ? 1 : 0, 0);
       markazes.forEach((name, i) => {
         const id = `markaz:${govId}:${i}`;
         const isQus = govId === 'qena' && name === 'قوص';
@@ -22,6 +23,13 @@ export function seedIfEmpty() {
     }
     // Qus center coordinates on the pilot markaz.
     run('UPDATE regions SET lat=?, lng=? WHERE name_ar=? AND kind=?', 25.915666, 32.762969, 'قوص', 'markaz');
+  }
+
+  // Backfill governorate capital coordinates on existing DBs (idempotent):
+  // apps match GPS to an activated governorate by these coordinates.
+  for (const [govId, c] of Object.entries(GOV_CENTERS)) {
+    run('UPDATE regions SET lat=?, lng=? WHERE id=? AND kind=? AND (lat IS NULL OR lng IS NULL)',
+      c[0], c[1], `gov:${govId}`, 'governorate');
   }
 
   if (!row('SELECT COUNT(*) AS c FROM vehicle_types').c) {
