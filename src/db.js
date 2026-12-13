@@ -297,6 +297,20 @@ CREATE TABLE IF NOT EXISTS admin_audit (
   ts TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Metro fare proposals from the official source: detected changes wait
+-- here for admin approval; NEVER auto-published (Saleh, 2026-12-13).
+CREATE TABLE IF NOT EXISTS metro_price_proposals (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL DEFAULT 'pending',
+  old_tiers TEXT NOT NULL DEFAULT '[]',
+  new_tiers TEXT NOT NULL DEFAULT '[]',
+  source_url TEXT NOT NULL DEFAULT '',
+  fetched_at TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  decided_at TEXT,
+  decided_by TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS notifications_log (
   id TEXT PRIMARY KEY,
   subject_role TEXT NOT NULL,

@@ -19,7 +19,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function boot(port, dbPath) {
   const env = { ...process.env, PORT: String(port), DB_PATH: dbPath,
-    REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', ADMIN_TOKEN: 'travel-test-admin' };
+    REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', ADMIN_TOKEN: 'travel-test-admin', METRO_PRICE_CHECK: 'off', METRO_PRICE_SOURCE_URL: 'http://127.0.0.1:9/none' };
   delete env.TICKET_PRICE_SOURCE_URL;
   const child = spawn('node', ['src/server.js'],
     { env, cwd: new URL('..', import.meta.url).pathname, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -63,10 +63,11 @@ async function freshTests() {
     check('fresh: zero train prices (never invented), source إدارة بُراق',
       prices0.data.trains.length === 0 && prices0.data.source === 'إدارة بُراق' &&
       !!prices0.data.updated_at);
-    check('auto-update honestly not connected',
-      prices0.data.auto_update.connected === false &&
-      prices0.data.auto_update.manual_admin_edit === true &&
-      prices0.data.auto_update.reason === 'no_stable_official_machine_readable_source');
+    check('auto-update: daily check + admin approval, never auto-publish',
+      prices0.data.auto_update.connected === true &&
+      prices0.data.auto_update.auto_publish === false &&
+      prices0.data.auto_update.mode === 'daily_check_admin_approval' &&
+      prices0.data.auto_update.manual_admin_edit === true);
 
     // WS sync listener (rider socket, no trip subscription).
     const events = [];
@@ -168,9 +169,9 @@ async function freshTests() {
       trainDel.status === 200 && trainDel.data.trains.length === 0);
 
     const refresh = await j('POST', '/api/v1/admin/ticket-prices/auto-update/refresh', {}, adminH);
-    check('auto-update refresh honestly 503 not-connected',
-      refresh.status === 503 && refresh.data.error === 'ticket_price_source_not_connected' &&
-      refresh.data.updated === false, JSON.stringify(refresh.data));
+    check('metro check with unreachable source: honest error, nothing published',
+      refresh.status === 200 && refresh.data.metro_check.status === 'error' &&
+      !!refresh.data.metro_check.error, JSON.stringify(refresh.data));
 
     // Pricing modes. Region = Qus pilot (default fares region).
     const fares0 = await j('GET', '/api/v1/fares?distance_km=4');

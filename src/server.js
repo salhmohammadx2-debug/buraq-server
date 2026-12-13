@@ -31,7 +31,7 @@ import { authenticate, requireRole, ensureAdminToken, issueToken, lookupToken } 
 import { requestOtp, verifyOtp } from './otp.js';
 import { sendPush, notifyTripEvent } from './notify.js';
 import { fcmConfigured } from './fcm.js';
-import { ticketPriceAutoUpdateStatus, refreshTicketPricesFromSource } from './ticket-price-source.js';
+import { ticketPriceAutoUpdateStatus, fetchMetroFares, METRO_FARE_SOURCE_NAME } from './ticket-price-source.js';
 import { getAppConfig, appConfigPayload, updateAppConfig, offerTimeoutMs,
   listAdminAudit, MAINTENANCE_DEFAULT_MESSAGE } from './app-config.js';
 
@@ -1497,6 +1497,63 @@ route('DELETE', '/api/v1/admin/travel-offices/:id', (req, params, body, auth) =>
 
 // Ticket prices: public read, admin manual edit is the update path (see
 // src/ticket-price-source.js for the auto-update research verdict).
+
+// ---------- Metro fare monitor (official source, admin approval) ----------
+function settingGet(key) { return row('SELECT value FROM admin_settings WHERE key=?', key)?.value || null; }
+function settingSet(key, value) {
+  run(`INSERT INTO admin_settings (key, value, updated_at) VALUES (?,?,?)
+       ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+    key, value, nowIso());
+}
+function proposalView(p) {
+  return { id: p.id, status: p.status, old_tiers: JSON.parse(p.old_tiers || '[]'),
+    new_tiers: JSON.parse(p.new_tiers || '[]'), source_url: p.source_url,
+    source_name: METRO_FARE_SOURCE_NAME, fetched_at: p.fetched_at,
+    created_at: p.created_at, decided_at: p.decided_at };
+}
+function metroCheckStatus() {
+  let last = null;
+  try { last = JSON.parse(settingGet('metro_check_last') || 'null'); } catch { last = null; }
+  const pending = row("SELECT COUNT(*) AS c FROM metro_price_proposals WHERE status='pending'").c;
+  return { ...ticketPriceAutoUpdateStatus(), last_check: last, pending_proposals: pending };
+}
+let metroCheckRunning = false;
+async function checkMetroPrices(trigger = 'daily') {
+  if (metroCheckRunning) return { status: 'already_running', ...metroCheckStatus() };
+  metroCheckRunning = true;
+  const checkedAt = nowIso();
+  try {
+    const { tiers, source_url, fetched_at } = await fetchMetroFares({});
+    const stored = all('SELECT stations_to, price_egp FROM metro_fares ORDER BY stations_to')
+      .map((m) => ({ stations_to: m.stations_to, price_egp: m.price_egp }));
+    const same = JSON.stringify(stored) === JSON.stringify(tiers);
+    let proposal = null;
+    if (!same) {
+      const existing = row("SELECT * FROM metro_price_proposals WHERE status='pending' AND new_tiers=?",
+        JSON.stringify(tiers));
+      if (existing) proposal = proposalView(existing);
+      else {
+        const id = randomUUID();
+        run(`INSERT INTO metro_price_proposals (id, status, old_tiers, new_tiers, source_url, fetched_at, created_at)
+             VALUES (?,'pending',?,?,?,?,?)`,
+          id, JSON.stringify(stored), JSON.stringify(tiers), source_url, fetched_at, checkedAt);
+        proposal = proposalView(row('SELECT * FROM metro_price_proposals WHERE id=?', id));
+        broadcastAll({ type: 'metro_price_proposal', proposal_id: id });
+        console.log(`[metro-check] price change detected -> pending proposal ${id} (NOT published)`);
+      }
+    }
+    const result = { status: same ? 'ok_no_change' : 'change_pending_approval', trigger,
+      checked_at: checkedAt, fetched_at, source_url, tiers, proposal };
+    settingSet('metro_check_last', JSON.stringify({ status: result.status, checked_at: checkedAt,
+      source_url, error: null }));
+    return result;
+  } catch (e) {
+    const error = String(e && e.message || e).slice(0, 200);
+    console.log(`[metro-check] fetch/parse failed (${trigger}): ${error} — prices unchanged, retry next check`);
+    settingSet('metro_check_last', JSON.stringify({ status: 'error', checked_at: checkedAt, error }));
+    return { status: 'error', trigger, checked_at: checkedAt, error };
+  } finally { metroCheckRunning = false; }
+}
 function ticketPricesUpdatedAt() {
   return row("SELECT value FROM admin_settings WHERE key='ticket_prices_updated_at'")?.value || null;
 }
@@ -1539,12 +1596,61 @@ route('GET', '/api/v1/admin/ticket-prices', (req, params, body, auth) => {
 });
 route('GET', '/api/v1/admin/ticket-prices/auto-update', (req, params, body, auth) => {
   if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
-  return { auto_update: ticketPriceAutoUpdateStatus() };
+  return { auto_update: ticketPriceAutoUpdateStatus(), metro_check: metroCheckStatus(),
+    proposals: all('SELECT * FROM metro_price_proposals ORDER BY created_at DESC LIMIT 20').map(proposalView) };
 });
 route('POST', '/api/v1/admin/ticket-prices/auto-update/refresh', async (req, params, body, auth) => {
   if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
-  const result = await refreshTicketPricesFromSource();
-  return { status: 503, error: 'ticket_price_source_not_connected', ...result };
+  return { metro_check: await checkMetroPrices('manual') };
+});
+route('POST', '/api/v1/admin/ticket-prices/metro-check', async (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  return { metro_check: await checkMetroPrices('manual') };
+});
+route('GET', '/api/v1/admin/ticket-prices/metro-proposals', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  return { metro_check: metroCheckStatus(),
+    proposals: all('SELECT * FROM metro_price_proposals ORDER BY created_at DESC LIMIT 20').map(proposalView) };
+});
+route('POST', '/api/v1/admin/ticket-prices/metro-proposals/:id/approve', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const p = row('SELECT * FROM metro_price_proposals WHERE id=?', params.id);
+  if (!p) return { status: 404, error: 'proposal_not_found' };
+  if (p.status !== 'pending') return { status: 409, error: 'proposal_already_decided', proposal: proposalView(p) };
+  const tiers = JSON.parse(p.new_tiers);
+  const ts = nowIso();
+  run('BEGIN IMMEDIATE');
+  try {
+    run('DELETE FROM metro_fares');
+    tiers.forEach((t, i) => {
+      const from = i === 0 ? 1 : tiers[i - 1].stations_to + 1;
+      const label = i === 0 ? `حتى ${t.stations_to} محطة` : `من ${from} إلى ${t.stations_to} محطة`;
+      run(`INSERT INTO metro_fares (id, label, stations_from, stations_to, price_egp, sort, source, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?)`,
+        `metro-${from}-${t.stations_to}`, label, from, t.stations_to, t.price_egp, i + 1,
+        METRO_FARE_SOURCE_NAME, ts, ts);
+    });
+    run("UPDATE metro_price_proposals SET status='approved', decided_at=?, decided_by='admin' WHERE id=?", ts, p.id);
+    run('INSERT INTO admin_audit (id, who, action, payload, ts) VALUES (?,?,?,?,?)',
+      randomUUID(), 'admin', 'metro_price_proposal_approved',
+      JSON.stringify({ proposal_id: p.id, old: JSON.parse(p.old_tiers), new: tiers, source_url: p.source_url }), ts);
+    run('COMMIT');
+  } catch (e) { try { run('ROLLBACK'); } catch {} throw e; }
+  touchTicketPrices();
+  const payload = broadcastTicketPrices();
+  return { proposal: proposalView(row('SELECT * FROM metro_price_proposals WHERE id=?', p.id)), ...payload };
+});
+route('POST', '/api/v1/admin/ticket-prices/metro-proposals/:id/reject', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const p = row('SELECT * FROM metro_price_proposals WHERE id=?', params.id);
+  if (!p) return { status: 404, error: 'proposal_not_found' };
+  if (p.status !== 'pending') return { status: 409, error: 'proposal_already_decided', proposal: proposalView(p) };
+  const ts = nowIso();
+  run("UPDATE metro_price_proposals SET status='rejected', decided_at=?, decided_by='admin' WHERE id=?", ts, p.id);
+  run('INSERT INTO admin_audit (id, who, action, payload, ts) VALUES (?,?,?,?,?)',
+    randomUUID(), 'admin', 'metro_price_proposal_rejected',
+    JSON.stringify({ proposal_id: p.id, new: JSON.parse(p.new_tiers), source_url: p.source_url }), ts);
+  return { proposal: proposalView(row('SELECT * FROM metro_price_proposals WHERE id=?', p.id)) };
 });
 function validateMetroFields(body, existing = null) {
   const out = existing ? { ...metroView(existing) }
@@ -2507,6 +2613,18 @@ wss.on('connection', (ws, req) => {
 // Offer-timeout sweeper (persisted timestamps => restart-safe).
 sweepExpiredOffers();
 setInterval(sweepExpiredOffers, config.offerSweepMs).unref();
+
+// Metro fare daily check (admin approval before publish). First check
+// shortly after boot only if the last one is >24h old / never ran.
+if (process.env.METRO_PRICE_CHECK !== 'off') {
+  const DAY = 24 * 60 * 60 * 1000;
+  setTimeout(() => {
+    let lastAt = 0;
+    try { lastAt = Date.parse(JSON.parse(settingGet('metro_check_last') || 'null')?.checked_at || '') || 0; } catch {}
+    if (Date.now() - lastAt >= DAY) checkMetroPrices('daily').catch(() => {});
+  }, 60 * 1000).unref();
+  setInterval(() => { checkMetroPrices('daily').catch(() => {}); }, DAY).unref();
+}
 
 server.listen(config.port, config.host, () => {
   console.log(`[buraq] server ${VERSION} listening on http://${config.host}:${config.port}`);
