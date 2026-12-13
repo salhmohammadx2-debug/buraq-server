@@ -119,6 +119,17 @@ No/wrong token → `403 driver_token_required`.
 Header: captain token. → `{ driver: DriverSelf, status, reject_reason,
 vehicle_change }` — the locked waiting/rejected screens poll this.
 
+### `DELETE /api/v1/drivers/me` (alias `DELETE /drivers/me`) — self-delete
+Header: the captain's OWN token (subject from auth; any body id is ignored;
+rider/admin/no token → `403 driver_token_required` / `401`). Deletes his
+account + auth/push tokens with the same anonymized-history rule as admin
+delete; a merely offered trip passes to the next captain. Guard: an
+in-progress trip (`accepted|en_route|arrived|boarded`) →
+`409 { error: "active_trip_in_progress", trip_id, trip_status }` until it
+ends or is cancelled. → `{ deleted: true, id, anonymized_trips,
+self_deleted: true }`. Registering again afterwards is a fresh application
+(pending approval, vehicle type chosen fresh).
+
 ### `POST /api/v1/drivers/me/vehicle-change` (alias `POST /drivers/me/vehicle-change`)
 Header: captain token; approved captains only. Body:
 `{ vehicle_type, tier: "verified"|"unverified", vehicle_model?, plate?,
@@ -157,6 +168,22 @@ defaults to the pilot markaz and never decides where he works).
 ### `POST /api/v1/auth/register`
 Body: `{ name, phone }` → `201 { rider, token, otp_required: true, otp_stub: true, note }`
 Creates the rider (phone unverified) and requests an OTP (stub).
+
+### `GET /api/v1/riders/me/status` (alias `GET /riders/me/status`)
+Header: the rider's OWN token. → `{ rider: { id, name, phone },
+account_status: "active"|"pending"|"suspended", status_reason }`. A deleted
+account's token is dead → `401` (never silently recreated by a status read).
+
+### `DELETE /api/v1/riders/me` (alias `DELETE /riders/me`) — self-delete
+Header: the rider's OWN token (subject from auth; any body id is ignored;
+driver/admin/no token → `403 rider_token_required` / `401`). Deletes his
+account + auth/push tokens; history preserved anonymized (`rider_id`
+nulled, chat sender `deleted`, private places removed). Guard: an active
+trip (`requested|offered|accepted|en_route|arrived|boarded`, incl. shared)
+→ `409 { error: "active_trip_in_progress", trip_id, trip_status }` until it
+ends or is cancelled. → `{ deleted: true, id, anonymized_trips,
+self_deleted: true }`. Registering again (same or new phone) creates a
+fresh active account.
 
 ### `POST /api/v1/auth/otp/request`
 Body: `{ phone }` → `{ id, expires_at, sms_sent: false, stub: true, phone }`
@@ -303,13 +330,24 @@ Body: `{ kind?, title, body, photo_meta? }` → `201 { post }`
 ### `POST /api/v1/feed/posts/:id/like`
 Body: `{ liker_id }` → `{ liked: true|false, likes_count }` (toggle).
 
-## Push tokens & notification log (STUBBED — FCM not connected)
+## Push tokens & notification log (FCM scaffold, env-configured)
 
-### `POST /api/v1/push/tokens`
-Body: `{ subject_role?, subject_id, token, platform? }` → `201 { stored: true, note }`
+### `POST /api/v1/push/tokens` — captain/rider token required
+Body: `{ token, platform? }` → `201 { stored: true, fcm_configured, note }`.
+The subject comes from the auth token (a body `subject_id`/`subject_role`
+that disagrees is `403 push_token_subject_mismatch`); a device token
+belongs to one account at a time and moves on re-registration.
+
+### `DELETE /api/v1/push/tokens` — captain/rider token required
+Body: `{ token? }` (omit `token` to unregister all of the caller's devices)
+→ `{ deleted: true }`.
 
 ### `GET /api/v1/notifications?subject_id=` → `{ notifications: [] }`
-Every notification the server WOULD send is recorded here (channel `stub`).
+Every notification is recorded here. Channel is `fcm` only when FCM is
+configured (`FCM_PROJECT_ID` + `FCM_SERVICE_ACCOUNT_JSON` /
+`FCM_SERVICE_ACCOUNT_PATH` / `FCM_CLIENT_EMAIL`+`FCM_PRIVATE_KEY`) AND the
+subject has a registered device token — then it is really sent via the
+FCM HTTP v1 API. Otherwise channel is `stub` and nothing was sent.
 
 ## Admin (remote config — the admin app controls the rider & captain apps)
 
@@ -456,7 +494,11 @@ max 5 rapid retries, then it stays down and `status` reports
 - **SMS/OTP**: `src/otp.js` logs only. No SMS is sent. Dev code `000000` works
   only with `ALLOW_DEV_OTP=true` (local pilot). A real provider is required
   before any real registration.
-- **Push (FCM)**: `src/notify.js` logs only and records `notifications_log`.
+- **Push (FCM)**: `src/fcm.js` is a real FCM HTTP v1 sender, but it is a
+  no-op until `FCM_*` env credentials exist AND the APKs carry
+  `google-services.json` + `@capacitor/push-notifications`. Until then
+  notifications are recorded in `notifications_log` (channel `stub`) and
+  nothing reaches a closed app — never claimed otherwise.
 - **Drivers**: real registration only — no demo/seeded drivers exist. Phone
   ownership is not yet verified by SMS (see OTP stub above); the verified
   badge is an admin decision. Documents are metadata only (no file upload).

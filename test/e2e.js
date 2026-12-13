@@ -378,7 +378,7 @@ async function main() {
     check('feed like works', like.data.liked === true && like.data.likes_count >= 1);
 
     // Push token stub + notifications log
-    const push = await j('POST', '/api/v1/push/tokens', { subject_id: riderId, token: 'fake-fcm-token' });
+    const push = await j('POST', '/api/v1/push/tokens', { token: 'fake-fcm-token', platform: 'android' }, riderH);
     check('push token stored (stub)', push.status === 201);
     const notifs = await j('GET', `/api/v1/notifications?subject_id=${riderId}`);
     check('notification log recorded trip events', notifs.data.notifications.length >= 1);

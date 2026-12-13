@@ -26,6 +26,7 @@ import { runDemoCleanup } from './migrate.js';
 import { authenticate, requireRole, ensureAdminToken, issueToken } from './auth.js';
 import { requestOtp, verifyOtp } from './otp.js';
 import { sendPush, notifyTripEvent } from './notify.js';
+import { fcmConfigured } from './fcm.js';
 
 seedIfEmpty();
 runDemoCleanup(); // remove old seeded demo drivers/feed from existing DBs (once, exact-match)
@@ -580,6 +581,22 @@ route('POST', '/api/v1/auth/register', (req, params, body) => {
       ? 'Phone verification unavailable: no SMS provider connected and dev OTP is off. Account created, phone NOT verified.'
       : 'Phone verification is STUBBED: no SMS is sent until a real provider is connected.' };
 });
+// Rider own account status (own token only): lets the app tell a deleted
+// account (401, token dead) from a suspended/held one with its reason,
+// without re-registering (which would silently recreate a deleted rider).
+function riderFromAuth(auth) {
+  if (!auth || auth.role !== 'rider') return null;
+  return row('SELECT * FROM riders WHERE id=?', auth.subjectId);
+}
+function riderMeStatus(req, params, body, auth) {
+  const r = riderFromAuth(auth);
+  if (!r) return { status: 403, error: 'rider_token_required' };
+  return { rider: { id: r.id, name: r.name, phone: r.phone },
+    account_status: r.status || 'active', status_reason: r.status_reason || '' };
+}
+route('GET', '/api/v1/riders/me/status', riderMeStatus);
+route('GET', '/riders/me/status', riderMeStatus);
+
 route('POST', '/api/v1/auth/otp/request', (req, params, body) => {
   if (!body.phone) return { status: 400, error: 'phone_required' };
   const otp = requestOtp(body.phone);
@@ -993,13 +1010,43 @@ route('POST', '/api/v1/feed/posts/:id/like', (req, params, body) => {
   return { liked: true, likes_count: row('SELECT likes_count FROM feed_posts WHERE id=?', post.id).likes_count };
 });
 
-// Push tokens + notifications log (admin/read)
-route('POST', '/api/v1/push/tokens', (req, params, body) => {
-  if (!body.subject_id || !body.token) return { status: 400, error: 'subject_id_and_token_required' };
-  const id = randomUUID();
+// Push tokens + notifications log.
+// Device-token registration requires the captain's/rider's OWN token: the
+// subject always comes from the auth token, never from the request body,
+// so nobody can register a device onto somebody else's account. A token
+// belongs to one account at a time (re-registering moves it). Delivery is
+// real only when FCM_* env is configured (src/fcm.js) — fcm_configured in
+// the response says which world we are in, honestly.
+function pushSubject(auth, body) {
+  if (!auth || (auth.role !== 'driver' && auth.role !== 'rider')) return null;
+  if (body.subject_id && body.subject_id !== auth.subjectId) return 'mismatch';
+  if (body.subject_role && body.subject_role !== auth.role) return 'mismatch';
+  return { role: auth.role, id: auth.subjectId };
+}
+route('POST', '/api/v1/push/tokens', (req, params, body, auth) => {
+  if (!body.token) return { status: 400, error: 'token_required' };
+  const subject = pushSubject(auth, body);
+  if (!subject) return { status: 403, error: 'push_token_auth_required' };
+  if (subject === 'mismatch') return { status: 403, error: 'push_token_subject_mismatch' };
+  run('DELETE FROM push_tokens WHERE token=?', String(body.token));
   run('INSERT INTO push_tokens (id, subject_role, subject_id, token, platform) VALUES (?,?,?,?,?)',
-    id, body.subject_role || 'rider', body.subject_id, body.token, body.platform || '');
-  return { status: 201, stored: true, note: 'Token stored. Real push delivery needs FCM credentials (not connected yet).' };
+    randomUUID(), subject.role, subject.id, String(body.token), body.platform || '');
+  return { status: 201, stored: true, fcm_configured: fcmConfigured(),
+    note: fcmConfigured()
+      ? 'Device token stored; closed-app push will be sent via FCM.'
+      : 'Device token stored. FCM is not configured on the server yet, so closed-app push is NOT sent.' };
+});
+route('DELETE', '/api/v1/push/tokens', (req, params, body, auth) => {
+  const subject = pushSubject(auth, body);
+  if (!subject) return { status: 403, error: 'push_token_auth_required' };
+  if (subject === 'mismatch') return { status: 403, error: 'push_token_subject_mismatch' };
+  if (body.token) {
+    run('DELETE FROM push_tokens WHERE subject_role=? AND subject_id=? AND token=?',
+      subject.role, subject.id, String(body.token));
+  } else {
+    run('DELETE FROM push_tokens WHERE subject_role=? AND subject_id=?', subject.role, subject.id);
+  }
+  return { deleted: true };
 });
 route('GET', '/api/v1/notifications', (req) => {
   const { subject_id } = req.query;
@@ -1102,6 +1149,45 @@ function deleteRiderAccount(r) {
   emitToAdmins({ type: 'rider.deleted', rider_id: r.id });
   return { deleted: true, id: r.id, anonymized_trips: anonymized };
 }
+
+// Self-delete (Saleh's order): a captain/rider deletes ONLY his own account
+// with his own token — the subject comes from auth, never from the body, so
+// nobody can delete somebody else. Reuses the admin anonymization above.
+// Guard: an in-progress trip blocks deletion with an honest 409 until the
+// trip ends or is cancelled; a merely OFFERED trip is not in progress for
+// the captain (the offer passes to the next captain, as on admin delete).
+const DRIVER_ACTIVE_TRIP_STATUSES = ['accepted', 'en_route', 'arrived', 'boarded'];
+const RIDER_ACTIVE_TRIP_STATUSES =
+  ['requested', 'offered', 'accepted', 'en_route', 'arrived', 'boarded'];
+function activeTripFor(column, id, statuses) {
+  const marks = statuses.map(() => '?').join(',');
+  return row(`SELECT id, status FROM trips WHERE ${column}=?
+    AND status IN (${marks}) ORDER BY created_at LIMIT 1`, id, ...statuses);
+}
+function deleteOwnDriverAccount(req, params, body, auth) {
+  const d = driverFromAuth(auth);
+  if (!d) return { status: 403, error: 'driver_token_required' };
+  const active = activeTripFor('driver_id', d.id, DRIVER_ACTIVE_TRIP_STATUSES);
+  if (active) {
+    return { status: 409, error: 'active_trip_in_progress',
+      trip_id: active.id, trip_status: active.status };
+  }
+  return { ...deleteDriverAccount(d), self_deleted: true };
+}
+route('DELETE', '/api/v1/drivers/me', deleteOwnDriverAccount);
+route('DELETE', '/drivers/me', deleteOwnDriverAccount);
+function deleteOwnRiderAccount(req, params, body, auth) {
+  const r = riderFromAuth(auth);
+  if (!r) return { status: 403, error: 'rider_token_required' };
+  const active = activeTripFor('rider_id', r.id, RIDER_ACTIVE_TRIP_STATUSES);
+  if (active) {
+    return { status: 409, error: 'active_trip_in_progress',
+      trip_id: active.id, trip_status: active.status };
+  }
+  return { ...deleteRiderAccount(r), self_deleted: true };
+}
+route('DELETE', '/api/v1/riders/me', deleteOwnRiderAccount);
+route('DELETE', '/riders/me', deleteOwnRiderAccount);
 
 function adminDriverAction(action) {
   return (req, params, body, auth) => {
