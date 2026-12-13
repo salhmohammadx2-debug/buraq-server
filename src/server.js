@@ -168,7 +168,14 @@ function readBody(req) {
     });
     req.on('end', () => {
       if (tooLarge) return reject(new Error('body_too_large'));
-      if (!data) return resolve({});
+      if (!data) {
+        // Empty raw body is NOT the same as an explicit {}: destructive
+        // admin actions (suspend) require a real JSON object body, so a
+        // malformed/empty request can never suspend anyone by accident.
+        const empty = {};
+        Object.defineProperty(empty, '__empty_body', { value: true });
+        return resolve(empty);
+      }
       let parsed;
       try { parsed = JSON.parse(data); } catch { return reject(new Error('bad_json')); }
       // Every endpoint takes a JSON object; null/array/string/number bodies
@@ -1237,6 +1244,13 @@ route('POST', '/api/v1/drivers', (req, params, body, auth) => {
     rating = parseMoney(body.rating);
     if (!Number.isFinite(rating) || rating < 0 || rating > 5) return { status: 400, error: 'rating_invalid' };
   }
+  let tripsCount = 0;
+  if (body.trips_count !== undefined) {
+    tripsCount = parseMoney(body.trips_count);
+    if (!Number.isInteger(tripsCount) || tripsCount < 0 || tripsCount > 1000000) {
+      return { status: 400, error: 'trips_count_invalid' };
+    }
+  }
   const hasCoords = body.lat != null || body.lng != null;
   if (hasCoords && !validCoords(body.lat, body.lng)) return { status: 400, error: 'invalid_coordinates' };
   const verified = body.verified === undefined ? 0 : boolField(body.verified);
@@ -1261,7 +1275,7 @@ route('POST', '/api/v1/drivers', (req, params, body, auth) => {
   run(`INSERT INTO drivers (id, name, phone, verified, rating, trips_count, vehicle_type_key, vehicle_model, plate,
        region_id, lat, lng, online, work_mode, is_demo, tier, status, documents_meta, location_updated_at)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    id, name, phone, verified, rating, 0,
+    id, name, phone, verified, rating, tripsCount,
     body.vehicle_type_key, model, plate, body.region_id || qusRegionId(),
     hasCoords ? Number(body.lat) : null, hasCoords ? Number(body.lng) : null, online,
     body.work_mode || defaultWorkModeForVehicle(body.vehicle_type_key), 0,
@@ -1360,6 +1374,12 @@ function registerDriver(req, params, body, auth) {
         ? 'work_mode_not_for_vehicle' : 'bad_work_mode',
       vehicle_type_key: vehicleType,
       available_work_modes: workModesForVehicle(vehicleType) };
+  }
+  if (body.trips_count !== undefined) {
+    const tc = parseMoney(body.trips_count);
+    if (!Number.isInteger(tc) || tc < 0 || tc > 1000000) {
+      return { status: 400, error: 'trips_count_invalid' };
+    }
   }
   const vehicleModel = body.vehicle_model === undefined ? undefined : cleanText(body.vehicle_model, 80);
   const plate = body.plate === undefined ? undefined : cleanText(body.plate, 30);
@@ -3665,6 +3685,11 @@ function validateOfficeFields(body, existing = null) {
     out.is_active = b;
   }
   if (!out.phones.length && !out.address) return { error: 'phone_or_address_required' };
+  // City is required: on create always, on edit whenever the field is sent
+  // (a legacy empty-city row stays editable until the admin sets a city).
+  if (!out.city && (!existing || body.city !== undefined)) {
+    return { error: 'city_required' };
+  }
   return { fields: out };
 }
 route('GET', '/api/v1/travel-offices', (req) => {
@@ -3943,7 +3968,21 @@ function validateTrainFields(body, existing = null) {
     if (!Number.isFinite(price) || price <= 0 || price > 100000) return { error: 'price_egp_invalid' };
     out.price_egp = +price.toFixed(2);
   }
+  const normPlace = (v) => String(v).replace(/[\u0640\u064B-\u0652]/g, '')
+    .replace(/\s+/g, ' ').trim().toLowerCase();
+  if (normPlace(out.route_from) === normPlace(out.route_to)) {
+    return { error: 'route_from_to_same' };
+  }
   return { fields: out };
+}
+// Metro tiers must never overlap: one station count = one price.
+function metroTiersOverlap(tiers) {
+  const sorted = [...tiers].sort((a, b) =>
+    a.stations_from - b.stations_from || a.stations_to - b.stations_to);
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i].stations_from <= sorted[i - 1].stations_to) return true;
+  }
+  return false;
 }
 // Replace all metro tiers in one admin save.
 route('PUT', '/api/v1/admin/ticket-prices/metro', (req, params, body, auth) => {
@@ -3963,6 +4002,9 @@ route('PUT', '/api/v1/admin/ticket-prices/metro', (req, params, body, auth) => {
     if (seenIds.has(tierId)) return { status: 400, error: 'duplicate_metro_tier_id' };
     seenIds.add(tierId);
     validated.push({ id: tierId, ...v.fields });
+  }
+  if (metroTiersOverlap(validated)) {
+    return { status: 400, error: 'metro_tiers_overlap' };
   }
   const ts = nowIso();
   // Atomic replace: a bad list can never wipe the existing tiers.
@@ -3988,6 +4030,9 @@ route('POST', '/api/v1/admin/ticket-prices/metro', (req, params, body, auth) => 
   const v = validateMetroFields(body || {});
   if (v.error) return { status: 400, error: v.error };
   const f = v.fields;
+  if (metroTiersOverlap([f, ...all('SELECT stations_from, stations_to FROM metro_fares')])) {
+    return { status: 400, error: 'metro_tiers_overlap' };
+  }
   const id = randomUUID();
   const ts = nowIso();
   run(`INSERT INTO metro_fares (id, label, stations_from, stations_to, price_egp, sort, source, created_at, updated_at)
@@ -4004,6 +4049,11 @@ route('PATCH', '/api/v1/admin/ticket-prices/metro/:id', (req, params, body, auth
   const v = validateMetroFields(body || {}, existing);
   if (v.error) return { status: 400, error: v.error };
   const f = v.fields;
+  if ((body.stations_from !== undefined || body.stations_to !== undefined) &&
+      metroTiersOverlap([f, ...all(
+        'SELECT stations_from, stations_to FROM metro_fares WHERE id<>?', existing.id)])) {
+    return { status: 400, error: 'metro_tiers_overlap' };
+  }
   run(`UPDATE metro_fares SET label=?, stations_from=?, stations_to=?, price_egp=?, sort=?,
        source='إدارة بُراق', updated_at=? WHERE id=?`,
     f.label, f.stations_from, f.stations_to, f.price_egp, f.sort, nowIso(), existing.id);
@@ -4925,6 +4975,14 @@ function isProtectedAccount(id) {
 function adminReason(body) {
   return typeof body?.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
 }
+// Strict variant for account actions: a present-but-malformed reason
+// (object/number/array, spoofing chars, >500 chars) is a 400, never
+// silently dropped while the action still runs. Returns null if invalid.
+function strictAdminReason(body) {
+  if (!body || body.reason === undefined) return '';
+  if (body.reason === null) return null;
+  return cleanLongText(body.reason, 500);
+}
 // A pending offer to a driver who just lost the right to work passes to the
 // next driver in the sequential dispatch.
 function passPendingOffers(driverId, offerStatus) {
@@ -5098,7 +5156,11 @@ function adminDriverAction(action) {
     if (isProtectedAccount(params.id)) return { status: 403, error: 'protected_account' };
     const d = row('SELECT * FROM drivers WHERE id=? AND is_demo=0', params.id);
     if (!d) return { status: 404, error: 'driver_not_found' };
-    const reason = adminReason(body);
+    if (action === 'suspend' && body?.__empty_body) {
+      return { status: 400, error: 'invalid_body' };
+    }
+    const reason = strictAdminReason(body);
+    if (reason === null) return { status: 400, error: 'reason_invalid' };
     if (action === 'verify') {
       const verified = body.verified === false ? 0 : 1;
       run('UPDATE drivers SET verified=?, tier=?, updated_at=? WHERE id=?',
@@ -5242,7 +5304,11 @@ function adminRiderAction(action) {
     if (isProtectedAccount(params.id)) return { status: 403, error: 'protected_account' };
     const r = row('SELECT * FROM riders WHERE id=?', params.id);
     if (!r) return { status: 404, error: 'rider_not_found' };
-    const reason = adminReason(body);
+    if (action === 'suspend' && body?.__empty_body) {
+      return { status: 400, error: 'invalid_body' };
+    }
+    const reason = strictAdminReason(body);
+    if (reason === null) return { status: 400, error: 'reason_invalid' };
     if (action === 'suspend') {
       if (r.status === 'suspended') return { status: 409, error: 'already_suspended', rider: adminRiderView(r) };
       run("UPDATE riders SET status='suspended', status_reason=?, updated_at=? WHERE id=?", reason, nowIso(), r.id);
@@ -5729,6 +5795,18 @@ function validatePricingFields(body, existing = null) {
   }
   return { fields: out };
 }
+// seats/capacity are not stored columns (shared capacity derives from the
+// vehicle key), but a present value must still be a sane integer —
+// seats:"many" is a 400, never silently accepted-and-dropped.
+function validateSeatsField(body) {
+  for (const key of ['seats', 'capacity']) {
+    if (body[key] !== undefined) {
+      const n = parseMoney(body[key]);
+      if (!Number.isInteger(n) || n < 1 || n > 200) return { error: `${key}_invalid` };
+    }
+  }
+  return {};
+}
 function vehicleTypeView(vt) {
   if (!vt) return null;
   return { ...vt,
@@ -5749,6 +5827,8 @@ route('PUT', '/api/v1/admin/vehicle-types/:id', (req, params, body, auth) => {
   }
   const v = validatePricingFields(body || {}, vt);
   if (v.error) return { status: 400, error: v.error };
+  const seatsV = validateSeatsField(body || {});
+  if (seatsV.error) return { status: 400, error: seatsV.error };
   if (body.active !== undefined && boolField(body.active) === null) {
     return { status: 400, error: 'invalid_boolean', field: 'active' };
   }
@@ -5780,6 +5860,8 @@ route('POST', '/api/v1/admin/vehicle-types', (req, params, body, auth) => {
   if (active === null) return { status: 400, error: 'invalid_boolean', field: 'active' };
   const v = validatePricingFields(body || {});
   if (v.error) return { status: 400, error: v.error };
+  const seatsV = validateSeatsField(body || {});
+  if (seatsV.error) return { status: 400, error: seatsV.error };
   const f = v.fields;
   // UNIQUE(region_id,key) cannot see NULL-region duplicates — check explicitly.
   if (row(`SELECT id FROM vehicle_types WHERE key=?
