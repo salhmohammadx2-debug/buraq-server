@@ -98,7 +98,7 @@ function adminDriver(d) {
 // Egyptian mobile: accept Arabic-Indic digits, spaces/dashes, +20 / 0020 / 20
 // prefixes. Normalised form is the local 01xxxxxxxxx (11 digits).
 function normalizeEgyptianPhone(raw) {
-  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') return null;
   let v = String(raw).replace(/[٠-٩]/g, (c) => '٠١٢٣٤٥٦٧٨٩'.indexOf(c))
     .replace(/[۰-۹]/g, (c) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(c))
     .replace(/[\s\-()]/g, '');
@@ -113,7 +113,7 @@ function normalizeEgyptianPhone(raw) {
 function normalizeOfficePhone(raw) {
   const mobile = normalizeEgyptianPhone(raw);
   if (mobile) return mobile;
-  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') return null;
   let v = String(raw).replace(/[٠-٩]/g, (c) => '٠١٢٣٤٥٦٧٨٩'.indexOf(c))
     .replace(/[۰-۹]/g, (c) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(c))
     .replace(/[\s\-()]/g, '');
@@ -130,13 +130,27 @@ function parseMoney(v) {
   if (typeof v !== 'number' && typeof v !== 'string') return NaN;
   const str = String(v).replace(/[٠-٩]/g, (c) => '٠١٢٣٤٥٦٧٨٩'.indexOf(c))
     .replace(/[۰-۹]/g, (c) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(c)).trim();
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(str)) return NaN;
   const n = Number(str);
   return Number.isFinite(n) ? n : NaN;
 }
+// Control / bidi-override / zero-width characters are display-spoofing
+// material in names and labels shown to other people — reject, never store.
+const SPOOF_CHARS = /[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/;
 function cleanText(v, max) {
   if (v === undefined || v === null) return '';
   if (typeof v !== 'string') return null;
   const t = v.trim();
+  if (SPOOF_CHARS.test(t)) return null;
+  return t.length > max ? null : t;
+}
+// Long free text (chat, complaint/feed body, cargo, notes) may contain
+// newlines/tabs, but never NUL/bidi/zero-width spoofing characters.
+function cleanLongText(v, max) {
+  if (v === undefined || v === null) return '';
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/.test(t)) return null;
   return t.length > max ? null : t;
 }
 // Strict boolean field: true/false or 1/0 only. A string 'false' must never
@@ -210,11 +224,19 @@ function locationFresh(d, now = Date.now()) {
 }
 // A driver who may be offered work / counted in availability right now:
 // real (never demo), not suspended, online, fresh GPS, in region scope.
-function eligibleDrivers({ vehicleTypeKey = null, regionId = null } = {}) {
+function eligibleDrivers({ vehicleTypeKey = null, regionId = null, forDispatch = false } = {}) {
   const cfg = getAppConfig();
   // Captain maintenance: nobody receives offers (availability honestly 0).
   if (cfg.maintenance.captain.enabled) return [];
   let sql = "SELECT * FROM drivers WHERE is_demo=0 AND status='approved' AND online=1 AND lat IS NOT NULL AND lng IS NOT NULL";
+  // Dispatch only: a captain already carrying a rider (accepted..boarded)
+  // is never offered a second trip. Availability still counts him online
+  // (the captain seeing himself present is a settled requirement).
+  if (forDispatch) {
+    sql += ` AND NOT EXISTS (SELECT 1 FROM trips WHERE trips.driver_id = drivers.id
+      AND trips.kind <> 'shared'
+      AND trips.status IN ('accepted','en_route','arrived','boarded'))`;
+  }
   // Verified-only dispatch: only badge-verified captains are offered work.
   if (cfg.captain.verified_only_dispatch) sql += ' AND verified=1';
   const params = [];
@@ -235,9 +257,17 @@ function maintenanceGate(app, auth) {
     message: m.message || MAINTENANCE_DEFAULT_MESSAGE,
     maintenance: { enabled: true, message: m.message || MAINTENANCE_DEFAULT_MESSAGE } };
 }
+function coordNum(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
 function validCoords(lat, lng) {
-  return Number.isFinite(Number(lat)) && Number.isFinite(Number(lng)) &&
-    Math.abs(Number(lat)) <= 90 && Math.abs(Number(lng)) <= 180;
+  const la = coordNum(lat), ln = coordNum(lng);
+  return la !== null && ln !== null && Math.abs(la) <= 90 && Math.abs(ln) <= 180;
 }
 function publicTrip(t) {
   if (!t) return null;
@@ -351,7 +381,7 @@ function getTrip(id) { return row('SELECT * FROM trips WHERE id=?', id); }
 // (the rider may retry-offer, which starts a fresh search cycle).
 function offerNextDriver(trip) {
   const offered = JSON.parse(trip.offered_driver_ids || '[]');
-  const drivers = eligibleDrivers({ vehicleTypeKey: trip.vehicle_type_key, regionId: trip.region_id });
+  const drivers = eligibleDrivers({ vehicleTypeKey: trip.vehicle_type_key, regionId: trip.region_id, forDispatch: true });
   const ranked = drivers
     .filter((d) => !offered.includes(d.id))
     .map((d) => ({ d, dist: haversineKm(trip.from_lat, trip.from_lng, d.lat, d.lng) }))
@@ -468,6 +498,7 @@ route('GET', '/api/v1/regions', (req) => {
   if (kind) { sql += ' AND kind=?'; p.push(kind); }
   if (parent_id) { sql += ' AND parent_id=?'; p.push(parent_id); }
   if (active === '1') { sql += ' AND is_active=1'; }
+  else if (active === '0') { sql += ' AND is_active=0'; }
   sql += ' ORDER BY name_ar';
   return { regions: all(sql, ...p) };
 });
@@ -491,7 +522,19 @@ route('GET', '/api/v1/vehicle-types', (req) => {
 });
 route('GET', '/api/v1/fares', (req) => {
   const regionId = req.query.region_id || qusRegionId();
-  const distanceKm = req.query.distance_km ? Number(req.query.distance_km) : null;
+  let distanceKm = null;
+  if (req.query.distance_km !== undefined && req.query.distance_km !== '') {
+    distanceKm = parseMoney(req.query.distance_km);
+    if (!Number.isFinite(distanceKm) || distanceKm < 0 || distanceKm > 2000) {
+      return { status: 400, error: 'distance_invalid' };
+    }
+  }
+  if (req.query.agreed_price !== undefined && req.query.agreed_price !== '') {
+    const agreed = parseMoney(req.query.agreed_price);
+    if (!Number.isFinite(agreed) || agreed < 0) {
+      return { status: 400, error: 'invalid_agreed_price' };
+    }
+  }
   const rows = all('SELECT * FROM vehicle_types WHERE (region_id=? OR region_id IS NULL) AND active=1', regionId);
   const byKey = new Map();
   for (const r of rows) { if (!byKey.has(r.key) || r.region_id) byKey.set(r.key, r); } // region row always wins over global
@@ -514,6 +557,7 @@ route('GET', '/api/v1/drivers', (req) => {
   if (scope) { sql += ` AND region_id IN (${scope.map(() => '?').join(',')})`; p.push(...scope); }
   if (vehicle_type_key) { sql += ' AND vehicle_type_key=?'; p.push(vehicle_type_key); }
   if (online === '1') { sql += ' AND online=1'; }
+  else if (online === '0') { sql += ' AND online=0'; }
   let drivers = all(sql, ...p);
   // "Online" honestly means online AND fresh GPS (same rule as dispatch).
   if (online === '1') drivers = drivers.filter((d) => locationFresh(d));
@@ -644,7 +688,10 @@ function updateDriverPresence(params, body, auth) {
   const d = row('SELECT * FROM drivers WHERE id=? AND is_demo=0', params.id);
   if (!d) return { status: 404, error: 'driver_not_found' };
   if (!authorizeDriverSelf(auth, d.id)) return { status: 403, error: 'driver_token_required' };
-  const wantOnline = body.online === undefined ? d.online === 1 : !!body.online;
+  if (body.online !== undefined && boolField(body.online) === null) {
+    return { status: 400, error: 'invalid_boolean', field: 'online' };
+  }
+  const wantOnline = body.online === undefined ? d.online === 1 : boolField(body.online) === 1;
   const hasCoordsEarly = body.lat !== undefined && body.lng !== undefined && body.lat !== null && body.lng !== null;
   if (d.status !== 'approved' && (wantOnline || hasCoordsEarly)) {
     const error = d.status === 'pending' ? (d.held ? 'account_held' : 'account_pending')
@@ -758,7 +805,7 @@ route('POST', '/drivers/me/vehicle-change', requestVehicleChange);
 // town speed per type; null when nobody is available or no coords are given.
 const ETA_SPEED_KMH = { 'tuk-tuk': 25, motorcycle: 35, 'private-car': 40, tricycle: 25, 'quarter-truck': 35, microbus: 35, toyota: 40 };
 function availability(req) {
-  const hasCoords = req.query.lat !== undefined && req.query.lng !== undefined;
+  const hasCoords = req.query.lat !== undefined || req.query.lng !== undefined;
   if (hasCoords && !validCoords(req.query.lat, req.query.lng)) return { status: 400, error: 'invalid_coordinates' };
   const lat = hasCoords ? Number(req.query.lat) : null;
   const lng = hasCoords ? Number(req.query.lng) : null;
@@ -829,16 +876,23 @@ route('GET', '/api/v1/riders/me/status', riderMeStatus);
 route('GET', '/riders/me/status', riderMeStatus);
 
 route('POST', '/api/v1/auth/otp/request', (req, params, body) => {
-  if (!body.phone) return { status: 400, error: 'phone_required' };
-  const otp = requestOtp(body.phone);
-  if (otp.error) return { status: 503, error: otp.error, sms_sent: false, stub: true, phone: body.phone };
-  return { ...otp, phone: body.phone };
+  const phone = normalizeEgyptianPhone(body.phone);
+  if (!phone) return { status: 400, error: 'invalid_phone' };
+  const otp = requestOtp(phone);
+  if (otp.error) {
+    return { status: otp.error === 'too_many_requests' ? 429 : 503,
+      error: otp.error, sms_sent: false, stub: true, phone };
+  }
+  return { ...otp, phone };
 });
 route('POST', '/api/v1/auth/otp/verify', (req, params, body) => {
-  if (!body.phone || body.code === undefined) return { status: 400, error: 'phone_and_code_required' };
-  const v = verifyOtp(body.phone, body.code);
-  if (!v.ok) return { status: 400, error: v.reason, ...v };
-  const rider = row('SELECT * FROM riders WHERE phone=?', body.phone);
+  const phone = normalizeEgyptianPhone(body.phone);
+  if (!phone || body.code === undefined) return { status: 400, error: 'phone_and_code_required' };
+  const v = verifyOtp(phone, body.code);
+  if (!v.ok) {
+    return { status: v.reason === 'too_many_attempts' ? 429 : 400, error: v.reason, ...v };
+  }
+  const rider = row('SELECT * FROM riders WHERE phone=?', phone);
   return { verified: true, rider, token: rider ? issueToken('rider', rider.id) : undefined,
     account_status: rider ? (rider.status || 'active') : undefined,
     status_reason: rider ? (rider.status_reason || '') : undefined, dev_stub: v.dev_stub };
@@ -848,6 +902,9 @@ route('POST', '/api/v1/auth/otp/verify', (req, params, body) => {
 // rider cannot order — honest 403 with the admin's reason, never a fake
 // "server down". Returns {riderId} or an error result object.
 function riderOrderGate(body, auth) {
+  if (auth && auth.role === 'driver') {
+    return { status: 403, error: 'driver_cannot_order' };
+  }
   const riderId = (auth && auth.role === 'rider') ? auth.subjectId
     : (body.rider_id && body.rider_id !== 'anonymous' ? body.rider_id : null);
   if (!riderId) return { riderId: null };
@@ -897,9 +954,17 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
       !(auth && auth.role === 'admin')) {
     return { status: 403, error: 'section_disabled', section };
   }
+  if (body.region_id !== undefined && body.region_id !== null && body.region_id !== '' &&
+      (typeof body.region_id !== 'string' ||
+       !row('SELECT id FROM regions WHERE id=?', body.region_id))) {
+    return { status: 400, error: 'region_not_found' };
+  }
+  if (body.voice_request !== undefined && typeof body.voice_request !== 'boolean') {
+    return { status: 400, error: 'voice_request_invalid' };
+  }
   const regionId = resolveRegionForPoint(body.region_id || qusRegionId(),
     body.from_lat, body.from_lng);
-  const kind = body.kind || 'ride';
+  const kind = body.kind === undefined ? 'ride' : body.kind;
   if (!['ride', 'shipping', 'order', 'shared'].includes(kind)) return { status: 400, error: 'bad_kind' };
   if (body.from_lat === undefined || body.from_lng === undefined) return { status: 400, error: 'from_location_required' };
   if (!validCoords(body.from_lat, body.from_lng)) return { status: 400, error: 'invalid_coordinates' };
@@ -907,13 +972,19 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
       (body.to_lat != null && !validCoords(body.to_lat, body.to_lng))) {
     return { status: 400, error: 'invalid_coordinates' };
   }
-  if (!body.vehicle_type_key ||
-      !row('SELECT id FROM vehicle_types WHERE key=? AND active=1 LIMIT 1', body.vehicle_type_key)) {
-    return { status: 400, error: 'bad_vehicle_type' };
-  }
+  const vtRow = body.vehicle_type_key
+    ? row('SELECT * FROM vehicle_types WHERE key=? AND active=1 LIMIT 1', body.vehicle_type_key)
+    : null;
+  if (!vtRow) return { status: 400, error: 'bad_vehicle_type' };
+  // Kind x vehicle section must match (tricycle is never a ride, microbus
+  // is shared-only, orders ride motorcycle/tricycle only).
+  const sectionOk = kind === 'order'
+    ? ['motorcycle', 'tricycle'].includes(body.vehicle_type_key)
+    : vtRow.section === (kind === 'ride' ? 'ride' : kind);
+  if (!sectionOk) return { status: 400, error: 'vehicle_type_not_for_kind' };
   const fromName = cleanText(body.from_name, 200);
   const toName = cleanText(body.to_name, 200);
-  const cargo = cleanText(body.cargo_description, 500);
+  const cargo = cleanLongText(body.cargo_description, 500);
   if (fromName === null || toName === null || cargo === null) {
     return { status: 400, error: 'trip_fields_invalid' };
   }
@@ -924,8 +995,17 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
       return { status: 400, error: 'weight_invalid' };
     }
   }
-  const distanceKm = body.distance_km != null ? parseMoney(body.distance_km)
-    : (body.to_lat != null ? +haversineKm(body.from_lat, body.from_lng, body.to_lat, body.to_lng).toFixed(2) : null);
+  // The meter floor is computed from the REAL straight-line distance at
+  // minimum: a client-supplied distance_km can only raise it (road
+  // distance), never undercut the floor by lying small.
+  const straightKm = body.to_lat != null
+    ? +haversineKm(body.from_lat, body.from_lng, body.to_lat, body.to_lng).toFixed(2) : null;
+  const clientKm = body.distance_km != null ? parseMoney(body.distance_km) : null;
+  if (clientKm !== null && (!Number.isFinite(clientKm) || clientKm < 0 || clientKm > 2000)) {
+    return { status: 400, error: 'distance_invalid' };
+  }
+  const distanceKm = clientKm === null ? straightKm
+    : straightKm === null ? clientKm : Math.max(clientKm, straightKm);
   if (distanceKm !== null && (!Number.isFinite(distanceKm) || distanceKm < 0 || distanceKm > 2000)) {
     return { status: 400, error: 'distance_invalid' };
   }
@@ -942,6 +1022,27 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
       meter_fare: priced.meter_fare ?? undefined };
   }
   const { fare } = priced;
+  // Double-tap / retry idempotency: an identical still-active trip by the
+  // same rider seconds ago is the same order, never a second dispatch.
+  if (gate.riderId) {
+    const dup = row(`SELECT * FROM trips WHERE rider_id=? AND kind=?
+        AND vehicle_type_key=? AND from_lat=? AND from_lng=?
+        AND IFNULL(to_lat,-999)=IFNULL(?,-999) AND IFNULL(to_lng,-999)=IFNULL(?,-999)
+        AND voice_request=?
+        AND status IN ('requested','offered','accepted','en_route','arrived','boarded')
+        AND created_at >= datetime('now','-15 seconds')
+        ORDER BY created_at DESC LIMIT 1`,
+      gate.riderId, kind, body.vehicle_type_key,
+      Number(body.from_lat), Number(body.from_lng),
+      body.to_lat == null ? null : Number(body.to_lat),
+      body.to_lng == null ? null : Number(body.to_lng),
+      body.voice_request ? 1 : 0);
+    if (dup) {
+      const t = expireOfferIfNeeded(dup);
+      return { status: 200, trip: publicTrip(t), idempotent: true,
+        offer: { offered: t.status === 'offered' } };
+    }
+  }
   const id = randomUUID();
   run(`INSERT INTO trips (id, kind, rider_id, region_id, vehicle_type_key, status, from_name, from_lat, from_lng,
       to_name, to_lat, to_lng, distance_km, fare, agreed_price, pricing_mode, weight_kg, cargo_description, voice_request)
@@ -966,19 +1067,38 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
   }
   return { status: 201, trip: publicTrip(trip), offer: offered };
 });
-route('GET', '/api/v1/trips/:id', (req, params) => {
+route('GET', '/api/v1/trips/:id', (req, params, body, auth) => {
   const t = expireOfferIfNeeded(getTrip(params.id));
   if (!t) return { status: 404, error: 'trip_not_found' };
+  if (auth && (auth.role === 'rider' || auth.role === 'driver') &&
+      !tripParticipant(t, auth)) {
+    return { status: 403, error: 'not_your_trip' };
+  }
   const driver = t.driver_id ? publicDriver(row('SELECT * FROM drivers WHERE id=?', t.driver_id)) : null;
   const offeredDriver = t.current_offer_driver_id ? publicDriver(row('SELECT * FROM drivers WHERE id=?', t.current_offer_driver_id)) : null;
   return { trip: publicTrip(t), driver, offered_driver: offeredDriver,
     confirmations: all('SELECT * FROM trip_confirmations WHERE trip_id=? ORDER BY created_at', t.id) };
 });
-route('GET', '/api/v1/trips', (req) => {
+route('GET', '/api/v1/trips', (req, params, body, auth) => {
   const { rider_id, driver_id, status } = req.query;
   let sql = 'SELECT * FROM trips WHERE 1=1', p = [];
-  if (rider_id) { sql += ' AND rider_id=?'; p.push(rider_id); }
-  if (driver_id) { sql += ' AND driver_id=?'; p.push(driver_id); }
+  // Rider/driver tokens only ever list their OWN trips (no enumeration);
+  // admin and the permissive local pilot keep the filtered view.
+  if (auth && auth.role === 'rider') {
+    if ((rider_id && rider_id !== auth.subjectId) || driver_id) {
+      return { status: 403, error: 'not_your_trips' };
+    }
+    sql += ' AND rider_id=?'; p.push(auth.subjectId);
+  } else if (auth && auth.role === 'driver') {
+    if ((driver_id && driver_id !== auth.subjectId) || rider_id) {
+      return { status: 403, error: 'not_your_trips' };
+    }
+    sql += ' AND (driver_id=? OR current_offer_driver_id=?)';
+    p.push(auth.subjectId, auth.subjectId);
+  } else {
+    if (rider_id) { sql += ' AND rider_id=?'; p.push(rider_id); }
+    if (driver_id) { sql += ' AND driver_id=?'; p.push(driver_id); }
+  }
   if (status) { sql += ' AND status=?'; p.push(status); }
   sql += ' ORDER BY created_at DESC LIMIT 100';
   return { trips: all(sql, ...p).map(publicTrip) };
@@ -1072,6 +1192,11 @@ route('POST', '/api/v1/trips/:id/cancel', (req, params, body, auth) => {
   if (!trip) return { status: 404, error: 'trip_not_found' };
   if (!tripParticipant(trip, auth)) return { status: 403, error: 'not_your_trip' };
   if (trip.status === 'completed' || trip.status === 'cancelled') return { status: 409, error: 'trip_ended', trip: publicTrip(trip) };
+  // Rider already in the vehicle: the captain cannot cancel mid-ride and
+  // strand him; the rider's own cancel right stays (settled rule).
+  if (trip.status === 'boarded' && auth && auth.role === 'driver') {
+    return { status: 409, error: 'trip_boarded', trip: publicTrip(trip) };
+  }
   const cancelledBy = auth && auth.role === 'admin' ? 'admin'
     : auth && auth.role === 'driver' ? 'driver' : 'rider';
   run(`UPDATE trips SET status='cancelled', cancelled_by=?, current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`, cancelledBy, nowIso(), trip.id);
@@ -1084,6 +1209,11 @@ route('POST', '/api/v1/trips/:id/set-destination', (req, params, body, auth) => 
   const trip = getTrip(params.id);
   if (!trip) return { status: 404, error: 'trip_not_found' };
   if (!tripParticipant(trip, auth)) return { status: 403, error: 'not_your_trip' };
+  // Only the rider (or admin) moves a normal trip's destination; the
+  // captain sets it only on a voice order, where he determines the place.
+  if (auth && auth.role === 'driver' && !trip.voice_request) {
+    return { status: 403, error: 'not_your_trip' };
+  }
   if (['completed', 'cancelled', 'no_driver'].includes(trip.status)) {
     return { status: 409, error: 'trip_ended', trip: publicTrip(trip) };
   }
@@ -1093,9 +1223,23 @@ route('POST', '/api/v1/trips/:id/set-destination', (req, params, body, auth) => 
       (body.to_lat != null && !validCoords(body.to_lat, body.to_lng))) {
     return { status: 400, error: 'invalid_coordinates' };
   }
-  run('UPDATE trips SET to_name=?, to_lat=?, to_lng=?, updated_at=? WHERE id=?',
+  // Re-price from the new destination: moving farther raises the meter
+  // floor fare; an agreed price above the new floor is kept.
+  let newDistance = trip.distance_km, newFare = trip.fare;
+  if (body.to_lat != null && trip.kind !== 'shipping') {
+    newDistance = +haversineKm(trip.from_lat, trip.from_lng,
+      Number(body.to_lat), Number(body.to_lng)).toFixed(2);
+    const repriced = fareFor(trip.region_id, trip.vehicle_type_key,
+      newDistance, trip.agreed_price ?? undefined);
+    newFare = repriced.error
+      ? fareFor(trip.region_id, trip.vehicle_type_key, newDistance).fare
+      : repriced.fare;
+  }
+  run(`UPDATE trips SET to_name=?, to_lat=?, to_lng=?, distance_km=?, fare=?,
+       updated_at=? WHERE id=?`,
     toName, body.to_lat == null ? null : Number(body.to_lat),
-    body.to_lng == null ? null : Number(body.to_lng), nowIso(), trip.id);
+    body.to_lng == null ? null : Number(body.to_lng),
+    newDistance, newFare, nowIso(), trip.id);
   const t = getTrip(trip.id);
   broadcastTrip(t);
   return { trip: publicTrip(t) };
@@ -1106,9 +1250,19 @@ route('POST', '/api/v1/trips/:id/confirmations', (req, params, body, auth) => {
   if (!tripParticipant(trip, auth)) return { status: 403, error: 'not_your_trip' };
   if (!['loaded', 'delivered', 'boarded', 'completed'].includes(body.kind)) return { status: 400, error: 'bad_kind' };
   if (!['yes', 'no'].includes(body.answer)) return { status: 400, error: 'answer_must_be_yes_or_no' };
+  // 'completed' still accepts the rider's end-of-trip confirmation (the
+  // app asks after completion); cancelled/no_driver are truly ended.
+  if (['cancelled', 'no_driver'].includes(trip.status)) {
+    return { status: 409, error: 'trip_ended', trip: publicTrip(trip) };
+  }
   const existingConf = row('SELECT * FROM trip_confirmations WHERE trip_id=? AND kind=? AND answer=?',
     trip.id, body.kind, body.answer);
   if (existingConf) return { status: 200, confirmation: existingConf, idempotent: true };
+  const contradictory = row('SELECT * FROM trip_confirmations WHERE trip_id=? AND kind=?',
+    trip.id, body.kind);
+  if (contradictory) {
+    return { status: 409, error: 'confirmation_conflict', confirmation: contradictory };
+  }
   const id = randomUUID();
   run('INSERT INTO trip_confirmations (id, trip_id, kind, answer) VALUES (?,?,?,?)', id, trip.id, body.kind, body.answer);
   const c = row('SELECT * FROM trip_confirmations WHERE id=?', id);
@@ -1118,7 +1272,13 @@ route('POST', '/api/v1/trips/:id/confirmations', (req, params, body, auth) => {
   }
   return { status: 201, confirmation: c };
 });
-route('GET', '/api/v1/trips/:id/messages', (req, params) => {
+route('GET', '/api/v1/trips/:id/messages', (req, params, body, auth) => {
+  const trip = getTrip(params.id);
+  if (!trip) return { status: 404, error: 'trip_not_found' };
+  if (auth && (auth.role === 'rider' || auth.role === 'driver') &&
+      !tripParticipant(trip, auth)) {
+    return { status: 403, error: 'not_your_trip' };
+  }
   return { messages: all('SELECT * FROM trip_messages WHERE trip_id=? ORDER BY created_at', params.id) };
 });
 route('POST', '/api/v1/trips/:id/messages', (req, params, body, auth) => {
@@ -1135,9 +1295,13 @@ route('POST', '/api/v1/trips/:id/messages', (req, params, body, auth) => {
     return { status: 403, error: 'chat_disabled' };
   }
   if (!tripParticipant(trip, auth)) return { status: 403, error: 'not_your_trip' };
-  const msgBody = cleanText(body.body, 2000);
+  if (trip.status === 'cancelled') {
+    return { status: 409, error: 'trip_ended', trip: publicTrip(trip) };
+  }
+  const msgBody = cleanLongText(body.body, 2000);
   const mediaMeta = cleanText(body.media_meta, 2000);
   if (msgBody === null || mediaMeta === null) return { status: 400, error: 'message_invalid' };
+  if (!msgBody && !mediaMeta) return { status: 400, error: 'message_empty' };
   const id = randomUUID();
   run('INSERT INTO trip_messages (id, trip_id, sender_role, sender_id, kind, body, media_meta) VALUES (?,?,?,?,?,?,?)',
     id, trip.id, senderRole,
@@ -1168,13 +1332,58 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
   if (!getAppConfig().rider_sections.shared && !(auth && auth.role === 'admin')) {
     return { status: 403, error: 'section_disabled', section: 'shared' };
   }
+  if (body.region_id !== undefined && body.region_id !== null && body.region_id !== '' &&
+      (typeof body.region_id !== 'string' ||
+       !row('SELECT id FROM regions WHERE id=?', body.region_id))) {
+    return { status: 400, error: 'region_not_found' };
+  }
   const regionId = body.region_id || qusRegionId();
-  const sharedType = body.vehicle_type_key || 'microbus';
+  const sharedType = body.vehicle_type_key === undefined ? 'microbus' : body.vehicle_type_key;
+  const sharedVt = row('SELECT * FROM vehicle_types WHERE key=? AND active=1 LIMIT 1', sharedType);
+  if (!sharedVt || sharedVt.section !== 'shared') {
+    return { status: 400, error: 'bad_vehicle_type' };
+  }
+  if (!validCoords(body.from_lat, body.from_lng)) {
+    return { status: 400, error: 'invalid_coordinates' };
+  }
+  const sharedFromName = cleanText(body.from_name, 200);
+  if (sharedFromName === null) return { status: 400, error: 'from_name_invalid' };
+  let sharedDriver = null;
+  if (body.driver_id !== undefined && body.driver_id !== null && body.driver_id !== '') {
+    sharedDriver = typeof body.driver_id === 'string'
+      ? row('SELECT * FROM drivers WHERE id=? AND is_demo=0', body.driver_id) : null;
+    if (!sharedDriver || sharedDriver.status !== 'approved' ||
+        sharedDriver.vehicle_type_key !== sharedType) {
+      return { status: 400, error: 'driver_not_available' };
+    }
+    // One seat per rider per vehicle; a full vehicle refuses honestly.
+    if (gate.riderId) {
+      const dupSeat = row(`SELECT * FROM trips WHERE kind='shared' AND rider_id=?
+          AND driver_id=? AND status IN ('requested','offered','accepted')`,
+        gate.riderId, sharedDriver.id);
+      if (dupSeat) {
+        return { status: 200, trip: publicTrip(dupSeat), idempotent: true };
+      }
+    }
+    const booked = row(`SELECT COUNT(*) AS c FROM trips WHERE kind='shared'
+        AND driver_id=? AND status IN ('requested','offered','accepted')`,
+      sharedDriver.id).c;
+    if (booked >= (SEAT_CAPACITY[sharedType] || 14)) {
+      return { status: 409, error: 'vehicle_full' };
+    }
+  }
+  let sharedDistance = null;
+  if (body.distance_km != null) {
+    sharedDistance = parseMoney(body.distance_km);
+    if (!Number.isFinite(sharedDistance) || sharedDistance < 0 || sharedDistance > 2000) {
+      return { status: 400, error: 'distance_invalid' };
+    }
+  }
   // Seat requests do not require an agreed price up front, but one that is
   // sent must respect the type's conventional range / meter floor.
   let sharedFare = null, sharedAgreed = null, sharedMode = 'meter';
   if (body.agreed_price !== undefined && body.agreed_price !== null) {
-    const priced = fareFor(regionId, sharedType, body.distance_km != null ? Number(body.distance_km) : null, body.agreed_price);
+    const priced = fareFor(regionId, sharedType, sharedDistance, body.agreed_price);
     if (priced.error) {
       return { status: 400, error: priced.error, pricing_mode: priced.pricing_mode,
         conventional_min_egp: priced.conventional_min_egp ?? null,
@@ -1187,7 +1396,8 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
   const id = randomUUID();
   run(`INSERT INTO trips (id, kind, rider_id, region_id, vehicle_type_key, status, from_name, from_lat, from_lng, driver_id, fare, agreed_price, pricing_mode)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, 'shared', gate.riderId, regionId,
-    sharedType, 'requested', body.from_name || '', body.from_lat, body.from_lng, body.driver_id || null,
+    sharedType, 'requested', sharedFromName, Number(body.from_lat), Number(body.from_lng),
+    sharedDriver ? sharedDriver.id : null,
     sharedFare, sharedAgreed, sharedMode);
   return { status: 201, trip: publicTrip(getTrip(id)) };
 });
@@ -1242,8 +1452,16 @@ function validateLandmarkFields(body, { partial = false } = {}) {
   return { fields: out };
 }
 
-route('GET', '/api/v1/places', (req) => {
+route('GET', '/api/v1/places', (req, params, body, auth) => {
   const { owner_id } = req.query;
+  // Rider/driver tokens read only their own places; admin/permissive pilot
+  // name the owner explicitly.
+  if (auth && (auth.role === 'rider' || auth.role === 'driver')) {
+    if (owner_id && owner_id !== auth.subjectId) {
+      return { status: 403, error: 'not_your_places' };
+    }
+    return { places: all('SELECT * FROM places WHERE owner_id=? AND COALESCE(is_public,0)=0 ORDER BY created_at DESC', auth.subjectId) };
+  }
   if (!owner_id) return { status: 400, error: 'owner_id_required' };
   return { places: all('SELECT * FROM places WHERE owner_id=? AND COALESCE(is_public,0)=0 ORDER BY created_at DESC', owner_id) };
 });
@@ -1420,7 +1638,7 @@ function validateOfficeFields(body, existing = null) {
     out.address = address;
   }
   if (body.notes !== undefined) {
-    const notes = cleanText(body.notes, 500);
+    const notes = cleanLongText(body.notes, 500);
     if (notes === null) return { error: 'notes_invalid' };
     out.notes = notes;
   }
@@ -1435,7 +1653,10 @@ function validateOfficeFields(body, existing = null) {
 route('GET', '/api/v1/travel-offices', (req) => {
   let sql = 'SELECT * FROM travel_offices WHERE is_active=1';
   const params = [];
-  if (req.query.city) { sql += ' AND city LIKE ?'; params.push(`%${req.query.city}%`); }
+  if (req.query.city) {
+    sql += " AND city LIKE ? ESCAPE '\\'";
+    params.push('%' + String(req.query.city).replace(/[\\%_]/g, (c) => '\\' + c) + '%');
+  }
   if (req.query.region_id) { sql += ' AND region_id=?'; params.push(req.query.region_id); }
   sql += ' ORDER BY city, name';
   return { travel_offices: all(sql, ...params).map(officeView) };
@@ -1696,7 +1917,7 @@ function validateTrainFields(body, existing = null) {
     out.train_class = v;
   }
   if (body.notes !== undefined) {
-    const v = cleanText(body.notes, 500);
+    const v = cleanLongText(body.notes, 500);
     if (v === null) return { error: 'notes_invalid' };
     out.notes = v;
   }
@@ -1827,7 +2048,10 @@ route('DELETE', '/api/v1/admin/ticket-prices/trains/:id', (req, params, body, au
 // Complaints (private — admin only to list) + feed (likes only, NO comments)
 route('POST', '/api/v1/complaints', (req, params, body, auth) => {
   const type = cleanText(body.type, 40);
-  const description = cleanText(body.description, 2000);
+  const description = cleanLongText(body.description, 2000);
+  if (!['lost_item', 'driver_behavior', 'app_problem', 'other'].includes(type)) {
+    return { status: 400, error: 'bad_type' };
+  }
   const phone = normalizeEgyptianPhone(body.rider_phone);
   if (!type || !description || !phone) {
     return { status: 400, error: 'type_description_and_phone_required' };
@@ -1856,7 +2080,7 @@ route('GET', '/api/v1/feed/posts', () => {
 route('POST', '/api/v1/feed/posts', (req, params, body, auth) => {
   if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
   const title = cleanText(body.title, 200);
-  const postBody = cleanText(body.body, 5000);
+  const postBody = cleanLongText(body.body, 5000);
   const photoMeta = cleanText(body.photo_meta, 500);
   const kind = body.kind || 'news';
   if (!title || !postBody || photoMeta === null) {
@@ -1873,11 +2097,15 @@ route('POST', '/api/v1/feed/posts', (req, params, body, auth) => {
     id, kind, title, postBody, photoMeta);
   return { status: 201, post: row('SELECT * FROM feed_posts WHERE id=?', id) };
 });
-route('POST', '/api/v1/feed/posts/:id/like', (req, params, body) => {
+route('POST', '/api/v1/feed/posts/:id/like', (req, params, body, auth) => {
   const post = row('SELECT * FROM feed_posts WHERE id=?', params.id);
   if (!post) return { status: 404, error: 'post_not_found' };
-  const liker = typeof body.liker_id === 'string' && body.liker_id.length <= 80
-    ? body.liker_id : 'anonymous';
+  // The liker is the authenticated account, never a body claim (one person
+  // cannot inflate/deflate likes by inventing liker ids).
+  const liker = auth && (auth.role === 'rider' || auth.role === 'driver')
+    ? auth.subjectId
+    : typeof body.liker_id === 'string' && body.liker_id.length <= 80
+      ? body.liker_id : 'anonymous';
   const existing = row('SELECT * FROM feed_likes WHERE post_id=? AND liker_id=?', post.id, liker);
   if (existing) {
     run('DELETE FROM feed_likes WHERE post_id=? AND liker_id=?', post.id, liker);
@@ -1904,6 +2132,13 @@ function pushSubject(auth, body) {
 }
 route('POST', '/api/v1/push/tokens', (req, params, body, auth) => {
   if (!body.token) return { status: 400, error: 'token_required' };
+  if (typeof body.token !== 'string' || body.token.length > 4096) {
+    return { status: 400, error: 'token_invalid' };
+  }
+  if (body.platform !== undefined &&
+      (typeof body.platform !== 'string' || body.platform.length > 50)) {
+    return { status: 400, error: 'platform_invalid' };
+  }
   const subject = pushSubject(auth, body);
   if (!subject) return { status: 403, error: 'push_token_auth_required' };
   if (subject === 'mismatch') return { status: 403, error: 'push_token_subject_mismatch' };
@@ -1927,10 +2162,16 @@ route('DELETE', '/api/v1/push/tokens', (req, params, body, auth) => {
   }
   return { deleted: true };
 });
-route('GET', '/api/v1/notifications', (req) => {
+route('GET', '/api/v1/notifications', (req, params, body, auth) => {
   const { subject_id } = req.query;
   let sql = 'SELECT * FROM notifications_log WHERE 1=1', p = [];
-  if (subject_id) { sql += ' AND subject_id=?'; p.push(subject_id); }
+  if (auth && (auth.role === 'rider' || auth.role === 'driver')) {
+    if (subject_id && subject_id !== auth.subjectId) {
+      return { status: 403, error: 'not_your_notifications' };
+    }
+    sql += ' AND subject_id=? AND subject_role=?';
+    p.push(auth.subjectId, auth.role);
+  } else if (subject_id) { sql += ' AND subject_id=?'; p.push(subject_id); }
   sql += ' ORDER BY created_at DESC LIMIT 50';
   return { notifications: all(sql, ...p) };
 });
@@ -2324,6 +2565,9 @@ route('PUT', '/api/v1/admin/regions/:id', (req, params, body, auth) => {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
   const r = row('SELECT * FROM regions WHERE id=?', params.id);
   if (!r) return { status: 404, error: 'region_not_found' };
+  if (body.cascade !== undefined && typeof body.cascade !== 'boolean') {
+    return { status: 400, error: 'invalid_boolean', field: 'cascade' };
+  }
   const newActive = body.is_active === undefined ? r.is_active : boolField(body.is_active);
   const newPilot = body.is_pilot === undefined ? r.is_pilot : boolField(body.is_pilot);
   if (newActive === null || newPilot === null) return { status: 400, error: 'invalid_boolean' };
@@ -2526,6 +2770,29 @@ wss.on('connection', (ws, req) => {
   const role = url.searchParams.get('role') || 'rider';
   const subjectId = url.searchParams.get('subject_id') || 'anon';
   ws._role = role; ws._subject = subjectId; ws._trips = new Set();
+  // An oversized/malformed frame must kill only this socket, never the
+  // whole server (unhandled ws 'error' crashed the process: trivial DoS).
+  ws.on('error', () => { try { ws.terminate(); } catch { /* already gone */ } });
+  // Unknown roles get nothing: previously any invented role bypassed the
+  // rider/driver participant checks below.
+  if (!['rider', 'driver', 'captain', 'admin'].includes(role)) {
+    ws.close(4403, 'bad_role');
+    return;
+  }
+  if (role !== 'admin') {
+    // A token, when presented, must be real and match role+subject. (The
+    // current apps connect without one; that legacy path stays, but a
+    // forged/mismatched token is never honoured.)
+    const given = url.searchParams.get('token');
+    if (given) {
+      const rec = lookupToken(given);
+      const wantRole = role === 'captain' ? 'driver' : role;
+      if (!rec || rec.role !== wantRole || rec.subject_id !== subjectId) {
+        ws.close(4403, 'bad_token');
+        return;
+      }
+    }
+  }
   if (role === 'admin') {
     // Admin broadcasts carry driver/trip internals: the role claim alone is
     // never enough — a valid admin token is required (query param, since
@@ -2542,6 +2809,8 @@ wss.on('connection', (ws, req) => {
   ws.on('message', (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+    if (msg.trip_id !== undefined && typeof msg.trip_id !== 'string') return;
     if (msg.type === 'subscribe' && msg.trip_id) {
       const t = getTrip(msg.trip_id);
       if (!t) return;
@@ -2585,7 +2854,7 @@ wss.on('connection', (ws, req) => {
         ws.send(JSON.stringify({ type: 'error', error: 'not_your_trip' }));
         return;
       }
-      const chatBody = cleanText(msg.body, 2000);
+      const chatBody = cleanLongText(msg.body, 2000);
       const chatMedia = cleanText(msg.media_meta, 2000);
       if (chatBody === null || chatMedia === null) return;
       const chatCfg = getAppConfig();

@@ -165,6 +165,9 @@ function validateLeaf(kind, value, path) {
   if (Array.isArray(kind)) { // ['text', max]
     if (typeof value !== 'string') return bad('invalid_text');
     const t = value.trim();
+    if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/.test(t)) {
+      return bad('invalid_text');
+    }
     if (t.length > kind[1]) return bad('text_too_long');
     return { value: t };
   }

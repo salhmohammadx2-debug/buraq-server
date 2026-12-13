@@ -197,7 +197,7 @@ CREATE TABLE IF NOT EXISTS complaints (
 CREATE TABLE IF NOT EXISTS feed_posts (
   id TEXT PRIMARY KEY,
   author_role TEXT NOT NULL DEFAULT 'admin',
-  kind TEXT NOT NULL CHECK (kind IN ('found_item','news')),
+  kind TEXT NOT NULL CHECK (kind IN ('found_item','lost_item','news','announcement')),
   title TEXT NOT NULL,
   body TEXT NOT NULL,
   photo_meta TEXT DEFAULT '',
@@ -488,7 +488,43 @@ try {
   console.error('[migrate] could not create unique phone+vehicle index (existing duplicates?):', e.message);
 }
 
+// feed_posts.kind must allow lost_item/announcement (the admin handler
+// accepts them; the old CHECK made those posts a 500). Rebuild once.
+{
+  const feedSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='feed_posts'").get()?.sql || '';
+  if (feedSql && !feedSql.includes("'lost_item'")) {
+    const oldCols = tableColumns('feed_posts');
+    console.log('[migrate] rebuilding feed_posts to allow lost_item/announcement');
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      db.exec('BEGIN');
+      db.exec(`CREATE TABLE feed_posts_new (
+        id TEXT PRIMARY KEY,
+        author_role TEXT NOT NULL DEFAULT 'admin',
+        kind TEXT NOT NULL CHECK (kind IN ('found_item','lost_item','news','announcement')),
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        photo_meta TEXT DEFAULT '',
+        likes_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`);
+      const newCols = tableColumns('feed_posts_new');
+      const common = oldCols.filter((c) => newCols.includes(c)).join(', ');
+      db.exec(`INSERT INTO feed_posts_new (${common}) SELECT ${common} FROM feed_posts`);
+      db.exec('DROP TABLE feed_posts');
+      db.exec('ALTER TABLE feed_posts_new RENAME TO feed_posts');
+      db.exec('COMMIT');
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch { /* already rolled back */ }
+      throw e;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+}
+
 export function row(sql, ...params) { return db.prepare(sql).get(...params); }
 export function all(sql, ...params) { return db.prepare(sql).all(...params); }
 export function run(sql, ...params) { return db.prepare(sql).run(...params); }
 export function nowIso() { return new Date().toISOString(); }
+
