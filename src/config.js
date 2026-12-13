@@ -50,7 +50,7 @@ export const config = {
   // last GPS update is older than this is invisible to availability/dispatch.
   offerTimeoutMs: Number(process.env.OFFER_TIMEOUT_MS || fileCfg.offerTimeoutMs || 30000),
   offerSweepMs: Number(process.env.OFFER_SWEEP_MS || fileCfg.offerSweepMs || 1000),
-  locationFreshMs: Number(process.env.LOCATION_FRESH_MS || fileCfg.locationFreshMs || 120000),
+  locationFreshMs: Number(process.env.LOCATION_FRESH_MS || fileCfg.locationFreshMs || 300000),
   root: ROOT,
 };
 

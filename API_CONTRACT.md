@@ -29,7 +29,7 @@ means changing this one address — no app rebuild.
   The meter is a floor: `fare = flag_fall + per_km × distance_km`.
 - Dispatch rule: sequential, nearest driver first, one driver at a time, never
   broadcast. Only REAL registered drivers who are approved by the admin,
-  online, and have a fresh GPS fix (≤2 min) are ever offered work or counted
+  online, and have a fresh GPS fix (≤5 min) are ever offered work or counted
   in availability. Each offer expires after 30s (`OFFER_TIMEOUT_MS`) and
   passes to the next driver; when nobody remains the trip is `no_driver`.
 - No demo data: the seed creates only regions + vehicle types/fares. Drivers
@@ -127,7 +127,7 @@ binaries are NOT uploaded yet — metadata only). One pending request at a
 time (`409 vehicle_change_pending`); same type → `400 same_vehicle_type`.
 → `201 { vehicle_change, driver }`. The captain keeps working with his
 CURRENT vehicle until the admin decides.
-Location updates stamp `location_updated_at`; a fix older than 2 minutes
+Location updates stamp `location_updated_at`; a fix older than 5 minutes
 makes the driver invisible to availability and dispatch.
 
 ### `GET /api/v1/drivers?region_id=&vehicle_type_key=&online=1`
@@ -144,7 +144,10 @@ Body: `{ name, phone?, verified?, rating?, vehicle_type_key, vehicle_model?, pla
 → `{ region_id, availability: [{ type, vehicle_type_key, name_ar, section,
 online_count, nearest_eta_min, nearest_distance_km }] }` — one entry per
 active vehicle type. `online_count` counts only real, approved, online drivers
-with GPS ≤2 min old in the region (a governorate id includes its markazes).
+with GPS ≤5 min old in the region (a governorate id includes its markazes;
+a markaz id also includes its parent governorate, because a captain's
+region is derived from his GPS on every presence update — registration
+defaults to the pilot markaz and never decides where he works).
 `nearest_eta_min` is from the nearest such driver at a town speed per type
 (tuk-tuk/tricycle 25, motorcycle/quarter-truck/microbus 35, car/toyota
 40 km/h), minimum 1; `null` when nobody is available or no `lat/lng` given.

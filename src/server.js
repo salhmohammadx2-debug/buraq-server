@@ -11,7 +11,9 @@
 //  - Drivers exist only by real captain registration. No seeded/demo drivers,
 //    no seeded feed posts (old seeded rows are removed by src/migrate.js).
 //  - Dispatch offers only to real, APPROVED (admin-reviewed), online drivers
-//    whose GPS location is fresh (<= LOCATION_FRESH_MS, default 2 min).
+//    whose GPS location is fresh (<= LOCATION_FRESH_MS, default 5 min —
+//    long enough for the captain app to sit in the background on the same
+//    phone while the rider orders; the captain heartbeats every ~20s).
 //    Each offer expires after OFFER_TIMEOUT_MS (default 30s) and passes to
 //    the next driver; when nobody is left the trip is honestly 'no_driver'.
 import { createServer } from 'node:http';
@@ -84,13 +86,45 @@ function normalizeEgyptianPhone(raw) {
   else if (/^20\d{10}$/.test(v)) v = '0' + v.slice(2);
   return /^01[0125]\d{8}$/.test(v) ? v : null;
 }
-// Region scope: a markaz matches itself; a governorate matches itself plus
-// all its markazes (drivers/trips carry markaz ids in the pilot).
+// Region scope: a governorate matches itself plus all its markazes; a
+// markaz matches itself PLUS its parent governorate. The parent matters:
+// a captain's region is derived from his GPS (see regionForCoords) and
+// most markazes have no coordinates of their own, so an online captain in
+// Cairo carries gov:cairo — while the rider app may query availability /
+// create the trip with a Cairo markaz id. Without the parent in scope the
+// captain was invisible in his own city (Saleh's self-show bug).
 function regionScopeIds(regionId) {
   if (!regionId) return null; // no filtering
   const ids = [regionId];
+  const self = row('SELECT parent_id FROM regions WHERE id=?', regionId);
+  if (self && self.parent_id) ids.push(self.parent_id);
   for (const r of all('SELECT id FROM regions WHERE parent_id=?', regionId)) ids.push(r.id);
   return ids;
+}
+// The working region a GPS fix belongs to: nearest ACTIVE region with
+// coordinates, within the same radius the apps use to decide "inside"
+// (governorate capital 55 km, markaz centre 25 km). Null when the fix is
+// outside every activated region — the caller then keeps the old region.
+function regionForCoords(lat, lng) {
+  let best = null, bestKm = Infinity;
+  for (const r of all('SELECT * FROM regions WHERE is_active=1 AND lat IS NOT NULL AND lng IS NOT NULL')) {
+    const radiusKm = r.kind === 'governorate' ? 55 : 25;
+    const km = haversineKm(lat, lng, r.lat, r.lng);
+    if (km <= radiusKm && km < bestKm) { best = r; bestKm = km; }
+  }
+  return best ? best.id : null;
+}
+// A client may send a stale region_id (the rider app defaults to the
+// pilot markaz until its GPS match lands) while the pickup point itself
+// is in another activated region. The point wins when it clearly belongs
+// elsewhere; a consistent region_id (markaz of that governorate, etc.)
+// is kept as sent.
+function resolveRegionForPoint(regionId, lat, lng) {
+  if (lat == null || lng == null || !validCoords(lat, lng)) return regionId;
+  const pointRegion = regionForCoords(Number(lat), Number(lng));
+  if (!pointRegion || pointRegion === regionId) return regionId;
+  const scope = regionScopeIds(regionId) || [];
+  return scope.includes(pointRegion) ? regionId : pointRegion;
 }
 function locationFresh(d, now = Date.now()) {
   if (!d || d.lat == null || d.lng == null || !d.location_updated_at) return false;
@@ -402,8 +436,13 @@ function updateDriverPresence(params, body, auth) {
   const lat = hasCoords ? Number(body.lat) : d.lat;
   const lng = hasCoords ? Number(body.lng) : d.lng;
   if (wantOnline && (lat == null || lng == null)) return { status: 400, error: 'location_required' };
-  run('UPDATE drivers SET lat=?, lng=?, online=?, location_updated_at=?, updated_at=? WHERE id=?',
-    lat, lng, wantOnline ? 1 : 0,
+  // Presence carries the captain's REAL region: registration defaults to
+  // the pilot markaz (Qus) and the captain app sends no region_id, so
+  // without this an approved captain online in Cairo stayed registered
+  // to Qus and never appeared in Cairo availability/dispatch.
+  const regionId = hasCoords ? (regionForCoords(lat, lng) || d.region_id) : d.region_id;
+  run('UPDATE drivers SET lat=?, lng=?, online=?, region_id=?, location_updated_at=?, updated_at=? WHERE id=?',
+    lat, lng, wantOnline ? 1 : 0, regionId,
     hasCoords ? nowIso() : d.location_updated_at, nowIso(), d.id);
   const updated = row('SELECT * FROM drivers WHERE id=?', d.id);
   emitToAdmins({ type: 'driver.location', driver: publicDriver(updated) });
@@ -482,15 +521,15 @@ route('POST', '/api/v1/drivers/me/vehicle-change', requestVehicleChange);
 route('POST', '/drivers/me/vehicle-change', requestVehicleChange);
 
 // Availability per vehicle type: only real, active, online drivers with a
-// fresh GPS fix (<=2 min). ETA from the nearest such driver at a sensible
+// fresh GPS fix (<=5 min). ETA from the nearest such driver at a sensible
 // town speed per type; null when nobody is available or no coords are given.
 const ETA_SPEED_KMH = { 'tuk-tuk': 25, motorcycle: 35, 'private-car': 40, tricycle: 25, 'quarter-truck': 35, microbus: 35, toyota: 40 };
 function availability(req) {
-  const regionId = req.query.region_id || qusRegionId();
   const hasCoords = req.query.lat !== undefined && req.query.lng !== undefined;
   if (hasCoords && !validCoords(req.query.lat, req.query.lng)) return { status: 400, error: 'invalid_coordinates' };
   const lat = hasCoords ? Number(req.query.lat) : null;
   const lng = hasCoords ? Number(req.query.lng) : null;
+  const regionId = resolveRegionForPoint(req.query.region_id || qusRegionId(), lat, lng);
   const typeRows = all('SELECT * FROM vehicle_types WHERE (region_id=? OR region_id IS NULL) AND active=1 ORDER BY section, key', regionId);
   const byKey = new Map();
   for (const r of typeRows) { if (!byKey.has(r.key) || r.region_id) byKey.set(r.key, r); }
@@ -550,7 +589,8 @@ route('POST', '/api/v1/auth/otp/verify', (req, params, body) => {
 
 // Trips
 route('POST', '/api/v1/trips', (req, params, body, auth) => {
-  const regionId = body.region_id || qusRegionId();
+  const regionId = resolveRegionForPoint(body.region_id || qusRegionId(),
+    body.from_lat, body.from_lng);
   const kind = body.kind || 'ride';
   if (!['ride', 'shipping', 'order', 'shared'].includes(kind)) return { status: 400, error: 'bad_kind' };
   if (body.from_lat === undefined || body.from_lng === undefined) return { status: 400, error: 'from_location_required' };
@@ -1177,9 +1217,11 @@ wss.on('connection', (ws, req) => {
     if (msg.type === 'location' && msg.trip_id) {
       // Driver live location: stored on the driver row, broadcast to the trip room.
       if (msg.driver_id && validCoords(msg.lat, msg.lng) && (role !== 'driver' || subjectId === msg.driver_id)) {
-        run(`UPDATE drivers SET lat=?, lng=?, location_updated_at=?, updated_at=?
+        const regionId = regionForCoords(Number(msg.lat), Number(msg.lng));
+        run(`UPDATE drivers SET lat=?, lng=?, region_id=COALESCE(?, region_id),
+             location_updated_at=?, updated_at=?
              WHERE id=? AND is_demo=0 AND status='approved'`,
-          Number(msg.lat), Number(msg.lng), nowIso(), nowIso(), msg.driver_id);
+          Number(msg.lat), Number(msg.lng), regionId, nowIso(), nowIso(), msg.driver_id);
       }
       emitToTrip(msg.trip_id, { type: 'trip.location', trip_id: msg.trip_id, lat: msg.lat, lng: msg.lng, driver_id: msg.driver_id || null });
     }
