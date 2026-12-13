@@ -105,6 +105,12 @@ CREATE TABLE IF NOT EXISTS drivers (
   subscription_started_at TEXT,
   subscription_expires_at TEXT,
   subscription_amount_egp REAL,
+  -- Offers (Saleh): 'free_first_month' | 'paid' | 'admin_grant' | ''.
+  -- device_hash is SHA-256 of the app-supplied device_id (Android ID);
+  -- the raw device id is never stored. See src/offers.js.
+  subscription_plan TEXT NOT NULL DEFAULT '',
+  device_hash TEXT,
+  offer_conflict_identity_id TEXT,
   last_login_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -141,6 +147,14 @@ CREATE TABLE IF NOT EXISTS riders (
   password_hash TEXT,
   password_updated_at TEXT,
   last_login_at TEXT,
+  -- Rider free trips (Saleh): 3 free ride trips per 6-month period,
+  -- bound to device+phone+account in offer_identities (src/offers.js).
+  device_hash TEXT,
+  offer_conflict_identity_id TEXT,
+  free_trip_period_started_at TEXT,
+  free_trip_period_ends_at TEXT,
+  free_trips_total INTEGER NOT NULL DEFAULT 0,
+  free_trips_used INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -263,6 +277,16 @@ CREATE TABLE IF NOT EXISTS trips (
   -- stamps when the sweeper actually sent it to dispatch.
   scheduled_at TEXT,
   dispatched_at TEXT,
+  -- Free-trip fare application: fare=0 honestly, original/discount kept.
+  -- free_trip_status: reserved (at booking) -> consumed (completed) or
+  -- released (cancelled / no_driver, counter restored). discount_egp is
+  -- SHARED with the coupon snapshot below (they never stack on one ride)
+  -- and stays nullable: a coupon on a not-yet-priced shipping quote has
+  -- discount_egp/payable_egp NULL until the quote is accepted.
+  original_fare_egp REAL,
+  free_trip INTEGER NOT NULL DEFAULT 0,
+  free_trip_status TEXT NOT NULL DEFAULT '',
+  free_trip_period_started_at TEXT,
   captain_cancel_count INTEGER NOT NULL DEFAULT 0,
   cancelled_by TEXT DEFAULT '',
   -- Discount coupon snapshot on the trip (suggestion 12): fare stays the
@@ -539,6 +563,71 @@ CREATE TABLE IF NOT EXISTS trip_captain_cancels (
   driver_id TEXT,
   reason TEXT NOT NULL DEFAULT '',
   from_status TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- ---------- offers: captain free first month + rider free trips ----------
+-- Global per-offer switch (admin stop/re-enable). One row per offer kind.
+CREATE TABLE IF NOT EXISTS offer_controls (
+  offer_kind TEXT PRIMARY KEY CHECK (offer_kind IN ('captain_free_month','rider_free_trips')),
+  enabled INTEGER NOT NULL DEFAULT 1,
+  stopped_at TEXT,
+  updated_by TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+-- Eligibility identity: the anti-abuse binding. It SURVIVES account
+-- deletion, so delete + re-register on the same device/phone gets no new
+-- freebie. Only hashes are stored (phone/device/account), never raw ids.
+CREATE TABLE IF NOT EXISTS offer_identities (
+  id TEXT PRIMARY KEY,
+  offer_kind TEXT NOT NULL CHECK (offer_kind IN ('captain_free_month','rider_free_trips')),
+  account_role TEXT NOT NULL CHECK (account_role IN ('rider','driver')),
+  account_id TEXT,
+  phone_hash TEXT,
+  device_hash TEXT,
+  status TEXT NOT NULL DEFAULT 'eligible'
+    CHECK (status IN ('eligible','granted','disabled')),
+  person_disabled INTEGER NOT NULL DEFAULT 0,
+  disabled_reason TEXT NOT NULL DEFAULT '',
+  paused_since TEXT,
+  granted_at TEXT,
+  period_started_at TEXT,
+  period_ends_at TEXT,
+  trips_total INTEGER NOT NULL DEFAULT 0,
+  trips_used INTEGER NOT NULL DEFAULT 0,
+  free_expires_at TEXT,
+  conflict_reason TEXT NOT NULL DEFAULT '',
+  conflict_at TEXT,
+  reset_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+-- Every phone/device/account key ever bound to an identity (a captain who
+-- changes phones does not free his old device for a second free month).
+CREATE TABLE IF NOT EXISTS offer_identity_keys (
+  id TEXT PRIMARY KEY,
+  identity_id TEXT NOT NULL REFERENCES offer_identities(id),
+  offer_kind TEXT NOT NULL,
+  key_type TEXT NOT NULL CHECK (key_type IN ('phone','device','account')),
+  key_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  last_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(offer_kind, key_type, key_hash)
+);
+-- Offer audit: grants, reservations, consumption, releases, conflicts and
+-- every admin control (toggle/reset-all/per-person). No raw device/phone.
+CREATE TABLE IF NOT EXISTS offer_audit (
+  id TEXT PRIMARY KEY,
+  event TEXT NOT NULL,
+  offer_kind TEXT NOT NULL DEFAULT '',
+  account_role TEXT NOT NULL DEFAULT '',
+  account_id TEXT NOT NULL DEFAULT '',
+  identity_id TEXT NOT NULL DEFAULT '',
+  trip_id TEXT NOT NULL DEFAULT '',
+  actor TEXT NOT NULL DEFAULT 'system',
+  reason TEXT NOT NULL DEFAULT '',
+  details TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -1038,6 +1127,40 @@ db.exec(`UPDATE complaints SET status='received'
            ON complaints(target_rider_id);
          CREATE INDEX IF NOT EXISTS idx_captain_rider_blocks_rider
            ON captain_rider_blocks(rider_id);`);
+
+// ---------- offers migrations (idempotent, existing DBs) ----------
+addColumnIfMissing('drivers', 'subscription_plan', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('drivers', 'device_hash', 'TEXT');
+addColumnIfMissing('drivers', 'offer_conflict_identity_id', 'TEXT');
+addColumnIfMissing('riders', 'device_hash', 'TEXT');
+addColumnIfMissing('riders', 'offer_conflict_identity_id', 'TEXT');
+addColumnIfMissing('riders', 'free_trip_period_started_at', 'TEXT');
+addColumnIfMissing('riders', 'free_trip_period_ends_at', 'TEXT');
+addColumnIfMissing('riders', 'free_trips_total', 'INTEGER NOT NULL DEFAULT 0');
+addColumnIfMissing('riders', 'free_trips_used', 'INTEGER NOT NULL DEFAULT 0');
+addColumnIfMissing('trips', 'original_fare_egp', 'REAL');
+addColumnIfMissing('trips', 'discount_egp', 'REAL'); // shared with coupons; NULL = pending fare
+addColumnIfMissing('trips', 'free_trip', 'INTEGER NOT NULL DEFAULT 0');
+addColumnIfMissing('trips', 'free_trip_status', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('trips', 'free_trip_period_started_at', 'TEXT');
+db.exec(`UPDATE drivers SET subscription_plan = COALESCE(subscription_plan, '');
+         UPDATE riders SET free_trips_total = COALESCE(free_trips_total, 0),
+           free_trips_used = COALESCE(free_trips_used, 0);
+         UPDATE trips SET free_trip = COALESCE(free_trip, 0),
+           free_trip_status = COALESCE(free_trip_status, '');
+         INSERT OR IGNORE INTO offer_controls (offer_kind, enabled)
+           VALUES ('captain_free_month', 1), ('rider_free_trips', 1);
+         CREATE INDEX IF NOT EXISTS idx_offer_identities_account
+           ON offer_identities(offer_kind, account_id);
+         CREATE INDEX IF NOT EXISTS idx_offer_keys_lookup
+           ON offer_identity_keys(offer_kind, key_type, key_hash);
+         CREATE INDEX IF NOT EXISTS idx_offer_audit_created
+           ON offer_audit(created_at);
+         CREATE INDEX IF NOT EXISTS idx_offer_audit_account
+           ON offer_audit(account_role, account_id, created_at);
+         CREATE INDEX IF NOT EXISTS idx_trips_free_reserved
+           ON trips(rider_id, free_trip_status);`);
+
 export function row(sql, ...params) { return db.prepare(sql).get(...params); }
 export function all(sql, ...params) { return db.prepare(sql).all(...params); }
 export function run(sql, ...params) { return db.prepare(sql).run(...params); }

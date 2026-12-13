@@ -35,6 +35,13 @@
 //    payable_egp is the cash price); mutual rider<->captain blocks that
 //    dispatch/availability/shared matching always exclude both ways;
 //    admin demand statistics by Cairo hour/day/place/section.
+//  - Offers (src/offers.js): captain first month free, then the admin-set
+//    monthly price; rider 3 free ride trips every 6 months (fare 0,
+//    original fare kept). Eligibility is bound server-side to
+//    device_id+phone+account hashes and survives deletion/reinstall.
+//    Admin controls: per-offer global stop/re-enable, reset-all,
+//    per-person reset/disable/enable/adjust, full audit log. A coupon and
+//    a free trip never stack on one ride (see createTrip).
 //  - App-config (admin remote controls, fixed fields only — src/app-config.js):
 //    maintenance, section toggles, voice order, verified-only dispatch and
 //    the offer timeout are ENFORCED here, never trusted to the client.
@@ -61,6 +68,14 @@ import { registerGrowthRoutes, isBlockedPair, blockedDriverIdsForRider,
   syncCouponForTrip, reactivateCouponForTrip, couponViewForTrip,
   tripCouponBasisFare, peakAlertsPayload, checkPeakTransitions,
   ensurePeakSeed } from './growth.js';
+import { parseDeviceId, bindDevice, ensureRiderOffer, ensureCaptainOffer,
+  freeTripsView, subscriptionView as offerSubscriptionView,
+  subscriptionBlocksWork, planFreeTrip, markFreeTripReserved, settleFreeTrip,
+  getOfferControls, setOfferEnabled, resetAllOffers, setPersonOfferDisabled,
+  resetPersonEligibility, adjustRiderFreeTrips, resetRiderPeriod,
+  adminGrantCaptainFreeMonth, markCaptainPaid, normalizeOfferKind,
+  listOfferAudit, lookupEligibility, adminOfferViewFor, offerCounts,
+  auditOffer, addMonths, monthlyPriceEgp } from './offers.js';
 
 seedIfEmpty();
 runDemoCleanup(); // remove old seeded demo drivers/feed from existing DBs (once, exact-match)
@@ -70,6 +85,16 @@ function reqMeta(req) {
   return { ip: req?.ip || req?.socket?.remoteAddress || '',
     userAgent: req?.headers?.['user-agent'] || '',
     deviceLabel: '' };
+}
+// Offer device binding: parse + bind the app's device_id for an account,
+// then let the offer engine grant/claim. Returns the fresh account row or
+// an error result. Absent device_id is fine (eligibility stays pending).
+function bindOfferDevice(role, acct, req, body = {}) {
+  const parsed = parseDeviceId(req, body);
+  if (parsed.error) return { errorResult: { status: 400, error: parsed.error } };
+  let fresh = bindDevice(role, acct, parsed.deviceId);
+  fresh = role === 'rider' ? ensureRiderOffer(fresh) : ensureCaptainOffer(fresh);
+  return { account: fresh };
 }
 const VERSION = '0.4.0-real-accounts';
 
@@ -165,7 +190,8 @@ function publicDriver(d) {
   if (!d) return null;
   // Rider-facing view: phone and documents NEVER leave the server toward riders.
   const { phone, documents_meta, is_demo, reject_reason, status_reason, held, password_hash,
-    subscription_started_at, subscription_expires_at, subscription_amount_egp, ...rest } = d;
+    subscription_started_at, subscription_expires_at, subscription_amount_egp,
+    subscription_plan, device_hash, offer_conflict_identity_id, ...rest } = d;
   return { ...rest, work_mode: driverWorkMode(d),
     verified: d.verified ? 1 : 0, online: d.online ? 1 : 0 };
 }
@@ -173,7 +199,8 @@ function selfDriver(d) {
   // The captain's own view (registration / online responses): includes his
   // own phone and submitted-documents metadata.
   if (!d) return null;
-  const { documents_meta, is_demo, password_hash, ...rest } = d;
+  const { documents_meta, is_demo, password_hash, device_hash,
+    offer_conflict_identity_id, ...rest } = d;
   let documents = {};
   try { documents = JSON.parse(documents_meta || '{}'); } catch { documents = {}; }
   return { ...rest, ...workModeView(d), documents, has_password: !!d.password_hash,
@@ -182,13 +209,14 @@ function selfDriver(d) {
 function adminDriver(d) {
   if (!d) return null;
   const completed = row("SELECT COUNT(*) AS c FROM trips WHERE driver_id=? AND status='completed'", d.id).c;
-  return { ...selfDriver(d), completed_trips: completed, has_password: !!d.password_hash };
+  return { ...selfDriver(d), completed_trips: completed, has_password: !!d.password_hash,
+    offer: adminOfferViewFor('driver', d) };
 }
 // Rider views: password_hash NEVER leaves the server in any payload.
 function riderView(r) {
   if (!r) return null;
-  const { password_hash, ...rest } = r;
-  return { ...rest, has_password: !!password_hash };
+  const { password_hash, device_hash, offer_conflict_identity_id, ...rest } = r;
+  return { ...rest, has_password: !!password_hash, free_trips: freeTripsView(r) };
 }
 function adminAccountView(a) {
   if (!a) return null;
@@ -209,6 +237,9 @@ function driverEarnings(driverId) {
     week: sum("AND updated_at>=datetime('now','-7 days')"),
     month: sum("AND updated_at>=datetime('now','-30 days')"),
     total: sum(''),
+    free_trips_completed: row(`SELECT COUNT(*) AS c FROM trips
+      WHERE driver_id=? AND status='completed' AND free_trip_status='consumed'`,
+      driverId).c,
     currency: 'EGP', payment: 'cash',
   };
 }
@@ -227,29 +258,11 @@ function driverRatingSummary(driverId) {
     rating_recent_count: recent.c, rating_window: RATING_WINDOW,
     rating_all_time: allTime.c ? +Number(allTime.avg).toFixed(2) : null };
 }
-// Captain subscription expiry + reminder data (Saleh). The admin sets the
-// expiry (POST /admin/drivers/:id/subscription); no expiry set = honestly
-// 'none' (the amount is still to be decided by Saleh — never invented).
-// Reminder levels: expired / expiring_soon (<=3 days) / active / none.
+// Captain subscription state (src/offers.js): free first month, then the
+// admin-set monthly price; expiry/reminder/enforcement/eligibility in one
+// view. No expiry + no price = honestly 'none' (price never invented).
 function subscriptionView(d, now = Date.now()) {
-  const expiresAt = d?.subscription_expires_at || null;
-  if (!expiresAt) {
-    return { status: 'none', expires_at: null, started_at: d?.subscription_started_at || null,
-      amount_egp: d?.subscription_amount_egp ?? null, days_left: null,
-      reminder: { needed: false, level: 'none', message_ar: '' } };
-  }
-  const msLeft = new Date(expiresAt).getTime() - now;
-  const daysLeft = Math.ceil(msLeft / 86400000);
-  const status = msLeft <= 0 ? 'expired' : daysLeft <= 3 ? 'expiring_soon' : 'active';
-  const message = status === 'expired'
-    ? 'اشتراكك خلص. جدّد الاشتراك عشان تكمل شغل على بُراق.'
-    : status === 'expiring_soon'
-      ? `اشتراكك هيخلص كمان ${daysLeft} ${daysLeft === 1 ? 'يوم' : 'أيام'}. جدّده قبل ما يخلص.`
-      : '';
-  return { status, expires_at: expiresAt,
-    started_at: d.subscription_started_at || null,
-    amount_egp: d.subscription_amount_egp ?? null, days_left: daysLeft,
-    reminder: { needed: status !== 'active', level: status, message_ar: message } };
+  return offerSubscriptionView(d, now);
 }
 // Weekly earnings report (Saleh): last 7 calendar days (UTC, like
 // driverEarnings), day-by-day breakdown, by-kind totals, previous-week
@@ -261,14 +274,14 @@ function driverWeeklyReport(driverId) {
   for (let i = 6; i >= 0; i--) {
     const date = dayKey(i);
     const r = row(`SELECT COUNT(*) AS trips,
-        COALESCE(SUM(COALESCE(fare, agreed_price, 0)),0) AS total
+        COALESCE(SUM(COALESCE(payable_egp, fare, agreed_price, 0)),0) AS total
       FROM trips WHERE driver_id=? AND status='completed' AND date(updated_at)=?`,
       driverId, date);
     days.push({ date, trips: r.trips, total_egp: +Number(r.total).toFixed(2) });
   }
   const sumRange = (fromDaysAgo, toDaysAgo) => {
     const r = row(`SELECT COUNT(*) AS trips,
-        COALESCE(SUM(COALESCE(fare, agreed_price, 0)),0) AS total
+        COALESCE(SUM(COALESCE(payable_egp, fare, agreed_price, 0)),0) AS total
       FROM trips WHERE driver_id=? AND status='completed'
         AND date(updated_at) BETWEEN ? AND ?`,
       driverId, dayKey(fromDaysAgo), dayKey(toDaysAgo));
@@ -277,7 +290,7 @@ function driverWeeklyReport(driverId) {
   const week = sumRange(6, 0);
   const prevWeek = sumRange(13, 7);
   const byKind = all(`SELECT kind, COUNT(*) AS trips,
-      COALESCE(SUM(COALESCE(fare, agreed_price, 0)),0) AS total
+      COALESCE(SUM(COALESCE(payable_egp, fare, agreed_price, 0)),0) AS total
     FROM trips WHERE driver_id=? AND status='completed'
       AND date(updated_at) BETWEEN ? AND ? GROUP BY kind ORDER BY total DESC`,
     driverId, dayKey(6), dayKey(0))
@@ -519,7 +532,10 @@ function eligibleDrivers({ vehicleTypeKey = null, regionId = null, forDispatch =
   const scope = regionScopeIds(regionId);
   if (scope) { sql += ` AND region_id IN (${scope.map(() => '?').join(',')})`; params.push(...scope); }
   const now = Date.now();
-  return all(sql, ...params).filter((d) => locationFresh(d, now));
+  // Subscription enforcement: an expired/unpaid captain (once a monthly
+  // price is set) is never counted or offered work. See src/offers.js.
+  return all(sql, ...params).filter((d) => locationFresh(d, now) &&
+    !subscriptionBlocksWork(d));
 }
 // Maintenance gate (app-config): 403 {error:'maintenance', message} for the
 // named app when the admin turned it on. Admin is never blocked. Returns
@@ -555,6 +571,14 @@ function publicTrip(t) {
     : t.dispatched_at ? 'dispatched'
     : t.status === 'cancelled' ? 'cancelled' : 'scheduled';
   out.dispatch_at = t.scheduled_at || null;
+  // Free trip: fare is honestly 0, the original fare and discount are kept
+  // visible to rider, captain and admin. amount_due_egp is what is paid.
+  out.free_trip = t.free_trip ? 1 : 0;
+  out.is_free_trip = !!t.free_trip;
+  out.free_trip_status = t.free_trip_status || '';
+  out.original_fare_egp = t.original_fare_egp ?? null;
+  out.discount_egp = t.discount_egp ?? 0;
+  out.amount_due_egp = t.fare ?? null;
   if (t.kind === 'shared') {
     // Saleh: the vehicle price is split among the passengers, nobody pays
     // it alone. `fare` is ONE passenger's share; total/per_passenger/
@@ -578,15 +602,24 @@ function publicTrip(t) {
   }
   if (t.kind === 'order') out.order_pricing = orderPricingView(t.distance_km);
   // Coupon (suggestion 12): fare stays GROSS; payable is the cash price.
+  // Free trip (offers): fare is 0 and original_fare_egp is the gross. The
+  // two never stack on one ride, so exactly one of them prices the trip;
+  // amount_due_egp is always the cash actually paid.
   const coupon = couponViewForTrip(t);
-  const grossFare = t.kind === 'shared' ? out.fare : (t.fare ?? null);
+  const grossFare = t.kind === 'shared' ? out.fare
+    : (t.free_trip && t.original_fare_egp != null
+        ? t.original_fare_egp : (t.fare ?? null));
   out.coupon = coupon;
   out.coupon_code = t.coupon_code || '';
   out.coupon_status = t.coupon_status || '';
-  out.fare_before_discount_egp = coupon ? coupon.fare_before_discount_egp : grossFare;
-  out.discount_egp = coupon ? coupon.discount_egp : 0;
-  out.payable_egp = coupon ? coupon.payable_egp : grossFare;
+  out.fare_before_discount_egp = coupon
+    ? coupon.fare_before_discount_egp : grossFare;
+  out.discount_egp = coupon ? coupon.discount_egp
+    : (t.free_trip ? (t.discount_egp ?? grossFare ?? 0) : 0);
+  out.payable_egp = coupon ? coupon.payable_egp
+    : (t.free_trip ? 0 : grossFare);
   out.fare_after_discount_egp = out.payable_egp;
+  out.amount_due_egp = out.payable_egp;
   return out;
 }
 function vehicleTypeFor(regionId, vehicleKey) {
@@ -891,6 +924,7 @@ function offerNextDriver(trip) {
            current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`,
       nowIso(), trip.id);
     syncCouponForTrip(getTrip(trip.id));
+    settleFreeTrip(getTrip(trip.id), 'released');
     const t = getTrip(trip.id);
     broadcastTrip(t);
     notifyTripEvent(t, 'لا يوجد سواق متاح', 'لا يوجد سواق متاح من هذا النوع الآن. حاول مرة أخرى.');
@@ -916,7 +950,10 @@ function offerNextDriver(trip) {
     run(`UPDATE trips SET status='no_driver', offer_status=?,
            current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`,
       noDriverReason, nowIso(), trip.id);
-    syncCouponForTrip(getTrip(trip.id)); // released, never burned
+    syncCouponForTrip(getTrip(trip.id)); // coupon released, never burned
+    // No captain took it: the reserved free trip goes back to the rider
+    // (retry-offer re-reserves it if still available).
+    settleFreeTrip(getTrip(trip.id), 'released');
     const t = getTrip(trip.id);
     broadcastTrip(t);
     notifyTripEvent(t, 'لا يوجد سواق متاح', 'لا يوجد سواق متاح من هذا النوع الآن. حاول مرة أخرى.');
@@ -1171,12 +1208,17 @@ route('GET', '/api/v1/drivers', (req, params, body, auth) => {
   // available vehicle — they can never be matched (suggestion 14).
   if (auth && auth.role === 'rider') {
     const blocked = blockedDriverIdsForRider(auth.subjectId);
+    for (const id of complaintBlockedDriverIdsForRider(auth.subjectId)) {
+      blocked.add(id);
+    }
     if (blocked.size) drivers = drivers.filter((d) => !blocked.has(d.id));
   }
   return { drivers: drivers.map(publicDriver) };
 });
 route('POST', '/api/v1/drivers', (req, params, body, auth) => {
   if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const devParsed = parseDeviceId(req, body);
+  if (devParsed.error) return { status: 400, error: devParsed.error };
   const name = cleanText(body.name, 120);
   if (!name) return { status: 400, error: 'name_required' };
   const phone = body.phone ? normalizeEgyptianPhone(body.phone) : null;
@@ -1227,7 +1269,9 @@ route('POST', '/api/v1/drivers', (req, params, body, auth) => {
     body.status === 'suspended' ? 'suspended' : 'approved', // admin-created = approved
     JSON.stringify(documents),
     hasCoords ? nowIso() : null);
-  return { status: 201, driver: adminDriver(row('SELECT * FROM drivers WHERE id=?', id)) };
+  const createdDriver = bindOfferDevice('driver',
+    row('SELECT * FROM drivers WHERE id=?', id), req, body).account;
+  return { status: 201, driver: adminDriver(createdDriver) };
 });
 
 // Captain registration (real driver) = an APPLICATION pending admin
@@ -1283,6 +1327,8 @@ function applyPasswordClaim(table, existing, body, role, identifier, meta) {
   return false;
 }
 function registerDriver(req, params, body, auth) {
+  const devParsed = parseDeviceId(req, body);
+  if (devParsed.error) return { status: 400, error: devParsed.error };
   const name = cleanText(body.name, 120) || '';
   const phone = normalizeEgyptianPhone(body.phone);
   const vehicleType = body.vehicle_type || body.vehicle_type_key;
@@ -1354,7 +1400,8 @@ function registerDriver(req, params, body, auth) {
       reapplying ? 1 : 0, reapplying ? 1 : 0,
       reapplying ? 1 : 0, nextWorkMode, nowIso(), existing.id);
     run('UPDATE drivers SET last_login_at=? WHERE id=?', nowIso(), existing.id);
-    const driver = row('SELECT * FROM drivers WHERE id=?', existing.id);
+    const driver = bindOfferDevice('driver',
+      row('SELECT * FROM drivers WHERE id=?', existing.id), req, body).account;
     auditAuth(reapplying ? 'register' : 'login', { role: 'driver', subjectId: driver.id,
       identifier: phone, reason: reapplying ? 'reapply' : 're_register', ...meta });
     return { status: 200, driver: selfDriver(driver),
@@ -1372,7 +1419,8 @@ function registerDriver(req, params, body, auth) {
     0, tier, 'pending', JSON.stringify(documents),
     body.password !== undefined ? hashPassword(body.password) : null,
     body.password !== undefined ? nowIso() : null, nowIso());
-  const driver = row('SELECT * FROM drivers WHERE id=?', id);
+  const driver = bindOfferDevice('driver',
+    row('SELECT * FROM drivers WHERE id=?', id), req, body).account;
   auditAuth('register', { role: 'driver', subjectId: driver.id, identifier: phone, ...meta });
   return { status: 201, driver: selfDriver(driver),
     ...issueSession('driver', driver.id, meta), existing: false };
@@ -1436,10 +1484,12 @@ function setDriverWorkMode(d, mode) {
   return { driver: selfDriver(updated), ...workModeView(updated),
     work_mode_changed: !v.unchanged };
 }
-function updateDriverPresence(params, body, auth) {
+function updateDriverPresence(params, body, auth, req = null) {
   const d = row('SELECT * FROM drivers WHERE id=? AND is_demo=0', params.id);
   if (!d) return { status: 404, error: 'driver_not_found' };
   if (!authorizeDriverSelf(auth, d.id)) return { status: 403, error: 'driver_token_required' };
+  const devBound = bindOfferDevice('driver', d, req, body);
+  if (devBound.errorResult) return devBound.errorResult;
   if (body.online !== undefined && boolField(body.online) === null) {
     return { status: 400, error: 'invalid_boolean', field: 'online' };
   }
@@ -1470,6 +1520,18 @@ function updateDriverPresence(params, body, auth) {
     const maint = maintenanceGate('captain', auth);
     if (maint) return { ...maint, driver: selfDriver(d) };
   }
+  // Subscription enforcement (admin exempt from the refusal, but dispatch
+  // still excludes a blocked captain — availability stays honest).
+  const freshDriver = row('SELECT * FROM drivers WHERE id=?', d.id);
+  if (wantOnline && subscriptionBlocksWork(freshDriver) &&
+      !(auth && auth.role === 'admin')) {
+    run('UPDATE drivers SET online=0, updated_at=? WHERE id=?', nowIso(), d.id);
+    const sub = subscriptionView(freshDriver);
+    return { status: 403, error: sub.enforcement.reason,
+      message: sub.reminder.message_ar ||
+        'اشتراكك مش شغال دلوقتي. جدّد الاشتراك عشان تكمل شغل على بُراق.',
+      subscription: sub, driver: selfDriver(freshDriver) };
+  }
   const hasCoords = body.lat !== undefined && body.lng !== undefined && body.lat !== null && body.lng !== null;
   if (hasCoords && !validCoords(body.lat, body.lng)) return { status: 400, error: 'invalid_coordinates' };
   const lat = hasCoords ? Number(body.lat) : d.lat;
@@ -1490,9 +1552,9 @@ function updateDriverPresence(params, body, auth) {
   }
   return { driver: selfDriver(updated) };
 }
-route('PUT', '/api/v1/drivers/:id/location', (req, params, body, auth) => updateDriverPresence(params, body, auth));
-route('POST', '/api/v1/drivers/:id/online', (req, params, body, auth) => updateDriverPresence(params, body, auth));
-route('POST', '/drivers/:id/online', (req, params, body, auth) => updateDriverPresence(params, body, auth));
+route('PUT', '/api/v1/drivers/:id/location', (req, params, body, auth) => updateDriverPresence(params, body, auth, req));
+route('POST', '/api/v1/drivers/:id/online', (req, params, body, auth) => updateDriverPresence(params, body, auth, req));
+route('POST', '/drivers/:id/online', (req, params, body, auth) => updateDriverPresence(params, body, auth, req));
 
 // Captain work mode: set which kind of work he takes (persisted; locked
 // mid-trip). Body { work_mode } (alias field: mode). Own token or admin.
@@ -1552,8 +1614,11 @@ function latestVehicleChange(driverId) {
   return row('SELECT * FROM vehicle_change_requests WHERE driver_id=? ORDER BY rowid DESC LIMIT 1', driverId);
 }
 function driverMeStatus(req, params, body, auth) {
-  const d = driverFromAuth(auth);
+  let d = driverFromAuth(auth);
   if (!d) return { status: 403, error: 'driver_token_required' };
+  const devBound = bindOfferDevice('driver', d, req, body || {});
+  if (devBound.errorResult) return devBound.errorResult;
+  d = devBound.account;
   return { driver: selfDriver(d), status: d.status, reject_reason: d.reject_reason || '',
     status_reason: d.status_reason || '', held: d.held ? 1 : 0,
     subscription: subscriptionView(d),
@@ -1642,7 +1707,11 @@ function availability(req, params, body, auth) {
   const availRiderId = auth && auth.role === 'rider' ? auth.subjectId
     : (auth && (auth.role === 'admin' || auth.via === 'permissive-pilot')
       ? (req.query.rider_id || null) : null);
-  const drivers = eligibleDrivers({ regionId, riderId: availRiderId });
+  // Both block layers: mutual user_blocks inside eligibleDrivers, plus the
+  // admin complaint pair-block — neither captain is counted for this rider.
+  const complaintBlocked = complaintBlockedDriverIdsForRider(availRiderId);
+  const drivers = eligibleDrivers({ regionId, riderId: availRiderId })
+    .filter((d) => !complaintBlocked.has(d.id));
   const sectionMode = { ride: 'passengers', shipping: 'shipping', shared: 'microbus_trips' };
   const availabilityList = [...byKey.values()].map((vt) => {
     const ofType = drivers.filter((d) => d.vehicle_type_key === vt.key);
@@ -1687,6 +1756,8 @@ route('GET', '/availability', availability);
 
 // Auth / registration (OTP stubbed — see src/otp.js)
 route('POST', '/api/v1/auth/register', (req, params, body, auth) => {
+  const devParsed = parseDeviceId(req, body);
+  if (devParsed.error) return { status: 400, error: devParsed.error };
   const name = cleanText(body.name, 120);
   const phone = normalizeEgyptianPhone(body.phone);
   if (!name) return { status: 400, error: 'name_required' };
@@ -1716,13 +1787,15 @@ route('POST', '/api/v1/auth/register', (req, params, body, auth) => {
     run('UPDATE riders SET last_login_at=? WHERE id=?', nowIso(), rider.id);
     rider = row('SELECT * FROM riders WHERE id=?', rider.id);
   }
+  rider = bindOfferDevice('rider', rider, req, body).account;
   const otp = isNew ? requestOtp(phone, meta) : { stub: true, error: undefined };
   const session = issueSession('rider', rider.id, meta);
   auditAuth(isNew ? 'register' : 'login', { role: 'rider', subjectId: rider.id,
     identifier: phone, reason: isNew ? '' : 're_register', ...meta });
   // A suspended/held rider re-registering keeps his status (no bypass):
   // the client can show the honest reason from these fields.
-  return { status: isNew ? 201 : 200, rider: riderView(rider), ...session,
+  return { status: isNew ? 201 : 200, rider: riderView(rider),
+    free_trips: freeTripsView(rider), ...session,
     existing: !isNew, account_status: rider.status || 'active',
     status_reason: rider.status_reason || '', otp_required: !otp.error, otp_available: !otp.error,
     otp_stub: otp.stub, otp_error: otp.error || undefined,
@@ -1738,11 +1811,48 @@ function riderFromAuth(auth) {
   return row('SELECT * FROM riders WHERE id=?', auth.subjectId);
 }
 function riderMeStatus(req, params, body, auth) {
-  const r = riderFromAuth(auth);
+  let r = riderFromAuth(auth);
   if (!r) return { status: 403, error: 'rider_token_required' };
+  const devBound = bindOfferDevice('rider', r, req, body || {});
+  if (devBound.errorResult) return devBound.errorResult;
+  r = devBound.account;
   return { rider: { id: r.id, name: r.name, phone: r.phone },
+    free_trips: freeTripsView(r),
     account_status: r.status || 'active', status_reason: r.status_reason || '' };
 }
+// Explicit device bind (own token): the app sends its Android ID once;
+// eligibility grants/claims from here. Also accepted on register/login/
+// status/trip/online as body.device_id or the X-Device-Id header.
+function bindOwnDevice(req, params, body, auth) {
+  if (!auth || !['rider', 'driver'].includes(auth.role)) {
+    return { status: 403, error: 'login_required' };
+  }
+  const acct = auth.role === 'rider' ? riderFromAuth(auth) : driverFromAuth(auth);
+  if (!acct) return { status: 403, error: 'login_required' };
+  const parsed = parseDeviceId(req, body);
+  if (parsed.error) return { status: 400, error: parsed.error };
+  if (!parsed.deviceId) return { status: 400, error: 'device_id_required' };
+  const fresh = bindOfferDevice(auth.role, acct, req, body).account;
+  return auth.role === 'rider'
+    ? { rider: riderView(fresh), free_trips: freeTripsView(fresh) }
+    : { driver: selfDriver(fresh), subscription: subscriptionView(fresh) };
+}
+route('POST', '/api/v1/offers/device', bindOwnDevice);
+route('POST', '/api/v1/riders/me/device', bindOwnDevice);
+route('POST', '/api/v1/drivers/me/device', bindOwnDevice);
+route('GET', '/api/v1/offers/mine', (req, params, body, auth) => {
+  if (!auth || !['rider', 'driver'].includes(auth.role)) {
+    return { status: 403, error: 'login_required' };
+  }
+  const acct = auth.role === 'rider' ? riderFromAuth(auth) : driverFromAuth(auth);
+  if (!acct) return { status: 403, error: 'login_required' };
+  const devBound = bindOfferDevice(auth.role, acct, req, {});
+  if (devBound.errorResult) return devBound.errorResult;
+  const fresh = devBound.account;
+  return { offers: getOfferControls(),
+    ...(auth.role === 'rider' ? { free_trips: freeTripsView(fresh) }
+      : { subscription: subscriptionView(fresh) }) };
+});
 route('GET', '/api/v1/riders/me/status', riderMeStatus);
 route('GET', '/riders/me/status', riderMeStatus);
 
@@ -1776,7 +1886,12 @@ route('POST', '/api/v1/auth/otp/verify', (req, params, body) => {
   if (!v.ok) {
     return { status: v.reason === 'too_many_attempts' ? 429 : 400, error: v.reason, ...v };
   }
-  const rider = row('SELECT * FROM riders WHERE phone=?', phone);
+  let rider = row('SELECT * FROM riders WHERE phone=?', phone);
+  if (rider) {
+    const devBound = bindOfferDevice('rider', rider, req, body);
+    if (devBound.errorResult) return devBound.errorResult;
+    rider = devBound.account;
+  }
   // OTP proves phone possession only. While SMS is a dev stub with a known
   // code, it must NEVER bypass an account password: password accounts are
   // verified but get no session here (login with password instead).
@@ -1800,11 +1915,13 @@ function loginFailure(role, identifier, meta, reason = 'wrong_password') {
     error: f.locked ? 'too_many_attempts' : 'invalid_credentials' };
 }
 function accountPayload(role, acct) {
-  if (role === 'rider') return { rider: riderView(acct), account_status: acct.status || 'active', status_reason: acct.status_reason || '' };
-  if (role === 'driver') return { driver: selfDriver(acct), account_status: acct.status, status_reason: acct.status_reason || '', reject_reason: acct.reject_reason || '' };
+  if (role === 'rider') return { rider: riderView(acct), free_trips: freeTripsView(acct), account_status: acct.status || 'active', status_reason: acct.status_reason || '' };
+  if (role === 'driver') return { driver: selfDriver(acct), subscription: subscriptionView(acct), account_status: acct.status, status_reason: acct.status_reason || '', reject_reason: acct.reject_reason || '' };
   return { admin: adminAccountView(acct), admin_role: acct.role };
 }
 route('POST', '/api/v1/auth/login', (req, params, body) => {
+  const devParsed = parseDeviceId(req, body);
+  if (devParsed.error) return { status: 400, error: devParsed.error };
   const role = body.role === 'captain' ? 'driver' : (body.role || 'rider');
   if (!['rider', 'driver'].includes(role)) return { status: 400, error: 'bad_role' };
   const phone = normalizeEgyptianPhone(body.phone);
@@ -1850,7 +1967,9 @@ route('POST', '/api/v1/auth/login', (req, params, body) => {
   recordAuthSuccess('login', identifier, meta.ip);
   run(`UPDATE ${role === 'rider' ? 'riders' : 'drivers'} SET last_login_at=? WHERE id=?`, nowIso(), acct.id);
   auditAuth('login', { role, subjectId: acct.id, identifier: phone, ...meta });
-  const fresh = row(`SELECT * FROM ${role === 'rider' ? 'riders' : 'drivers'} WHERE id=?`, acct.id);
+  const fresh = bindOfferDevice(role,
+    row(`SELECT * FROM ${role === 'rider' ? 'riders' : 'drivers'} WHERE id=?`, acct.id),
+    req, body).account;
   return { role, ...accountPayload(role, fresh), ...issueSession(role, acct.id, meta) };
 });
 route('POST', '/api/v1/auth/admin/login', (req, params, body) => {
@@ -2324,6 +2443,12 @@ function createTrip(req, params, body, auth) {
       meter_fare: priced.meter_fare ?? undefined };
   }
   const { fare } = priced;
+  const useFreeTrip = body.use_free_trip ?? body.apply_free_trip;
+  if (useFreeTrip !== undefined && typeof useFreeTrip !== 'boolean') {
+    return { status: 400, error: 'use_free_trip_invalid' };
+  }
+  const devParsed = parseDeviceId(req, body);
+  if (devParsed.error) return { status: 400, error: devParsed.error };
   // Double-tap / retry idempotency: an identical still-active trip by the
   // same rider seconds ago is the same order, never a second dispatch.
   if (gate.riderId) {
@@ -2359,20 +2484,59 @@ function createTrip(req, params, body, auth) {
       regionId, fare: basisFare });
     if (couponCheck.error) return couponCheck;
   }
+  // Rider free trips (Saleh): 3 free RIDE trips per 6-month period,
+  // reserved at booking, consumed on completion, released on cancel /
+  // no_driver. fare becomes honestly 0; original fare + discount are kept.
+  // Default: apply when available; use_free_trip=false pays normally and
+  // preserves it; use_free_trip=true with none left is refused honestly.
+  let riderAcct = gate.riderId
+    ? row('SELECT * FROM riders WHERE id=?', gate.riderId) : null;
+  if (riderAcct && auth && auth.role === 'rider' &&
+      auth.subjectId === gate.riderId) {
+    riderAcct = bindOfferDevice('rider', riderAcct, req, body).account;
+  } else if (riderAcct) {
+    riderAcct = ensureRiderOffer(riderAcct);
+  }
+  let freePlan = planFreeTrip(riderAcct, kind, fare, useFreeTrip);
+  if (freePlan.error) {
+    return { status: freePlan.error === 'free_trip_unavailable' ? 409 : 400,
+      error: freePlan.error, reason: freePlan.reason || '',
+      free_trips: freePlan.view };
+  }
+  // A coupon and a free trip never stack on one ride: both would burn a
+  // benefit for the same trip and they share the discount_egp column.
+  // Explicitly asking for both is refused honestly so the app can choose;
+  // a coupon alone suppresses the automatic free trip (preserved for a
+  // later ride, visible in the free_trips view returned below).
+  if (couponCheck && freePlan.apply) {
+    if (useFreeTrip === true) {
+      return { status: 400, error: 'free_trip_and_coupon_conflict',
+        message: 'الكوبون والرحلة المجانية ما بيجتمعوش في مشوار واحد. اختار واحد منهم.',
+        free_trips: freePlan.view };
+    }
+    freePlan = { apply: false, view: freePlan.view };
+  }
+  const finalFare = freePlan.apply ? 0 : fare;
   const id = randomUUID();
   run(`INSERT INTO trips (id, kind, rider_id, region_id, vehicle_type_key, status, from_name, from_lat, from_lng,
       to_name, to_lat, to_lng, distance_km, fare, agreed_price, pricing_mode,
       total_fare, passenger_count, weight_kg, cargo_type, cargo_description, voice_request,
-      scheduled_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      scheduled_at, original_fare_egp, discount_egp, free_trip, free_trip_status,
+      free_trip_period_started_at, payable_egp)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     id, kind, gate.riderId, regionId, body.vehicle_type_key, 'requested',
     fromName, Number(body.from_lat), Number(body.from_lng), toName,
     body.to_lat == null ? null : Number(body.to_lat),
     body.to_lng == null ? null : Number(body.to_lng),
-    distanceKm, fare, priced.agreed_price ?? null, priced.pricing_mode || 'meter',
+    distanceKm, finalFare, priced.agreed_price ?? null, priced.pricing_mode || 'meter',
     kind === 'shared' ? (priced.total ?? null) : null,
     kind === 'shared' ? 1 : null,
-    weightKg, cargoType, cargo, body.voice_request ? 1 : 0, scheduledAt);
+    weightKg, cargoType, cargo, body.voice_request ? 1 : 0, scheduledAt,
+    freePlan.apply ? fare : null, freePlan.apply ? fare : 0,
+    freePlan.apply ? 1 : 0, freePlan.apply ? 'reserved' : '',
+    freePlan.apply ? freePlan.period_started_at : null,
+    freePlan.apply ? 0 : null);
+  if (freePlan.apply) markFreeTripReserved(getTrip(id));
   if (couponCheck) reserveCouponForTrip(getTrip(id), couponCheck.coupon);
   // Dispatch now — or, for a scheduled booking, offerNextDriver honestly
   // holds it until its time and the sweeper dispatches it then. The
@@ -2392,6 +2556,8 @@ function createTrip(req, params, body, auth) {
       passenger_count: view.passenger_count, fare_split: view.fare_split } : {}),
     ...(kind === 'shipping' ? { quote: view.quote, cargo: view.cargo } : {}),
     ...(kind === 'order' ? { order_pricing: view.order_pricing } : {}),
+    ...(riderAcct ? { free_trips: freeTripsView(
+        row('SELECT * FROM riders WHERE id=?', riderAcct.id)) } : {}),
     ...(scheduledAt ? { scheduled: true, scheduled_at: scheduledAt,
       dispatch_at: scheduledAt } : {}) };
 }
@@ -2626,6 +2792,15 @@ route('POST', '/api/v1/trips/:id/offer/respond', (req, params, body, auth) => {
     return { status: 409, error: 'work_mode_mismatch',
       trip: publicTrip(getTrip(trip.id)), next_offer: next };
   }
+  if ((body.decision === 'accept' || body.decision === 'quote') &&
+      subscriptionBlocksWork(driver)) {
+    run("UPDATE trips SET offer_status='subscription_blocked', updated_at=? WHERE id=?",
+      nowIso(), trip.id);
+    const next = offerNextDriver(getTrip(trip.id));
+    const sub = subscriptionView(driver);
+    return { status: 403, error: sub.enforcement.reason, subscription: sub,
+      trip: publicTrip(getTrip(trip.id)), next_offer: next };
+  }
   if (body.decision === 'quote') {
     return submitShippingQuote(trip, body.driver_id, body, auth);
   }
@@ -2670,11 +2845,35 @@ route('POST', '/api/v1/trips/:id/retry-offer', (req, params, body, auth) => {
   }
   // A retry is a NEW search cycle: previously offered drivers may be offered
   // again (within one cycle they are always excluded).
+  // A free trip released by no_driver re-reserves if still available;
+  // otherwise the original fare is restored honestly before dispatch.
+  if (trip.free_trip && trip.free_trip_status === 'released' && trip.rider_id &&
+      !trip.coupon_code) {
+    const riderAcct = ensureRiderOffer(row('SELECT * FROM riders WHERE id=?', trip.rider_id));
+    const plan = planFreeTrip(riderAcct, trip.kind, trip.original_fare_egp, undefined);
+    if (plan.apply) {
+      run(`UPDATE trips SET fare=0, discount_egp=?, payable_egp=0,
+           free_trip_status='reserved',
+           free_trip_period_started_at=?, updated_at=? WHERE id=?`,
+        trip.original_fare_egp, plan.period_started_at, nowIso(), trip.id);
+      markFreeTripReserved(getTrip(trip.id));
+    } else {
+      run(`UPDATE trips SET fare=COALESCE(original_fare_egp, fare), discount_egp=0,
+           payable_egp=NULL, free_trip=0, free_trip_status='',
+           free_trip_period_started_at=NULL,
+           updated_at=? WHERE id=?`, nowIso(), trip.id);
+    }
+  }
   run("UPDATE trips SET offered_driver_ids='[]', offer_status='', updated_at=? WHERE id=?", nowIso(), trip.id);
-  const couponRetry = reactivateCouponForTrip(getTrip(trip.id));
+  const afterFree = getTrip(trip.id);
+  const couponRetry = afterFree.free_trip_status === 'reserved'
+    ? null : reactivateCouponForTrip(afterFree);
   const next = offerNextDriver(getTrip(trip.id));
+  const retryRider = trip.rider_id
+    ? row('SELECT * FROM riders WHERE id=?', trip.rider_id) : null;
   return { trip: publicTrip(getTrip(trip.id)), offer: next,
-    ...(couponRetry ? { coupon_retry: couponRetry } : {}) };
+    ...(couponRetry ? { coupon_retry: couponRetry } : {}),
+    ...(retryRider ? { free_trips: freeTripsView(retryRider) } : {}) };
 });
 const PROGRESS_ORDER = ['accepted', 'en_route', 'arrived', 'boarded', 'completed'];
 route('POST', '/api/v1/trips/:id/progress', (req, params, body, auth) => {
@@ -2703,11 +2902,15 @@ route('POST', '/api/v1/trips/:id/progress', (req, params, body, auth) => {
   if (body.status === 'completed' && trip.driver_id) {
     run('UPDATE drivers SET trips_count = trips_count + 1, updated_at=? WHERE id=?', nowIso(), trip.driver_id);
   }
+  if (body.status === 'completed') settleFreeTrip(getTrip(trip.id), 'consumed');
   const t = getTrip(trip.id);
   const titles = { en_route: 'السواق في الطريق إليك', arrived: 'السواق وصل', boarded: 'ركبت — المشوار بدأ', completed: 'تمت الرحلة بنجاح' };
   if (titles[body.status]) notifyTripEvent(t, titles[body.status], `مشوارك: ${titles[body.status]}`);
   broadcastTrip(t);
-  return { trip: publicTrip(t) };
+  const progressRider = t.rider_id
+    ? row('SELECT * FROM riders WHERE id=?', t.rider_id) : null;
+  return { trip: publicTrip(t),
+    ...(progressRider ? { free_trips: freeTripsView(progressRider) } : {}) };
 });
 route('POST', '/api/v1/trips/:id/cancel', (req, params, body, auth) => {
   const trip = getTrip(params.id);
@@ -2722,13 +2925,17 @@ route('POST', '/api/v1/trips/:id/cancel', (req, params, body, auth) => {
   const cancelledBy = auth && auth.role === 'admin' ? 'admin'
     : auth && auth.role === 'driver' ? 'driver' : 'rider';
   run(`UPDATE trips SET status='cancelled', cancelled_by=?, current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`, cancelledBy, nowIso(), trip.id);
-  syncCouponForTrip(getTrip(trip.id)); // hold released, eligibility kept
+  syncCouponForTrip(getTrip(trip.id)); // coupon hold released, eligibility kept
+  settleFreeTrip(getTrip(trip.id), 'released'); // free trip back to the rider
   const t = getTrip(trip.id);
   notifyTripEvent(t, 'تم إلغاء المشوار', 'ألغيت المشوار بنفسك.');
   broadcastTrip(t);
   // A shared seat leaving re-splits the total among those who remain.
   if (t.kind === 'shared' && t.driver_id) refreshSharedGroup(t.driver_id);
-  return { trip: publicTrip(getTrip(trip.id)) };
+  const cancelRider = t.rider_id
+    ? row('SELECT * FROM riders WHERE id=?', t.rider_id) : null;
+  return { trip: publicTrip(getTrip(trip.id)),
+    ...(cancelRider ? { free_trips: freeTripsView(cancelRider) } : {}) };
 });
 // Captain cancel (Saleh): the ASSIGNED captain cancels his acceptance —
 // the rider's trip does NOT die. The captain is recorded + excluded from
@@ -2849,7 +3056,14 @@ route('POST', '/api/v1/trips/:id/set-destination', (req, params, body, auth) => 
         : repriced.fare;
     }
   }
+  // A reserved free trip stays 0 EGP; the ORIGINAL fare/discount follow
+  // the new destination price honestly.
+  const freeReserved = trip.free_trip && trip.free_trip_status === 'reserved';
+  const storedFare = freeReserved ? 0 : newFare;
   run(`UPDATE trips SET to_name=?, to_lat=?, to_lng=?, distance_km=?, fare=?,
+       original_fare_egp=CASE WHEN ? THEN ? ELSE original_fare_egp END,
+       discount_egp=CASE WHEN ? THEN ? ELSE discount_egp END,
+       payable_egp=CASE WHEN ? THEN 0 ELSE payable_egp END,
        total_fare=?, agreed_price=?,
        quote_price=CASE WHEN ? THEN NULL ELSE quote_price END,
        quote_status=CASE WHEN ? THEN '' ELSE quote_status END,
@@ -2859,7 +3073,10 @@ route('POST', '/api/v1/trips/:id/set-destination', (req, params, body, auth) => 
        updated_at=? WHERE id=?`,
     toName, body.to_lat == null ? null : Number(body.to_lat),
     body.to_lng == null ? null : Number(body.to_lng),
-    newDistance, newFare, newTotal, newAgreed,
+    newDistance, storedFare,
+    freeReserved ? 1 : 0, newFare, freeReserved ? 1 : 0, newFare,
+    freeReserved ? 1 : 0,
+    newTotal, newAgreed,
     invalidateQuote ? 1 : 0, invalidateQuote ? 1 : 0,
     invalidateQuote ? 1 : 0, invalidateQuote ? 1 : 0,
     invalidateQuote ? 1 : 0,
@@ -3082,6 +3299,10 @@ route('GET', '/api/v1/shared/vehicles', (req, params, body, auth) => {
   return { region_id: regionId, distance_km: distanceKm, vehicles: out };
 });
 route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
+  if (body.use_free_trip === true || body.apply_free_trip === true) {
+    return { status: 400, error: 'free_trip_not_for_kind',
+      note: 'Free trips apply to individual ride trips only, not shared microbus seats.' };
+  }
   const maint = maintenanceGate('rider', auth);
   if (maint) return maint;
   const gate = riderOrderGate(body, auth);
@@ -4326,27 +4547,44 @@ function adminSosAction(action) {
 route('POST', '/api/v1/admin/sos/:id/ack', adminSosAction('ack'));
 route('POST', '/api/v1/admin/sos/:id/resolve', adminSosAction('resolve'));
 
-// Admin sets/extends a captain's subscription (Saleh): { days } extends
-// from max(now, current expiry), or { expires_at } sets it directly.
-// amount_egp is stored only when the admin enters it.
-route('POST', '/api/v1/admin/drivers/:id/subscription', (req, params, body, auth) => {
+// Admin sets/extends/renews a captain's subscription (Saleh):
+//  { months: 1 }  monthly renewal from max(now, current expiry), amount
+//                 defaults to the admin-set monthly price snapshot;
+//  { days }       extends by days; { expires_at } sets it directly;
+//  { free_month: true } explicit free-month grant (consumes eligibility).
+// amount_egp overrides the stored amount. Every change is audited.
+function adminSetSubscription(req, params, body, auth) {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
   const d = row('SELECT * FROM drivers WHERE id=? AND is_demo=0', params.id);
   if (!d) return { status: 404, error: 'driver_not_found' };
+  const actor = auth.subjectId || 'admin';
+  const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
+  if (body.free_month === true) {
+    const updated = adminGrantCaptainFreeMonth(d, actor, reason);
+    emitToAdmins({ type: 'driver.subscription_updated', driver_id: d.id,
+      subscription: subscriptionView(updated) });
+    return { driver: adminDriver(updated), subscription: subscriptionView(updated) };
+  }
   let expiresAt = null;
+  const base = Math.max(Date.now(),
+    d.subscription_expires_at ? new Date(d.subscription_expires_at).getTime() : 0);
   if (body.expires_at !== undefined && body.expires_at !== null && body.expires_at !== '') {
     const when = new Date(body.expires_at);
     if (typeof body.expires_at !== 'string' || Number.isNaN(when.getTime())) {
       return { status: 400, error: 'expires_at_invalid' };
     }
     expiresAt = when.toISOString();
+  } else if (body.months !== undefined) {
+    const months = Number(body.months);
+    if (!Number.isInteger(months) || months < 1 || months > 120) {
+      return { status: 400, error: 'months_invalid' };
+    }
+    expiresAt = addMonths(new Date(base), months).toISOString();
   } else if (body.days !== undefined) {
     const days = Number(body.days);
     if (!Number.isInteger(days) || days < 1 || days > 3660) {
       return { status: 400, error: 'days_invalid' };
     }
-    const base = Math.max(Date.now(),
-      d.subscription_expires_at ? new Date(d.subscription_expires_at).getTime() : 0);
     expiresAt = new Date(base + days * 86400000).toISOString();
   } else {
     return { status: 400, error: 'subscription_expiry_required' };
@@ -4358,14 +4596,32 @@ route('POST', '/api/v1/admin/drivers/:id/subscription', (req, params, body, auth
       return { status: 400, error: 'amount_invalid' };
     }
     amount = round2(amount);
+  } else if (body.months !== undefined && monthlyPriceEgp() !== null) {
+    amount = monthlyPriceEgp(); // snapshot of the admin-set monthly price
   }
-  run(`UPDATE drivers SET subscription_started_at=COALESCE(subscription_started_at, ?),
+  const plan = amount && amount > 0 ? 'paid' : 'admin_grant';
+  const startedAt = d.subscription_expires_at &&
+      new Date(d.subscription_expires_at).getTime() > Date.now()
+    ? (d.subscription_started_at || nowIso()) : nowIso();
+  run(`UPDATE drivers SET subscription_plan=?, subscription_started_at=?,
        subscription_expires_at=?, subscription_amount_egp=?, updated_at=? WHERE id=?`,
-    nowIso(), expiresAt, amount, nowIso(), d.id);
+    plan, startedAt, expiresAt, amount, nowIso(), d.id);
   const updated = row('SELECT * FROM drivers WHERE id=?', d.id);
+  markCaptainPaid(updated, actor, { plan, amount_egp: amount,
+    expires_at: expiresAt, months: body.months ?? null,
+    days: body.days ?? null, reason });
   emitToAdmins({ type: 'driver.subscription_updated', driver_id: d.id,
     subscription: subscriptionView(updated) });
   return { driver: adminDriver(updated), subscription: subscriptionView(updated) };
+}
+route('POST', '/api/v1/admin/drivers/:id/subscription', adminSetSubscription);
+route('POST', '/admin/drivers/:id/subscription', adminSetSubscription);
+route('GET', '/api/v1/admin/drivers/:id/subscription', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const d = row('SELECT * FROM drivers WHERE id=? AND is_demo=0', params.id);
+  if (!d) return { status: 404, error: 'driver_not_found' };
+  return { driver: adminDriver(d), subscription: subscriptionView(d),
+    offer: adminOfferViewFor('driver', d) };
 });
 // Captains whose subscription needs a reminder (expired / <=3 days).
 route('GET', '/api/v1/admin/subscription-reminders', (req, params, body, auth) => {
@@ -4377,6 +4633,172 @@ route('GET', '/api/v1/admin/subscription-reminders', (req, params, body, auth) =
     .filter((x) => x.subscription.reminder.needed);
   return { reminders, count: reminders.length };
 });
+// ---------- offer controls (admin): global stop/re-enable, reset-all,
+// per-person reset/disable/enable/adjust, eligibility lookup, audit log.
+// Stopping an offer freezes existing periods/free months (they shift by
+// the stopped duration on re-enable); reserved free trips are honoured.
+function offersPayload() {
+  return { offers: getOfferControls(), counts: offerCounts() };
+}
+route('GET', '/api/v1/admin/offers', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  return offersPayload();
+});
+route('GET', '/admin/offers', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  return offersPayload();
+});
+function adminToggleOffer(enabledWanted) {
+  return (req, params, body, auth) => {
+    if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+    const kind = normalizeOfferKind(params.offer || body.offer || body.offer_kind);
+    if (!kind) return { status: 400, error: 'bad_offer',
+      offers: ['captain_free_month', 'rider_free_trips'] };
+    let enabled = enabledWanted;
+    if (enabled === null) {
+      if (typeof body.enabled !== 'boolean') {
+        return { status: 400, error: 'enabled_required' };
+      }
+      enabled = body.enabled;
+    }
+    const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
+    const result = setOfferEnabled(kind, enabled, auth.subjectId || 'admin', reason);
+    broadcastAll({ type: 'offers_updated', offers: result.controls });
+    emitToAdmins({ type: 'offers_updated', offers: result.controls });
+    return { ...result, ...offersPayload() };
+  };
+}
+route('POST', '/api/v1/admin/offers/:offer/toggle', adminToggleOffer(null));
+route('POST', '/api/v1/admin/offers/:offer/stop', adminToggleOffer(false));
+route('POST', '/api/v1/admin/offers/:offer/disable', adminToggleOffer(false));
+route('POST', '/api/v1/admin/offers/:offer/enable', adminToggleOffer(true));
+route('POST', '/admin/offers/:offer/toggle', adminToggleOffer(null));
+route('POST', '/admin/offers/:offer/stop', adminToggleOffer(false));
+route('POST', '/admin/offers/:offer/enable', adminToggleOffer(true));
+// Reset ALL eligibility for one offer (or both). Explicit confirm is
+// required — this forgets every device/phone binding for that offer.
+function adminResetAllOffers(req, params, body, auth) {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const raw = body.offer || body.offer_kind || params.offer || 'all';
+  const kind = raw === 'all' ? 'all' : normalizeOfferKind(raw);
+  if (!kind) return { status: 400, error: 'bad_offer',
+    offers: ['captain_free_month', 'rider_free_trips', 'all'] };
+  if (body.confirm !== true) {
+    return { status: 400, error: 'confirmation_required',
+      note: 'Send { confirm: true } to reset all eligibility for this offer.' };
+  }
+  const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
+  const summary = resetAllOffers(kind, auth.subjectId || 'admin', reason);
+  broadcastAll({ type: 'offers_updated', offers: getOfferControls() });
+  emitToAdmins({ type: 'offers.reset_all', summary });
+  return { reset: summary, ...offersPayload() };
+}
+route('POST', '/api/v1/admin/offers/reset-all', adminResetAllOffers);
+route('POST', '/admin/offers/reset-all', adminResetAllOffers);
+route('POST', '/api/v1/admin/offers/:offer/reset-all', adminResetAllOffers);
+route('GET', '/api/v1/admin/offers/audit', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const kind = req.query.offer || req.query.offer_kind
+    ? normalizeOfferKind(req.query.offer || req.query.offer_kind) : null;
+  if ((req.query.offer || req.query.offer_kind) && !kind) {
+    return { status: 400, error: 'bad_offer' };
+  }
+  const audit = listOfferAudit({ limit: req.query.limit, offerKind: kind,
+    accountId: req.query.account_id || null, event: req.query.event || null });
+  return { audit, count: audit.length };
+});
+route('GET', '/admin/offers/audit', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const audit = listOfferAudit({ limit: req.query.limit });
+  return { audit, count: audit.length };
+});
+route('GET', '/api/v1/admin/offers/eligibility', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const phone = req.query.phone ? normalizeEgyptianPhone(req.query.phone) : null;
+  if (req.query.phone && !phone) return { status: 400, error: 'invalid_phone' };
+  const parsed = parseDeviceId(req, { device_id: req.query.device_id });
+  if (parsed.error) return { status: 400, error: parsed.error };
+  if (!phone && !parsed.deviceId) {
+    return { status: 400, error: 'phone_or_device_id_required' };
+  }
+  return { identities: lookupEligibility({ phone, deviceId: parsed.deviceId }) };
+});
+// Per-person offer controls: rider free trips / captain free month.
+function adminRiderOfferAction(action) {
+  return (req, params, body, auth) => {
+    if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+    if (isProtectedAccount(params.id)) return { status: 403, error: 'protected_account' };
+    const r = row('SELECT * FROM riders WHERE id=?', params.id);
+    if (!r) return { status: 404, error: 'rider_not_found' };
+    const actor = auth.subjectId || 'admin';
+    const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
+    let fresh = r;
+    if (action === 'disable') fresh = setPersonOfferDisabled('rider', r, true, actor, reason);
+    else if (action === 'enable') fresh = setPersonOfferDisabled('rider', r, false, actor, reason);
+    else if (action === 'reset') {
+      fresh = resetPersonEligibility('rider', r, actor, reason,
+        { grant: body.grant !== false });
+    } else if (action === 'reset-period') fresh = resetRiderPeriod(r, actor, reason);
+    else if (action === 'adjust') {
+      const fields = {};
+      for (const key of ['remaining', 'used', 'add']) {
+        if (body[key] !== undefined) {
+          const n = Number(body[key]);
+          if (!Number.isInteger(n) || n < -1000 || n > 1000 ||
+              (key !== 'add' && n < 0)) {
+            return { status: 400, error: `${key}_invalid` };
+          }
+          fields[key] = n;
+        }
+      }
+      if (!Object.keys(fields).length) {
+        return { status: 400, error: 'adjustment_required',
+          note: 'Send one of { remaining, used, add }.' };
+      }
+      fresh = adjustRiderFreeTrips(r, fields, actor, reason);
+    }
+    broadcastAll({ type: 'offers_updated', offers: getOfferControls() });
+    return { rider: adminRiderView(fresh), free_trips: freeTripsView(fresh),
+      offer: adminOfferViewFor('rider', fresh) };
+  };
+}
+for (const action of ['disable', 'enable', 'reset', 'reset-period', 'adjust']) {
+  route('POST', `/api/v1/admin/riders/:id/free-trips/${action}`, adminRiderOfferAction(action));
+  route('POST', `/admin/riders/:id/free-trips/${action}`, adminRiderOfferAction(action));
+}
+route('POST', '/api/v1/admin/riders/:id/eligibility/reset', adminRiderOfferAction('reset'));
+route('GET', '/api/v1/admin/riders/:id/free-trips', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const r = row('SELECT * FROM riders WHERE id=?', params.id);
+  if (!r) return { status: 404, error: 'rider_not_found' };
+  return { rider: adminRiderView(r), free_trips: freeTripsView(r),
+    offer: adminOfferViewFor('rider', r) };
+});
+function adminDriverOfferAction(action) {
+  return (req, params, body, auth) => {
+    if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+    if (isProtectedAccount(params.id)) return { status: 403, error: 'protected_account' };
+    const d = row('SELECT * FROM drivers WHERE id=? AND is_demo=0', params.id);
+    if (!d) return { status: 404, error: 'driver_not_found' };
+    const actor = auth.subjectId || 'admin';
+    const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
+    let fresh = d;
+    if (action === 'disable') fresh = setPersonOfferDisabled('driver', d, true, actor, reason);
+    else if (action === 'enable') fresh = setPersonOfferDisabled('driver', d, false, actor, reason);
+    else if (action === 'reset') {
+      fresh = resetPersonEligibility('driver', d, actor, reason,
+        { grant: body.grant !== false });
+    }
+    broadcastAll({ type: 'offers_updated', offers: getOfferControls() });
+    return { driver: adminDriver(fresh), subscription: subscriptionView(fresh),
+      offer: adminOfferViewFor('driver', fresh) };
+  };
+}
+for (const action of ['disable', 'enable', 'reset']) {
+  route('POST', `/api/v1/admin/drivers/:id/free-month/${action}`, adminDriverOfferAction(action));
+  route('POST', `/admin/drivers/:id/free-month/${action}`, adminDriverOfferAction(action));
+  route('POST', `/api/v1/admin/drivers/:id/eligibility/${action}`, adminDriverOfferAction(action));
+}
 // ---------- admin accounts: owner (Saleh) + helpers ----------
 // Bootstrap: the holder of the bootstrap admin token (env/minted, which
 // only Saleh has) creates the FIRST owner account once. After that,
@@ -4524,6 +4946,8 @@ function endAssignedNotBoardedTrips(driverId) {
     run(`UPDATE trips SET status='no_driver', driver_id=NULL,
       current_offer_driver_id=NULL, offer_expires_at=NULL,
       offer_status='driver_suspended', updated_at=? WHERE id=?`, nowIso(), t.id);
+    syncCouponForTrip(getTrip(t.id));
+    settleFreeTrip(getTrip(t.id), 'released');
     const fresh = getTrip(t.id);
     notifyTripEvent(fresh, 'الكابتن غير متاح',
       'الكابتن بقى غير متاح، اطلب تاني وهنوصّلك بأقرب كابتن.');
@@ -4550,6 +4974,8 @@ function deleteDriverAccount(d) {
     run(`UPDATE trips SET status='no_driver', offer_status='driver_deleted',
            driver_id=NULL, current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`,
       nowIso(), t.id);
+    syncCouponForTrip(getTrip(t.id));
+    settleFreeTrip(getTrip(t.id), 'released');
     const updated = getTrip(t.id);
     broadcastTrip(updated);
     notifyTripEvent(updated, 'السواق ما بقاش متاح', 'حساب السواق اتحذف من الإدارة. اطلب مشوارك تاني وهنوصّلك بأقرب سواق.');
@@ -4581,6 +5007,10 @@ function deleteDriverAccount(d) {
   run("DELETE FROM notifications_log WHERE subject_role='driver' AND subject_id=?", d.id);
   run("DELETE FROM auth_tokens WHERE role='driver' AND subject_id=?", d.id);
   run('DELETE FROM drivers WHERE id=?', d.id);
+  // Offer identity (device/phone hashes) is RETAINED: re-registering on
+  // the same device/phone gets no second free month.
+  auditOffer('account_deleted_identity_retained',
+    { offerKind: 'captain_free_month', role: 'driver', accountId: d.id });
   emitToAdmins({ type: 'driver.deleted', driver_id: d.id });
   return { deleted: true, id: d.id, anonymized_trips: anonymized };
 }
@@ -4594,6 +5024,8 @@ function deleteRiderAccount(r) {
     if (t.kind === 'shared' && t.driver_id) sharedDriverIds.add(t.driver_id);
     run(`UPDATE trips SET status='cancelled', cancelled_by='admin',
            current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`, nowIso(), t.id);
+    syncCouponForTrip(getTrip(t.id));
+    settleFreeTrip(getTrip(t.id), 'released');
     broadcastTrip(getTrip(t.id));
   }
   for (const driverId of sharedDriverIds) refreshSharedGroup(driverId);
@@ -4615,6 +5047,8 @@ function deleteRiderAccount(r) {
   run("DELETE FROM notifications_log WHERE subject_role='rider' AND subject_id=?", r.id);
   run("DELETE FROM auth_tokens WHERE role='rider' AND subject_id=?", r.id);
   run('DELETE FROM riders WHERE id=?', r.id);
+  auditOffer('account_deleted_identity_retained',
+    { offerKind: 'rider_free_trips', role: 'rider', accountId: r.id });
   emitToAdmins({ type: 'rider.deleted', rider_id: r.id });
   return { deleted: true, id: r.id, anonymized_trips: anonymized };
 }
@@ -4689,6 +5123,9 @@ function adminDriverAction(action) {
     } else if (action === 'approve') {
       if (d.status !== 'pending') return { status: 409, error: 'not_pending', driver: adminDriver(d) };
       run("UPDATE drivers SET status='approved', held=0, status_reason='', reject_reason='', updated_at=? WHERE id=?", nowIso(), d.id);
+      // Approval starts the free first month (device-bound captains).
+      ensureCaptainOffer(row('SELECT * FROM drivers WHERE id=?', d.id),
+        auth.subjectId || 'admin');
       emitToAdmins({ type: 'driver.approved', driver_id: d.id });
     } else if (action === 'reject') {
       if (d.status !== 'pending') return { status: 409, error: 'not_pending', driver: adminDriver(d) };
@@ -4698,6 +5135,8 @@ function adminDriverAction(action) {
     } else if (action === 'activate') {
       if (d.status === 'approved') return { status: 409, error: 'already_active', driver: adminDriver(d) };
       run("UPDATE drivers SET status='approved', held=0, status_reason='', reject_reason='', updated_at=? WHERE id=?", nowIso(), d.id);
+      ensureCaptainOffer(row('SELECT * FROM drivers WHERE id=?', d.id),
+        auth.subjectId || 'admin');
       emitToAdmins({ type: 'driver.activated', driver_id: d.id });
     } else if (action === 'delete') {
       return deleteDriverAccount(d);
@@ -4787,17 +5226,15 @@ for (const action of ['approve', 'reject']) {
 
 function adminListRiders(req, params, body, auth) {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
-  const riders = all('SELECT * FROM riders ORDER BY created_at').map((r) => ({
-    ...riderView(r),
-    trips_count: row('SELECT COUNT(*) AS c FROM trips WHERE rider_id=?', r.id).c,
-  }));
+  const riders = all('SELECT * FROM riders ORDER BY created_at').map(adminRiderView);
   return { riders };
 }
 route('GET', '/api/v1/admin/riders', adminListRiders);
 route('GET', '/admin/riders', adminListRiders);
 function adminRiderView(r) {
   if (!r) return null;
-  return { ...riderView(r), trips_count: row('SELECT COUNT(*) AS c FROM trips WHERE rider_id=?', r.id).c };
+  return { ...riderView(r), trips_count: row('SELECT COUNT(*) AS c FROM trips WHERE rider_id=?', r.id).c,
+    offer: adminOfferViewFor('rider', r) };
 }
 function adminRiderAction(action) {
   return (req, params, body, auth) => {
@@ -4943,6 +5380,8 @@ function cancelRiderPreBoardedTrips(riderId, offerStatus) {
     run(`UPDATE trips SET status='cancelled', cancelled_by='admin', offer_status=?,
            current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`,
       offerStatus, nowIso(), t.id);
+    syncCouponForTrip(getTrip(t.id));
+    settleFreeTrip(getTrip(t.id), 'released');
     const fresh = getTrip(t.id);
     notifyTripEvent(fresh, 'المشوار اتلغى', 'الإدارة لغت المشوار ده. تواصل مع الإدارة لو محتاج مساعدة.');
     broadcastTrip(fresh);
@@ -5134,13 +5573,15 @@ function adminPutAppConfig(req, params, body, auth) {
       maintenancePassedOffers++;
     }
   }
-  broadcastAll({ type: 'app_config_updated', config: result.config,
+  broadcastAll({ type: 'app_config_updated',
+    config: { ...result.config, offers: getOfferControls() },
     updated_at: result.updated_at });
   if (result.updated.includes('pricing')) {
     broadcastAll({ type: 'fares_updated', pricing: result.config.pricing,
       updated_at: result.updated_at });
   }
-  return { config: result.config, updated_at: result.updated_at,
+  return { config: { ...result.config, offers: getOfferControls() },
+    offers: getOfferControls(), updated_at: result.updated_at,
     updated: result.updated, changes: result.changes,
     maintenance_passed_offers: maintenancePassedOffers };
 }
@@ -5365,7 +5806,7 @@ registerGrowthRoutes(route, { adminOnly, cleanText, cleanLongText, parseMoney,
 const server = createServer(async (req, res) => {
   try {
     if (req.method === 'OPTIONS') {
-      res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'authorization, content-type', 'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS' });
+      res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'authorization, content-type, x-device-id', 'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS' });
       return res.end();
     }
     const url = new URL(req.url, 'http://x');

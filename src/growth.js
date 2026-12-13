@@ -573,10 +573,12 @@ export function adminStatistics(query = {}, qusRegionId = null) {
     bucket.trips++;
     if (t.status === 'completed') {
       bucket.completed++;
-      const gross = tripCouponBasisFare(t) ?? t.fare ?? 0;
+      const gross = (t.free_trip && t.original_fare_egp != null)
+        ? t.original_fare_egp : (tripCouponBasisFare(t) ?? t.fare ?? 0);
       bucket.gross_fare_egp += gross || 0;
       bucket.discount_egp += t.coupon_status === 'redeemed'
-        ? (t.discount_egp || 0) : 0;
+        ? (t.discount_egp || 0)
+        : (t.free_trip_status === 'consumed' ? (t.discount_egp || 0) : 0);
       bucket.payable_egp += t.payable_egp ?? gross ?? 0;
     } else if (t.status === 'cancelled') bucket.cancelled++;
     else if (t.status === 'no_driver') bucket.no_driver++;

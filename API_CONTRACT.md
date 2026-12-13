@@ -1118,6 +1118,10 @@ app controls belong in app-config above (validated + audited).
   first-ride eligibility); `retry-offer` re-holds the same code if still
   valid, else proceeds full-price and says so in `coupon_retry`.
   `first_ride_only` = the rider has no completed trip yet.
+  A coupon and a rider free trip (Offers) never stack on one ride:
+  `coupon_code` + `use_free_trip:true` → `400
+  free_trip_and_coupon_conflict`; a coupon alone suppresses the automatic
+  free trip, which stays preserved for a later ride.
 
 ### 14 — Mutual block rider ↔ captain
 
@@ -1188,6 +1192,9 @@ Server → client events:
   refetch `GET /api/v1/fares`)
 - `{ type: "app_config_updated", config, updated_at }` (ALL sockets — apply
   `config` immediately or refetch `GET /api/v1/app-config`)
+- `{ type: "offers_updated", offers }` (ALL sockets — an offer was
+  stopped/re-enabled/reset or a per-person control changed; refetch
+  `GET /api/v1/offers/mine` / app-config)
 
 ## Supervisor (server control — separate process, port 3001)
 
@@ -1277,14 +1284,10 @@ subscription, trips_count }`. `weekly_report` = last 7 calendar days (UTC):
 `days[]` day-by-day `{date, trips, total_egp}`, `trips`, `total_egp`,
 `avg_per_trip_egp`, `avg_per_day_egp`, `by_kind[]`, `best_day`,
 `previous_week`, `change_egp`, `change_percent`, `captain_cancels`.
-`subscription` (also in `drivers/me/status`, `auth/me`, `drivers/me/earnings`,
-and the captain's own `driver` view — never rider-facing):
-`{ status:'none'|'active'|'expiring_soon'|'expired', expires_at, started_at,
-amount_egp, days_left, reminder:{ needed, level, message_ar } }`
-(`expiring_soon` = ≤3 days left; `none` = admin has not set one yet).
-Admin: `POST /api/v1/admin/drivers/:id/subscription` with `{ days }`
-(extends from max(now, current expiry)) or `{ expires_at }`, optional
-`amount_egp` (stored only when the admin enters it — never invented);
+`subscription` — see **Offers** below for the full view (free first month,
+monthly price, enforcement, eligibility). Admin renewal:
+`POST /api/v1/admin/drivers/:id/subscription` `{ months:1 }` / `{ days }` /
+`{ expires_at }` / `{ free_month:true }`;
 `GET /api/v1/admin/subscription-reminders` lists captains needing a reminder.
 
 ### 7. SOS — `POST /api/v1/sos` (alias `/sos`) — rider or captain token
@@ -1304,6 +1307,127 @@ Admin: `GET /api/v1/admin/sos?status=active|acknowledged|resolved`,
 rating response). Summaries also carry `rating_recent`, `rating_recent_count`,
 `rating_window:20`, `rating_all_time`, `rating_count` (all-time count).
 Stored `drivers.rating` is recomputed on each new rating and once at boot.
+
+## Offers — captain free first month + rider 3 free trips (Saleh)
+
+Two offers, each with its own global admin switch:
+`captain_free_month` and `rider_free_trips`. Current state is in
+`GET /api/v1/app-config` → `offers` (and `config.offers`), and in
+`GET /api/v1/offers/mine` (own token) with the caller's own
+`subscription` (captain) or `free_trips` (rider).
+
+### Device binding (anti-abuse)
+The apps send `device_id` (Android ID) as body field `device_id`
+(alias `android_id`) or header `X-Device-Id` on register / login /
+status / trip creation / captain online, or explicitly:
+`POST /api/v1/offers/device { device_id }` (aliases
+`/riders/me/device`, `/drivers/me/device`, own token).
+Invalid → `400 device_id_invalid`. Only SHA-256 hashes of
+device+phone+account are stored, in an eligibility identity that
+**survives account deletion and reinstall**: a new account on the same
+device or phone gets **no new freebie** — a rider inherits the old
+period/counter, a captain inherits the already-used free month (same
+expiry). Every device ever bound stays bound. Without a `device_id`
+nothing is granted (`pending_device`); the grant lands when the device
+first binds. **Honest limits:** MAC/IP are not used (randomised MACs,
+shared/NAT IPs); Android ID changes on factory reset / new user profile
+/ different signing key and can be spoofed on rooted/emulator devices
+(no Play Integrity verification); a new phone + new SIM is a new
+identity; a shared family device shares ONE eligibility (admin
+per-person reset fixes that case).
+
+### Captain: first month free, then monthly admin-set price
+Approval of a device-bound eligible captain grants **1 calendar month
+free** (`plan:'free_first_month'`, `amount_egp:0`). After that the
+monthly price is the admin-set app-config
+`captain.subscription_amount_egp` (`null` = not set yet, never invented).
+`subscription` view (captain self/admin only, never rider-facing):
+`{ status:'none'|'active'|'expiring_soon'|'expired'|'paused'|
+'ineligible'|'disabled'|'offer_stopped', plan, is_free, started_at,
+expires_at, amount_egp, monthly_amount_egp, price_set, days_left,
+reminder, eligibility:{ device_bound, offer_enabled, person_disabled,
+free_month_granted, eligible_for_free_month, reason },
+enforcement:{ blocked, reason } }`.
+Enforcement: once a monthly price > 0 is set, a captain without a live
+subscription (free or paid) cannot go online (`403
+subscription_required|subscription_expired|subscription_paused|
+subscription_disabled_by_admin`), is not counted in availability and
+receives no offers; an in-progress trip always completes. Before a
+price is set, an expired free month is grace
+(`enforcement.reason:'price_not_set_grace'`); an expired paid/admin
+period still blocks. Admin renewal
+`POST /api/v1/admin/drivers/:id/subscription`:
+`{ months:1 }` (calendar month from max(now, expiry), amount snapshots
+the monthly price), `{ days }`, `{ expires_at }`, optional
+`amount_egp` override, or `{ free_month:true }` explicit grant
+(consumes eligibility). `GET .../subscription` reads it back.
+
+### Rider: 3 free ride trips every 6 months
+Device-bound registration grants a 6-calendar-month period with
+`free_trips { status:'active'|'exhausted'|'pending_device'|
+'pending_grant'|'ineligible'|'disabled'|'offer_stopped', total, used,
+reserved, remaining, period_started_at, period_ends_at, can_use_now,
+message_ar }` (in rider view, register/login, `riders/me/status`,
+`auth/me`, trip create/cancel/progress responses). Periods renew every
+6 months from the original anchor; unused trips expire, never
+accumulate. Free trips apply to **individual ride trips only**
+(`kind:'ride'`, incl. scheduled/voice) — not orders, shipping or shared
+seats (`use_free_trip:true` there → `400 free_trip_not_for_kind`).
+Trip creation applies one automatically when available;
+`use_free_trip:false` pays normally and preserves it;
+`use_free_trip:true` with none left → `409 free_trip_unavailable`.
+A free trip and a discount coupon never stack on one ride (see Coupons):
+explicitly asking for both → `400 free_trip_and_coupon_conflict`, and a
+coupon alone suppresses the automatic free trip (preserved, not burned).
+The trip's `fare`/`amount_due_egp` is honestly **0**, with
+`original_fare_egp` and `discount_egp` kept visible to rider, captain
+and admin; captain earnings count the trip at 0 EGP (no compensation
+is invented). Lifecycle: **reserved** at booking (scheduled too),
+**consumed** on completion, **released** back on cancel / `no_driver`
+(retry-offer re-reserves if still available, else restores the original
+fare). Changing destination re-prices the original/discount, fare stays
+0. A trip reserved in a previous period never eats the new period.
+
+### Admin offer controls
+- `GET /api/v1/admin/offers` → `{ offers, counts }` (both switches,
+  price, identities/granted/disabled/reserved/consumed counts).
+- Global stop / re-enable **per offer**:
+  `POST /api/v1/admin/offers/:offer/stop|enable|disable|toggle`
+  (`:offer` = `captain_free_month`|`rider_free_trips`, toggle takes
+  `{ enabled }`, optional `{ reason }`). Stopping freezes existing
+  periods/free months — on re-enable they shift by the stopped
+  duration; already-reserved free trips are honoured; no new grants
+  while stopped (they land on next contact after re-enable).
+- Reset **all** eligibility for one offer (or `all`):
+  `POST /api/v1/admin/offers/reset-all { offer, confirm:true, reason? }`
+  (alias `POST /api/v1/admin/offers/:offer/reset-all`). Without
+  `confirm:true` → `400 confirmation_required`. Forgets every
+  device/phone/account binding for that offer, clears current benefits,
+  releases reserved free trips restoring their fares, then regrants
+  fresh to device-bound riders / approved device-bound captains (one
+  eligibility per shared device — first account wins). Paid captain
+  subscriptions are untouched.
+- Per-person: rider `POST /api/v1/admin/riders/:id/free-trips/
+  disable|enable|reset|reset-period|adjust` (`adjust` takes one of
+  `{ remaining, used, add }`; `reset` = eligibility reset + fresh grant,
+  `{ grant:false }` to only forget) and
+  `GET /api/v1/admin/riders/:id/free-trips`; captain
+  `POST /api/v1/admin/drivers/:id/free-month/disable|enable|reset`
+  (aliases under `.../eligibility/...`). Disable freezes that person's
+  period/free month (shifts on enable; a person-disabled captain is
+  blocked from work until re-enabled or paid). Reset grants that person
+  his own eligibility even on a shared device, leaving the other
+  person's untouched.
+- Lookup: `GET /api/v1/admin/offers/eligibility?phone=|device_id=` →
+  who holds the eligibility (hashes/fingerprint prefix only, never the
+  raw device id).
+- Audit: `GET /api/v1/admin/offers/audit?limit=&offer=&account_id=&event=`
+  — every grant, reservation, consumption, release, device conflict,
+  period renewal and admin control, with actor + reason; admin actions
+  are also mirrored into `GET /api/v1/admin/audit` as `offers.*`.
+  Admin driver/rider views carry `offer:{ identity, device_bound,
+  device_fingerprint }`.
+
 
 ## What is NOT real yet (honest stubs)
 
