@@ -204,11 +204,21 @@ function send(res, status, obj) {
 }
 function readBody(req) {
   return new Promise((resolveBody, reject) => {
-    let data = '';
-    req.on('data', (c) => { data += c; if (data.length > 64 * 1024) req.destroy(); });
+    let data = '', tooLarge = false;
+    req.on('data', (c) => {
+      if (tooLarge) return;
+      data += c;
+      if (data.length > 64 * 1024) { tooLarge = true; data = ''; }
+    });
     req.on('end', () => {
+      if (tooLarge) return reject(new Error('body_too_large'));
       if (!data) return resolveBody({});
-      try { resolveBody(JSON.parse(data)); } catch { reject(new Error('bad_json')); }
+      let parsed;
+      try { parsed = JSON.parse(data); } catch { return reject(new Error('bad_json')); }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return reject(new Error('invalid_body'));
+      }
+      resolveBody(parsed);
     });
     req.on('error', reject);
   });
@@ -370,7 +380,7 @@ async function actionConfig(body) {
     return { status: 400, error: 'invalid_body' };
   }
   const keys = Object.keys(body);
-  const unknown = keys.filter((k) => !(k in CONFIG_KEYS));
+  const unknown = keys.filter((k) => !Object.prototype.hasOwnProperty.call(CONFIG_KEYS, k));
   if (unknown.length) return { status: 400, error: 'unknown_config_key', keys: unknown };
   if (!keys.length) return { status: 400, error: 'no_config_keys' };
   for (const k of keys) {
@@ -487,6 +497,8 @@ async function handle(req, res) {
     return send(res, 404, { error: 'not_found', path });
   } catch (e) {
     if (e.message === 'bad_json') return send(res, 400, { error: 'invalid_json' });
+    if (e.message === 'invalid_body') return send(res, 400, { error: 'invalid_body' });
+    if (e.message === 'body_too_large') return send(res, 413, { error: 'body_too_large' });
     logEvent(`error handling ${req.method} ${path}: ${e.message}`);
     return send(res, 500, { error: 'internal_error' });
   }

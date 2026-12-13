@@ -243,7 +243,7 @@ function validatePartial(schema, body, path) {
   const out = {};
   for (const [k, v] of Object.entries(body)) {
     const p = path ? `${path}.${k}` : k;
-    if (!(k in schema)) return { error: 'unknown_config_key', field: p };
+    if (!Object.prototype.hasOwnProperty.call(schema, k)) return { error: 'unknown_config_key', field: p };
     const spec = schema[k];
     if (isPlainObject(spec)) {
       if (!isPlainObject(v)) return { error: 'invalid_section', field: p };
