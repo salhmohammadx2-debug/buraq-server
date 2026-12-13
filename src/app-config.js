@@ -37,7 +37,7 @@ export function defaultAppConfig() {
       rider: { enabled: false, message: MAINTENANCE_DEFAULT_MESSAGE },
       captain: { enabled: false, message: MAINTENANCE_DEFAULT_MESSAGE },
     },
-    support: { whatsapp_number: '', website_url: '' },
+    support: { whatsapp_number: '201103036912', website_url: '' }, // Saleh official support WhatsApp 01103036912
     texts: {
       greeting: 'أهلاً بيك في بُراق',
       about_short: 'بُراق — مشاوير محافظة قنا، بداية من مركز قوص. الدفع كاش فقط.',

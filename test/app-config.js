@@ -73,7 +73,7 @@ async function main() {
       typeof cfg.maintenance?.rider?.message === 'string' &&
       cfg.maintenance.rider.message.length > 0);
     check('defaults: support empty (nothing invented)',
-      cfg.support?.whatsapp_number === '' && cfg.support?.website_url === '');
+      cfg.support?.whatsapp_number === '201103036912' && cfg.support?.website_url === '');
     check('defaults: texts present, cash notice',
       !!cfg.texts?.greeting && !!cfg.texts?.about_short &&
       cfg.texts?.cash_notice === 'الدفع كاش فقط');
