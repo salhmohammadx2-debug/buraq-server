@@ -4,7 +4,12 @@
 //
 // Rules enforced here (never trust the client alone):
 //  - Sequential dispatch: one driver at a time, nearest first, never broadcast.
-//  - Meter floor: fares come from vehicle_types (placeholders until the admin sets them).
+//  - Meter floor: ride fares come from vehicle_types (placeholders until
+//    the admin sets them). Saleh's pricing rules: shared microbus/toyota
+//    total split among passengers; shipping tricycle/quarter-truck priced
+//    by the owner quoting on cargo type/weight/distance (customer accepts
+//    or rejects, no fixed meter); orders 20 EGP up to 1500 m, +10 EGP
+//    per extra km (extra meter = 0.01), rounded to the nearest pound.
 //  - Privacy: driver phone numbers are NEVER sent to riders.
 //  - Cash only: no wallet, no electronic payment anywhere.
 //  - A trip ends only by rider cancel (or completion); closing the app never ends it.
@@ -271,7 +276,30 @@ function validCoords(lat, lng) {
 }
 function publicTrip(t) {
   if (!t) return null;
-  return { ...t, offered_driver_ids: JSON.parse(t.offered_driver_ids || '[]') };
+  const out = { ...t, offered_driver_ids: JSON.parse(t.offered_driver_ids || '[]') };
+  if (t.kind === 'shared') {
+    // Saleh: the vehicle price is split among the passengers, nobody pays
+    // it alone. `fare` is ONE passenger's share; total/per_passenger/
+    // passenger_count are the explicit split fields for the apps.
+    const split = sharedSplit(t);
+    out.fare = split.per_passenger;
+    out.total_fare = split.total;
+    out.total = split.total;
+    out.total_egp = split.total;
+    out.per_passenger = split.per_passenger;
+    out.per_passenger_egp = split.per_passenger;
+    out.passenger_count = split.passenger_count;
+    out.capacity = split.capacity;
+    out.seats_left = split.seats_left;
+    out.fare_split = split;
+  }
+  if (t.kind === 'shipping') {
+    out.quote = shippingQuoteView(t);
+    out.cargo = { type: t.cargo_type || '', description: t.cargo_description || '',
+      weight_kg: t.weight_kg ?? null, distance_km: t.distance_km ?? null };
+  }
+  if (t.kind === 'order') out.order_pricing = orderPricingView(t.distance_km);
+  return out;
 }
 function vehicleTypeFor(regionId, vehicleKey) {
   return row('SELECT * FROM vehicle_types WHERE region_id=? AND key=? AND active=1', regionId, vehicleKey)
@@ -323,28 +351,194 @@ function fareFor(regionId, vehicleKey, distanceKm, agreedPriceRaw = undefined) {
   }
   return { fare: meterFare, vehicleType: vt, pricing_mode: mode, agreed_price: null };
 }
+// ---------- Saleh's pricing rules (2026-12-13) ----------
+// Shared microbus/toyota: total split among passengers. Shipping
+// tricycle/quarter-truck: owner quotes on cargo type/weight/distance,
+// customer accepts/rejects, no fixed meter final price. Orders: base
+// (20 EGP) covers the included distance (1500 m); «كل كيلو زياده فوق
+// الكيلو ونص بـ 10», so every extra meter adds 0.01 EGP, nearest pound.
+const SHARED_KEYS = ['microbus', 'toyota'];
+const SHIPPING_KEYS = ['tricycle', 'quarter-truck'];
+const ORDER_KEYS = ['motorcycle', 'tricycle'];
+const SEAT_CAPACITY = { microbus: 14, toyota: 11 };
+const SHARED_ACTIVE = ['requested', 'offered', 'accepted', 'en_route', 'arrived', 'boarded'];
+const round2 = (n) => n == null ? null : +Number(n).toFixed(2);
+
+function orderPricing() {
+  const o = getAppConfig().pricing?.orders || {};
+  const base = Number.isFinite(Number(o.base_egp)) ? Number(o.base_egp) : 20;
+  const includedM = Number(o.included_distance_m) > 0 ? Number(o.included_distance_m) : 1500;
+  const extraPerKm = Number.isFinite(Number(o.extra_per_km_egp))
+    && Number(o.extra_per_km_egp) >= 0
+    ? Number(o.extra_per_km_egp) : 10;
+  const roundTo = Number(o.round_to_egp) > 0 ? Number(o.round_to_egp) : 1;
+  return { base_egp: base, included_distance_m: includedM,
+    included_distance_km: includedM / 1000,
+    extra_per_km_egp: extraPerKm, per_km_egp: extraPerKm,
+    extra_per_meter_egp: extraPerKm / 1000, per_meter_egp: extraPerKm / 1000,
+    round_to_egp: roundTo, description: o.description || '' };
+}
+// price = base + max(0, meters - included) * (extra_per_km/1000), rounded
+// to round_to_egp (nearest pound by default). Defaults (Saleh): 20 EGP up
+// to 1500 m, +10/km beyond -> 1500 m = 20, 2500 m = 30, 3000 m = 35,
+// 3500 m = 40.
+function orderFareFor(distanceKm) {
+  if (distanceKm == null || !Number.isFinite(Number(distanceKm))) return null;
+  const p = orderPricing();
+  const meters = Number(distanceKm) * 1000;
+  const raw = p.base_egp + Math.max(0, meters - p.included_distance_m) * p.extra_per_meter_egp;
+  return +(Math.round(raw / p.round_to_egp) * p.round_to_egp).toFixed(2);
+}
+function orderPricingView(distanceKm) {
+  const p = orderPricing();
+  const meters = distanceKm == null ? null : Math.round(Number(distanceKm) * 1000);
+  return { ...p, extra_per_meter_egp: +p.extra_per_meter_egp.toFixed(6),
+    per_meter_egp: +p.per_meter_egp.toFixed(6),
+    extra_per_km_egp: +p.extra_per_km_egp.toFixed(4),
+    per_km_egp: +p.per_km_egp.toFixed(4),
+    distance_m: meters,
+    extra_meters: meters == null ? null : Math.max(0, meters - p.included_distance_m),
+    fare_egp: orderFareFor(distanceKm),
+    formula: 'base_egp + max(0, distance_m - included_distance_m) * extra_per_meter_egp' };
+}
+
+function sharedCapacity(vehicleKey) { return SEAT_CAPACITY[vehicleKey] || 14; }
+function sharedLiveCount(driverId) {
+  if (!driverId) return 0;
+  return row(`SELECT COUNT(*) AS c FROM trips WHERE kind='shared' AND driver_id=?
+    AND status IN (${SHARED_ACTIVE.map(() => '?').join(',')})`,
+    driverId, ...SHARED_ACTIVE).c;
+}
+// The split for one seat trip. Stored passenger_count is the snapshot
+// refreshed on join/cancel; live count can only raise it while active
+// (a completed seat must not raise the share of those still riding).
+function sharedSplit(t) {
+  const capacity = sharedCapacity(t.vehicle_type_key);
+  const live = sharedLiveCount(t.driver_id);
+  const stored = Number.isInteger(t.passenger_count) && t.passenger_count > 0
+    ? t.passenger_count : 0;
+  const ended = ['completed', 'cancelled', 'no_driver'].includes(t.status);
+  const count = Math.max(1, ended ? (stored || live) : Math.max(stored, live));
+  const total = t.total_fare ?? (ended && t.fare != null && stored > 1
+    ? round2(t.fare * count) : t.fare ?? null);
+  const perPassenger = total == null ? null : round2(total / count);
+  return { total: round2(total), total_egp: round2(total),
+    per_passenger: perPassenger, per_passenger_egp: perPassenger,
+    passenger_count: count, capacity,
+    seats_left: Math.max(0, capacity - count),
+    split_among_passengers: true };
+}
+// Recompute every active seat's share on one vehicle after a join/cancel/
+// accept, persist fare=share + passenger_count snapshot, and push the new
+// split to each rider's trip room (their share just changed).
+function refreshSharedGroup(driverId) {
+  if (!driverId) return null;
+  const seats = all(`SELECT * FROM trips WHERE kind='shared' AND driver_id=?
+    AND status IN (${SHARED_ACTIVE.map(() => '?').join(',')}) ORDER BY created_at`,
+    driverId, ...SHARED_ACTIVE);
+  const count = seats.length;
+  for (const seat of seats) {
+    const total = seat.total_fare ?? seat.fare ?? null;
+    const per = total == null || count === 0 ? null : round2(total / count);
+    run('UPDATE trips SET fare=?, passenger_count=?, total_fare=?, updated_at=? WHERE id=?',
+      per, count || null, total, nowIso(), seat.id);
+  }
+  for (const seat of seats) broadcastTrip(getTrip(seat.id));
+  if (seats.length) {
+    const split = sharedSplit(getTrip(seats[0].id));
+    broadcastAll({ type: 'shared.fare_updated', driver_id: driverId,
+      vehicle_type_key: seats[0].vehicle_type_key, ...split });
+    return split;
+  }
+  return { total: null, per_passenger: null, passenger_count: 0,
+    capacity: null, seats_left: null, split_among_passengers: true };
+}
+// Whole-vehicle total for a shared seat: an agreed_price is the TOTAL
+// (validated against the meter floor / conventional range as a total),
+// otherwise the meter total for the distance. Conventional with bounds
+// and no agreed total stays null (range exposed, nothing invented).
+function sharedTotalFor(regionId, vehicleKey, distanceKm, agreedRaw) {
+  if (agreedRaw !== undefined && agreedRaw !== null && agreedRaw !== '') {
+    const priced = fareFor(regionId, vehicleKey, distanceKm, agreedRaw);
+    return { ...priced, total: priced.fare ?? null };
+  }
+  const vt = vehicleTypeFor(regionId, vehicleKey);
+  const mode = vt && vt.pricing_mode === 'conventional' ? 'conventional' : 'meter';
+  if (mode === 'conventional') {
+    return { total: null, fare: null, pricing_mode: mode, agreed_price: null,
+      conventional_min_egp: vt.conventional_min_egp ?? null,
+      conventional_max_egp: vt.conventional_max_egp ?? null };
+  }
+  const priced = fareFor(regionId, vehicleKey, distanceKm);
+  return { ...priced, total: priced.fare ?? null };
+}
+function shippingQuoteView(t) {
+  const status = t.quote_status
+    ? t.quote_status
+    : (['completed', 'cancelled', 'no_driver'].includes(t.status)
+      ? 'none' : 'awaiting_owner_quote');
+  return { status, price_egp: t.quote_price ?? null,
+    quote_price: t.quote_price ?? null, driver_id: t.quote_driver_id ?? null,
+    submitted_at: t.quote_submitted_at ?? null,
+    responded_at: t.quote_responded_at ?? null,
+    requires_owner_quote: true,
+    cargo_type: t.cargo_type || '', cargo_description: t.cargo_description || '',
+    weight_kg: t.weight_kg ?? null, distance_km: t.distance_km ?? null };
+}
+
 // Quote for the public fares list: conventional mode shows the admin range
 // and, when the client passes ?agreed_price=, the clamped quote preview.
 // (Trip creation itself rejects out-of-range instead of clamping.)
-function quoteFor(vt, distanceKm, agreedPriceRaw) {
+// Shipping types NEVER show a meter fare here: the owner quotes per cargo.
+// Shared types show the vehicle TOTAL plus its split (passenger_count
+// query, defaulting to a full vehicle since it departs when full).
+function quoteFor(vt, distanceKm, agreedPriceRaw, passengerCountRaw) {
+  if (SHIPPING_KEYS.includes(vt.key)) {
+    return { fare: null, quoted_price: null, pricing_mode: 'owner_quote',
+      fare_rule: 'owner_quote', requires_owner_quote: true,
+      requires_agreed_price: false,
+      order_fare_egp: ORDER_KEYS.includes(vt.key) ? orderFareFor(distanceKm) : null };
+  }
   const mode = vt.pricing_mode === 'conventional' ? 'conventional' : 'meter';
+  let base;
   if (mode === 'meter') {
-    return { fare: distanceKm == null ? null : +(vt.flag_fall + vt.per_km * distanceKm).toFixed(2),
+    base = { fare: distanceKm == null ? null : +(vt.flag_fall + vt.per_km * distanceKm).toFixed(2),
       pricing_mode: mode };
+  } else {
+    const min = vt.conventional_min_egp ?? null;
+    const max = vt.conventional_max_egp ?? null;
+    const agreed = agreedPriceRaw === undefined || agreedPriceRaw === '' ? null : parseMoney(agreedPriceRaw);
+    let quoted = null;
+    if (agreed !== null && Number.isFinite(agreed)) {
+      quoted = agreed;
+      if (min !== null) quoted = Math.max(min, quoted);
+      if (max !== null) quoted = Math.min(max, quoted);
+      quoted = +quoted.toFixed(2);
+    }
+    base = { fare: quoted, quoted_price: quoted, pricing_mode: mode,
+      conventional_min_egp: min, conventional_max_egp: max,
+      requires_agreed_price: true };
   }
-  const min = vt.conventional_min_egp ?? null;
-  const max = vt.conventional_max_egp ?? null;
-  const agreed = agreedPriceRaw === undefined || agreedPriceRaw === '' ? null : parseMoney(agreedPriceRaw);
-  let quoted = null;
-  if (agreed !== null && Number.isFinite(agreed)) {
-    quoted = agreed;
-    if (min !== null) quoted = Math.max(min, quoted);
-    if (max !== null) quoted = Math.min(max, quoted);
-    quoted = +quoted.toFixed(2);
+  if (ORDER_KEYS.includes(vt.key)) base.order_fare_egp = orderFareFor(distanceKm);
+  if (SHARED_KEYS.includes(vt.key)) {
+    const capacity = sharedCapacity(vt.key);
+    const count = Number.isInteger(passengerCountRaw) && passengerCountRaw > 0
+      ? Math.min(passengerCountRaw, capacity) : capacity;
+    const total = base.fare ?? null;
+    const per = total == null ? null : round2(total / count);
+    base = { ...base, fare_rule: 'split_among_passengers', capacity,
+      total, total_egp: total, total_fare: total,
+      per_passenger: per, per_passenger_egp: per,
+      per_passenger_when_full: total == null ? null : round2(total / capacity),
+      passenger_count: count,
+      passenger_count_basis: Number.isInteger(passengerCountRaw) && passengerCountRaw > 0
+        ? 'requested' : 'capacity',
+      fare_split: { total, total_egp: total, per_passenger: per,
+        per_passenger_egp: per, passenger_count: count, capacity,
+        seats_left: Math.max(0, capacity - count),
+        split_among_passengers: true } };
   }
-  return { fare: quoted, quoted_price: quoted, pricing_mode: mode,
-    conventional_min_egp: min, conventional_max_egp: max,
-    requires_agreed_price: true };
+  return base;
 }
 
 // ---------- WebSocket hub ----------
@@ -402,8 +596,12 @@ function offerNextDriver(trip) {
   const offeredAt = new Date();
   const timeoutMs = offerTimeoutMs();
   const expiresAt = new Date(offeredAt.getTime() + timeoutMs);
+  // A fresh offer means a fresh owner-quote for shipping: any previous
+  // captain's quote never carries over to the next captain.
   run(`UPDATE trips SET status='offered', offer_status='pending', current_offer_driver_id=?,
-      offered_driver_ids=?, driver_id=NULL, offered_at=?, offer_expires_at=?, updated_at=? WHERE id=?`,
+      offered_driver_ids=?, driver_id=NULL, offered_at=?, offer_expires_at=?,
+      quote_price=NULL, quote_status='', quote_driver_id=NULL,
+      quote_submitted_at=NULL, quote_responded_at=NULL, updated_at=? WHERE id=?`,
     next.id, JSON.stringify(offered), offeredAt.toISOString(), expiresAt.toISOString(), nowIso(), trip.id);
   const t = getTrip(trip.id);
   broadcastTrip(t);
@@ -420,6 +618,9 @@ function offerNextDriver(trip) {
 // advanced on the first sweep after boot.
 function expireOfferIfNeeded(trip) {
   if (!trip || trip.status !== 'offered' || !trip.offer_expires_at) return trip;
+  // Shipping quote already submitted: the ball is with the customer, the
+  // captain's offer clock does not run against him.
+  if (trip.quote_status === 'pending_customer') return trip;
   if (new Date(trip.offer_expires_at).getTime() > Date.now()) return trip;
   run("UPDATE trips SET offer_status='timeout', updated_at=? WHERE id=?", nowIso(), trip.id);
   offerNextDriver(getTrip(trip.id));
@@ -515,8 +716,13 @@ route('GET', '/api/v1/vehicle-types', (req) => {
   // Region-specific rows win over global defaults.
   const byKey = new Map();
   for (const r of rows) { if (!byKey.has(r.key) || r.region_id) byKey.set(r.key, r); } // region row always wins over global
-  return { region_id: regionId, vehicle_types: [...byKey.values()].map((vt) => ({
-    ...vt, pricing_mode: vt.pricing_mode === 'conventional' ? 'conventional' : 'meter',
+  return { region_id: regionId, pricing: getAppConfig().pricing,
+    vehicle_types: [...byKey.values()].map((vt) => ({
+    ...vt, pricing_mode: SHIPPING_KEYS.includes(vt.key) ? 'owner_quote'
+      : vt.pricing_mode === 'conventional' ? 'conventional' : 'meter',
+    fare_rule: SHIPPING_KEYS.includes(vt.key) ? 'owner_quote'
+      : SHARED_KEYS.includes(vt.key) ? 'split_among_passengers' : 'meter_or_conventional',
+    capacity: SHARED_KEYS.includes(vt.key) ? sharedCapacity(vt.key) : null,
     conventional_min_egp: vt.conventional_min_egp ?? null,
     conventional_max_egp: vt.conventional_max_egp ?? null })) };
 });
@@ -535,6 +741,13 @@ route('GET', '/api/v1/fares', (req) => {
       return { status: 400, error: 'invalid_agreed_price' };
     }
   }
+  let passengerCount = null;
+  if (req.query.passenger_count !== undefined && req.query.passenger_count !== '') {
+    passengerCount = Number(req.query.passenger_count);
+    if (!Number.isInteger(passengerCount) || passengerCount < 1 || passengerCount > 100) {
+      return { status: 400, error: 'passenger_count_invalid' };
+    }
+  }
   const rows = all('SELECT * FROM vehicle_types WHERE (region_id=? OR region_id IS NULL) AND active=1', regionId);
   const byKey = new Map();
   for (const r of rows) { if (!byKey.has(r.key) || r.region_id) byKey.set(r.key, r); } // region row always wins over global
@@ -543,10 +756,15 @@ route('GET', '/api/v1/fares', (req) => {
     pricing_mode: vt.pricing_mode === 'conventional' ? 'conventional' : 'meter',
     conventional_min_egp: vt.conventional_min_egp ?? null,
     conventional_max_egp: vt.conventional_max_egp ?? null,
-    ...quoteFor(vt, distanceKm, req.query.agreed_price),
-    note: vt.fare_source === 'placeholder' ? 'PLACEHOLDER fare — set by the admin app later' : undefined,
+    ...quoteFor(vt, distanceKm, req.query.agreed_price, passengerCount),
+    note: SHIPPING_KEYS.includes(vt.key)
+      ? 'Owner quote per cargo type/weight/distance — no fixed meter price'
+      : vt.fare_source === 'placeholder' ? 'PLACEHOLDER fare — set by the admin app later' : undefined,
   }));
-  return { region_id: regionId, distance_km: distanceKm, fares };
+  return { region_id: regionId, distance_km: distanceKm, fares,
+    pricing: getAppConfig().pricing,
+    order_fare_egp: orderFareFor(distanceKm),
+    order_pricing: orderPricingView(distanceKm) };
 });
 
 // Drivers (public view never includes phone numbers or documents)
@@ -985,7 +1203,8 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
   const fromName = cleanText(body.from_name, 200);
   const toName = cleanText(body.to_name, 200);
   const cargo = cleanLongText(body.cargo_description, 500);
-  if (fromName === null || toName === null || cargo === null) {
+  const cargoType = cleanText(body.cargo_type ?? body.cargo_kind, 120);
+  if (fromName === null || toName === null || cargo === null || cargoType === null) {
     return { status: 400, error: 'trip_fields_invalid' };
   }
   let weightKg = null;
@@ -1009,11 +1228,51 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
   if (distanceKm !== null && (!Number.isFinite(distanceKm) || distanceKm < 0 || distanceKm > 2000)) {
     return { status: 400, error: 'distance_invalid' };
   }
-  // Shipping stays pure agreement (fare null) unless an agreed price is
-  // given; every other kind prices by the type's pricing_mode.
-  const priced = kind === 'shipping' && (body.agreed_price === undefined || body.agreed_price === null)
-    ? { fare: null, pricing_mode: (vehicleTypeFor(regionId, body.vehicle_type_key)?.pricing_mode) || 'meter', agreed_price: null }
-    : fareFor(regionId, body.vehicle_type_key, distanceKm, body.agreed_price);
+  // Pricing by kind (Saleh 2026-12-13):
+  //  - shipping: owner-quote only. The customer describes the cargo
+  //    (type/description + weight + distance); the captain quotes; fare
+  //    stays null until the customer accepts. No meter, no agreed_price.
+  //  - order: fixed per-meter formula from app-config pricing.orders.
+  //  - shared: whole-vehicle total, split among passengers (fare column
+  //    starts as the solo share and is refreshed as seats fill).
+  //  - ride: the type's pricing_mode (meter floor / conventional).
+  let priced;
+  if (kind === 'shipping') {
+    if (body.agreed_price !== undefined && body.agreed_price !== null && body.agreed_price !== '') {
+      return { status: 400, error: 'shipping_price_by_owner_quote',
+        pricing_mode: 'owner_quote', requires_owner_quote: true };
+    }
+    if (!cargo && !cargoType) {
+      return { status: 400, error: 'cargo_description_required', pricing_mode: 'owner_quote' };
+    }
+    if (weightKg == null || weightKg <= 0) {
+      return { status: 400, error: 'cargo_weight_required', pricing_mode: 'owner_quote' };
+    }
+    if (distanceKm == null) {
+      return { status: 400, error: 'cargo_distance_required', pricing_mode: 'owner_quote' };
+    }
+    priced = { fare: null, total: null, pricing_mode: 'owner_quote', agreed_price: null };
+  } else if (kind === 'order') {
+    const orderFare = orderFareFor(distanceKm);
+    if (body.agreed_price !== undefined && body.agreed_price !== null && body.agreed_price !== '') {
+      const agreed = parseMoney(body.agreed_price);
+      if (!Number.isFinite(agreed) || agreed < 0) {
+        return { status: 400, error: 'invalid_agreed_price', pricing_mode: 'order_fixed' };
+      }
+      if (orderFare == null || Math.abs(agreed - orderFare) > 0.01) {
+        return { status: 400, error: 'order_price_fixed', pricing_mode: 'order_fixed',
+          order_fare_egp: orderFare, order_pricing: orderPricingView(distanceKm) };
+      }
+    }
+    priced = { fare: orderFare, total: null, pricing_mode: 'order_fixed',
+      agreed_price: (body.agreed_price === undefined || body.agreed_price === null
+        || body.agreed_price === '') ? null : orderFare };
+  } else if (kind === 'shared') {
+    priced = sharedTotalFor(regionId, body.vehicle_type_key, distanceKm, body.agreed_price);
+    if (!priced.error) priced = { ...priced, fare: priced.total };
+  } else {
+    priced = fareFor(regionId, body.vehicle_type_key, distanceKm, body.agreed_price);
+  }
   if (priced.error) {
     return { status: 400, error: priced.error,
       pricing_mode: priced.pricing_mode,
@@ -1045,27 +1304,37 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
   }
   const id = randomUUID();
   run(`INSERT INTO trips (id, kind, rider_id, region_id, vehicle_type_key, status, from_name, from_lat, from_lng,
-      to_name, to_lat, to_lng, distance_km, fare, agreed_price, pricing_mode, weight_kg, cargo_description, voice_request)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      to_name, to_lat, to_lng, distance_km, fare, agreed_price, pricing_mode,
+      total_fare, passenger_count, weight_kg, cargo_type, cargo_description, voice_request)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     id, kind, gate.riderId, regionId, body.vehicle_type_key, 'requested',
     fromName, Number(body.from_lat), Number(body.from_lng), toName,
     body.to_lat == null ? null : Number(body.to_lat),
     body.to_lng == null ? null : Number(body.to_lng),
     distanceKm, fare, priced.agreed_price ?? null, priced.pricing_mode || 'meter',
-    weightKg, cargo, body.voice_request ? 1 : 0);
+    kind === 'shared' ? (priced.total ?? null) : null,
+    kind === 'shared' ? 1 : null,
+    weightKg, cargoType, cargo, body.voice_request ? 1 : 0);
   let trip = getTrip(id);
-  // Voice requests: nearest driver auto-accepts at once (driver determines the place).
+  // Voice requests: nearest driver auto-accepts at once (driver determines
+  // the place) — except shipping, where the owner must quote first and the
+  // customer must accept, and shared, where seats fill on one vehicle.
   // Normal requests: sequential offer to the nearest driver, one at a time.
   const offered = offerNextDriver(trip);
   trip = getTrip(id);
-  if (body.voice_request && offered.offered) {
+  if (body.voice_request && offered.offered && kind !== 'shipping' && kind !== 'shared') {
     run(`UPDATE trips SET status='accepted', offer_status='accepted', driver_id=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
       trip.current_offer_driver_id, nowIso(), id);
     trip = getTrip(id);
     notifyTripEvent(trip, 'السواق قبل طلبك الصوتي', 'السواق في الطريق إليك وسيحدد المكان من التسجيل.');
     broadcastTrip(trip);
   }
-  return { status: 201, trip: publicTrip(trip), offer: offered };
+  const view = publicTrip(trip);
+  return { status: 201, trip: view, offer: offered,
+    ...(kind === 'shared' ? { total: view.total, per_passenger: view.per_passenger,
+      passenger_count: view.passenger_count, fare_split: view.fare_split } : {}),
+    ...(kind === 'shipping' ? { quote: view.quote, cargo: view.cargo } : {}),
+    ...(kind === 'order' ? { order_pricing: view.order_pricing } : {}) };
 });
 route('GET', '/api/v1/trips/:id', (req, params, body, auth) => {
   const t = expireOfferIfNeeded(getTrip(params.id));
@@ -1103,6 +1372,105 @@ route('GET', '/api/v1/trips', (req, params, body, auth) => {
   sql += ' ORDER BY created_at DESC LIMIT 100';
   return { trips: all(sql, ...p).map(publicTrip) };
 });
+// Shipping owner-quote: the offered captain prices the cargo himself
+// (type/weight/distance are on the trip); the customer accepts or rejects.
+// Accepting is what makes the price final (fare = quote). Rejecting passes
+// the request to the next captain, who quotes fresh. There is no meter
+// fallback and no captain-accept without a customer-accepted quote.
+function submitShippingQuote(trip, driverId, body, auth) {
+  if (trip.kind !== 'shipping') {
+    return { status: 400, error: 'quote_only_for_shipping', trip: publicTrip(trip) };
+  }
+  const maint = maintenanceGate('captain', auth);
+  if (maint) return { ...maint, trip: publicTrip(trip) };
+  const raw = body.quote_price ?? body.price_egp ?? body.amount_egp ?? body.price;
+  const price = parseMoney(raw);
+  if (!Number.isFinite(price) || price <= 0 || price > 1000000) {
+    return { status: 400, error: 'quote_price_invalid', trip: publicTrip(trip) };
+  }
+  const ts = nowIso();
+  run(`UPDATE trips SET quote_price=?, quote_status='pending_customer',
+      quote_driver_id=?, quote_submitted_at=?, quote_responded_at=NULL,
+      offer_status='quote_pending_customer', offer_expires_at=NULL,
+      fare=NULL, pricing_mode='owner_quote', updated_at=? WHERE id=?`,
+    round2(price), driverId, ts, ts, trip.id);
+  const t = getTrip(trip.id);
+  const view = publicTrip(t);
+  emitToTrip(t.id, { type: 'trip.quote_submitted', trip: view, quote: view.quote });
+  emitToAdmins({ type: 'trip.quote_submitted', trip: view, quote: view.quote });
+  broadcastTrip(t);
+  notifyTripEvent(t, 'الكابتن بعت سعر الشحن', `سعر الشحن المعروض: ${round2(price)} جنيه. اقبل أو ارفض من التطبيق.`);
+  return { trip: view, quote: view.quote };
+}
+route('POST', '/api/v1/trips/:id/quote', (req, params, body, auth) => {
+  const trip = expireOfferIfNeeded(getTrip(params.id));
+  if (!trip) return { status: 404, error: 'trip_not_found' };
+  const driverId = body.driver_id
+    || (auth && auth.role === 'driver' ? auth.subjectId : null);
+  if (!driverId || !authorizeDriverSelf(auth, driverId)) {
+    return { status: 403, error: 'driver_token_required' };
+  }
+  if (trip.status !== 'offered' || trip.current_offer_driver_id !== driverId) {
+    return { status: 409, error: 'no_pending_offer_for_driver', trip: publicTrip(trip) };
+  }
+  const driver = row('SELECT * FROM drivers WHERE id=?', driverId);
+  if (!driver || driver.is_demo || driver.status !== 'approved') {
+    return { status: 409, error: 'driver_unavailable', trip: publicTrip(trip) };
+  }
+  return submitShippingQuote(trip, driverId, body, auth);
+});
+route('POST', '/api/v1/trips/:id/quote/respond', (req, params, body, auth) => {
+  const trip = getTrip(params.id);
+  if (!trip) return { status: 404, error: 'trip_not_found' };
+  if (trip.kind !== 'shipping') {
+    return { status: 400, error: 'quote_only_for_shipping', trip: publicTrip(trip) };
+  }
+  // Only the customer (or admin) decides on the quote — never the captain.
+  if (auth && auth.role === 'driver') return { status: 403, error: 'not_your_trip' };
+  if (!tripParticipant(trip, auth)) return { status: 403, error: 'not_your_trip' };
+  if (trip.status !== 'offered' || trip.quote_status !== 'pending_customer'
+      || trip.quote_price == null || !trip.quote_driver_id) {
+    return { status: 409, error: 'no_pending_quote', trip: publicTrip(trip),
+      quote: shippingQuoteView(trip) };
+  }
+  const decision = body.decision === 'accepted' ? 'accept'
+    : body.decision === 'rejected' ? 'reject' : body.decision;
+  if (decision === 'accept') {
+    const ts = nowIso();
+    run(`UPDATE trips SET status='accepted', offer_status='accepted',
+        driver_id=?, fare=?, agreed_price=?, quote_status='accepted',
+        quote_responded_at=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
+      trip.quote_driver_id, trip.quote_price, trip.quote_price, ts, ts, trip.id);
+    const t = getTrip(trip.id);
+    const view = publicTrip(t);
+    emitToTrip(t.id, { type: 'trip.quote_accepted', trip: view, quote: view.quote });
+    emitToAdmins({ type: 'trip.quote_accepted', trip: view, quote: view.quote });
+    broadcastTrip(t);
+    notifyTripEvent(t, 'تم قبول سعر الشحن', `السعر النهائي: ${trip.quote_price} جنيه. الكابتن في الطريق إليك.`);
+    return { trip: view, quote: view.quote };
+  }
+  if (decision === 'reject') {
+    const rejectedQuote = shippingQuoteView(trip);
+    run(`UPDATE trips SET offer_status='quote_rejected', quote_responded_at=?,
+        updated_at=? WHERE id=?`, nowIso(), nowIso(), trip.id);
+    const next = offerNextDriver(getTrip(trip.id));
+    if (!next.offered) {
+      // Nobody left: keep the rejected quote visible on the ended trip.
+      run(`UPDATE trips SET quote_status='rejected', updated_at=? WHERE id=?`,
+        nowIso(), trip.id);
+    }
+    const t = getTrip(trip.id);
+    const view = publicTrip(t);
+    emitToTrip(t.id, { type: 'trip.quote_rejected', trip: view,
+      quote: { ...rejectedQuote, status: 'rejected' } });
+    emitToAdmins({ type: 'trip.quote_rejected', trip: view,
+      quote: { ...rejectedQuote, status: 'rejected' } });
+    broadcastTrip(t);
+    return { trip: view, quote: { ...rejectedQuote, status: 'rejected' },
+      next_offer: next };
+  }
+  return { status: 400, error: 'decision_must_be_accept_or_reject' };
+});
 route('POST', '/api/v1/trips/:id/offer/respond', (req, params, body, auth) => {
   const trip = expireOfferIfNeeded(getTrip(params.id));
   if (!trip) return { status: 404, error: 'trip_not_found' };
@@ -1123,15 +1491,31 @@ route('POST', '/api/v1/trips/:id/offer/respond', (req, params, body, auth) => {
     return { status: 409, error, reason: driver ? (driver.status_reason || driver.reject_reason || '') : '',
       trip: publicTrip(getTrip(trip.id)), next_offer: next };
   }
+  if (body.decision === 'quote') {
+    return submitShippingQuote(trip, body.driver_id, body, auth);
+  }
   if (body.decision === 'accept') {
     const maint = maintenanceGate('captain', auth);
     if (maint) return { ...maint, trip: publicTrip(trip) };
+    // Shipping has no captain-accept: he quotes, the customer decides.
+    if (trip.kind === 'shipping') {
+      return { status: 409,
+        error: trip.quote_status === 'pending_customer'
+          ? 'quote_pending_customer' : 'owner_quote_required',
+        trip: publicTrip(trip), quote: shippingQuoteView(trip) };
+    }
     run(`UPDATE trips SET status='accepted', offer_status='accepted', driver_id=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
       body.driver_id, nowIso(), trip.id);
     const t = getTrip(trip.id);
     notifyTripEvent(t, 'السواق قبل طلبك', 'السواق في الطريق إليك.');
     broadcastTrip(t);
-    return { trip: publicTrip(t) };
+    // A shared seat joining this vehicle re-splits everyone's share.
+    if (t.kind === 'shared') refreshSharedGroup(t.driver_id);
+    const view = publicTrip(getTrip(trip.id));
+    return { trip: view,
+      ...(t.kind === 'shared' ? { total: view.total,
+        per_passenger: view.per_passenger,
+        passenger_count: view.passenger_count, fare_split: view.fare_split } : {}) };
   }
   if (body.decision === 'reject') {
     run('UPDATE trips SET offer_status=?, updated_at=? WHERE id=?', 'rejected', nowIso(), trip.id);
@@ -1203,7 +1587,9 @@ route('POST', '/api/v1/trips/:id/cancel', (req, params, body, auth) => {
   const t = getTrip(trip.id);
   notifyTripEvent(t, 'تم إلغاء المشوار', 'ألغيت المشوار بنفسك.');
   broadcastTrip(t);
-  return { trip: publicTrip(t) };
+  // A shared seat leaving re-splits the total among those who remain.
+  if (t.kind === 'shared' && t.driver_id) refreshSharedGroup(t.driver_id);
+  return { trip: publicTrip(getTrip(trip.id)) };
 });
 route('POST', '/api/v1/trips/:id/set-destination', (req, params, body, auth) => {
   const trip = getTrip(params.id);
@@ -1223,26 +1609,61 @@ route('POST', '/api/v1/trips/:id/set-destination', (req, params, body, auth) => 
       (body.to_lat != null && !validCoords(body.to_lat, body.to_lng))) {
     return { status: 400, error: 'invalid_coordinates' };
   }
-  // Re-price from the new destination: moving farther raises the meter
-  // floor fare; an agreed price above the new floor is kept.
+  // Re-price from the new destination by kind:
+  //  - ride: meter floor rises with distance; agreed above floor kept.
+  //  - order: the fixed per-meter formula on the new distance.
+  //  - shared: the vehicle TOTAL re-prices, then re-splits.
+  //  - shipping: distance updates for the owner's quote; a pending quote
+  //    was priced on the old distance so it is invalidated (captain
+  //    re-quotes); an accepted quote stays the final price.
   let newDistance = trip.distance_km, newFare = trip.fare;
-  if (body.to_lat != null && trip.kind !== 'shipping') {
+  let newTotal = trip.total_fare ?? null, newAgreed = trip.agreed_price ?? null;
+  let invalidateQuote = false;
+  if (body.to_lat != null) {
     newDistance = +haversineKm(trip.from_lat, trip.from_lng,
       Number(body.to_lat), Number(body.to_lng)).toFixed(2);
-    const repriced = fareFor(trip.region_id, trip.vehicle_type_key,
-      newDistance, trip.agreed_price ?? undefined);
-    newFare = repriced.error
-      ? fareFor(trip.region_id, trip.vehicle_type_key, newDistance).fare
-      : repriced.fare;
+    if (trip.kind === 'order') {
+      newFare = orderFareFor(newDistance);
+      newAgreed = null;
+    } else if (trip.kind === 'shared') {
+      const repriced = sharedTotalFor(trip.region_id, trip.vehicle_type_key,
+        newDistance, trip.agreed_price ?? undefined);
+      newTotal = repriced.error
+        ? sharedTotalFor(trip.region_id, trip.vehicle_type_key, newDistance).total
+        : repriced.total;
+      if (repriced.error) newAgreed = null;
+      newFare = newTotal;
+    } else if (trip.kind === 'shipping') {
+      invalidateQuote = trip.quote_status === 'pending_customer';
+      newFare = trip.quote_status === 'accepted' ? trip.fare : null;
+    } else {
+      const repriced = fareFor(trip.region_id, trip.vehicle_type_key,
+        newDistance, trip.agreed_price ?? undefined);
+      newFare = repriced.error
+        ? fareFor(trip.region_id, trip.vehicle_type_key, newDistance).fare
+        : repriced.fare;
+    }
   }
   run(`UPDATE trips SET to_name=?, to_lat=?, to_lng=?, distance_km=?, fare=?,
+       total_fare=?, agreed_price=?,
+       quote_price=CASE WHEN ? THEN NULL ELSE quote_price END,
+       quote_status=CASE WHEN ? THEN '' ELSE quote_status END,
+       quote_driver_id=CASE WHEN ? THEN NULL ELSE quote_driver_id END,
+       offer_status=CASE WHEN ? THEN 'pending' ELSE offer_status END,
+       offer_expires_at=CASE WHEN ? THEN ? ELSE offer_expires_at END,
        updated_at=? WHERE id=?`,
     toName, body.to_lat == null ? null : Number(body.to_lat),
     body.to_lng == null ? null : Number(body.to_lng),
-    newDistance, newFare, nowIso(), trip.id);
+    newDistance, newFare, newTotal, newAgreed,
+    invalidateQuote ? 1 : 0, invalidateQuote ? 1 : 0,
+    invalidateQuote ? 1 : 0, invalidateQuote ? 1 : 0,
+    invalidateQuote ? 1 : 0,
+    new Date(Date.now() + offerTimeoutMs()).toISOString(),
+    nowIso(), trip.id);
   const t = getTrip(trip.id);
   broadcastTrip(t);
-  return { trip: publicTrip(t) };
+  if (t.kind === 'shared' && t.driver_id) refreshSharedGroup(t.driver_id);
+  return { trip: publicTrip(getTrip(trip.id)) };
 });
 route('POST', '/api/v1/trips/:id/confirmations', (req, params, body, auth) => {
   const trip = getTrip(params.id);
@@ -1312,17 +1733,48 @@ route('POST', '/api/v1/trips/:id/messages', (req, params, body, auth) => {
   return { status: 201, message: m };
 });
 
-// Shared trips: demand/count model (vehicle departs when full).
-const SEAT_CAPACITY = { microbus: 14, toyota: 11 };
+// Shared trips: demand/count model (vehicle departs when full; the
+// vehicle total is split among the passengers as seats fill).
 route('GET', '/api/v1/shared/vehicles', (req) => {
   const regionId = req.query.region_id || qusRegionId();
-  const vehicles = eligibleDrivers({ regionId }).filter((v) => ['microbus', 'toyota'].includes(v.vehicle_type_key));
+  let distanceKm = null;
+  if (req.query.distance_km !== undefined && req.query.distance_km !== '') {
+    distanceKm = parseMoney(req.query.distance_km);
+    if (!Number.isFinite(distanceKm) || distanceKm < 0 || distanceKm > 2000) {
+      return { status: 400, error: 'distance_invalid' };
+    }
+  }
+  const vehicles = eligibleDrivers({ regionId }).filter((v) => SHARED_KEYS.includes(v.vehicle_type_key));
   const out = vehicles.map((v) => {
-    const booked = row(`SELECT COUNT(*) AS c FROM trips WHERE kind='shared' AND driver_id=? AND status IN ('requested','offered','accepted')`, v.id).c;
-    const cap = SEAT_CAPACITY[v.vehicle_type_key] || 14;
-    return { driver: publicDriver(v), capacity: cap, requested: booked, seats_left: Math.max(0, cap - booked), departs_when_full: true };
+    const booked = sharedLiveCount(v.id);
+    const cap = sharedCapacity(v.vehicle_type_key);
+    // With a distance, the vehicle total for that route and its current
+    // split; without one, totals stay null (never invented). An existing
+    // seat's total wins when the caller sent no distance.
+    let total = distanceKm == null ? null
+      : sharedTotalFor(regionId, v.vehicle_type_key, distanceKm).total;
+    if (total == null && booked > 0) {
+      const seat = row(`SELECT total_fare FROM trips WHERE kind='shared'
+        AND driver_id=? AND total_fare IS NOT NULL
+        AND status IN (${SHARED_ACTIVE.map(() => '?').join(',')})
+        ORDER BY created_at LIMIT 1`, v.id, ...SHARED_ACTIVE);
+      total = seat ? seat.total_fare : null;
+    }
+    const per = total == null || booked === 0 ? null : round2(total / booked);
+    const split = { total: round2(total), total_egp: round2(total),
+      per_passenger: per, per_passenger_egp: per,
+      per_passenger_when_full: total == null ? null : round2(total / cap),
+      passenger_count: booked, capacity: cap,
+      seats_left: Math.max(0, cap - booked), split_among_passengers: true };
+    return { driver: publicDriver(v), capacity: cap, requested: booked,
+      passenger_count: booked, seats_left: split.seats_left,
+      departs_when_full: true, total: split.total, total_egp: split.total,
+      total_fare: split.total, per_passenger: per,
+      per_passenger_egp: per,
+      per_passenger_when_full: split.per_passenger_when_full,
+      fare_split: split };
   });
-  return { region_id: regionId, vehicles: out };
+  return { region_id: regionId, distance_km: distanceKm, vehicles: out };
 });
 route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
   const maint = maintenanceGate('rider', auth);
@@ -1347,7 +1799,14 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
     return { status: 400, error: 'invalid_coordinates' };
   }
   const sharedFromName = cleanText(body.from_name, 200);
-  if (sharedFromName === null) return { status: 400, error: 'from_name_invalid' };
+  const sharedToName = cleanText(body.to_name, 200);
+  if (sharedFromName === null || sharedToName === null) {
+    return { status: 400, error: 'from_name_invalid' };
+  }
+  if ((body.to_lat == null) !== (body.to_lng == null) ||
+      (body.to_lat != null && !validCoords(body.to_lat, body.to_lng))) {
+    return { status: 400, error: 'invalid_coordinates' };
+  }
   let sharedDriver = null;
   if (body.driver_id !== undefined && body.driver_id !== null && body.driver_id !== '') {
     sharedDriver = typeof body.driver_id === 'string'
@@ -1362,44 +1821,58 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
           AND driver_id=? AND status IN ('requested','offered','accepted')`,
         gate.riderId, sharedDriver.id);
       if (dupSeat) {
-        return { status: 200, trip: publicTrip(dupSeat), idempotent: true };
+        const view = publicTrip(dupSeat);
+        return { status: 200, trip: view, idempotent: true,
+          total: view.total, per_passenger: view.per_passenger,
+          passenger_count: view.passenger_count, fare_split: view.fare_split };
       }
     }
-    const booked = row(`SELECT COUNT(*) AS c FROM trips WHERE kind='shared'
-        AND driver_id=? AND status IN ('requested','offered','accepted')`,
-      sharedDriver.id).c;
-    if (booked >= (SEAT_CAPACITY[sharedType] || 14)) {
+    if (sharedLiveCount(sharedDriver.id) >= sharedCapacity(sharedType)) {
       return { status: 409, error: 'vehicle_full' };
     }
   }
-  let sharedDistance = null;
+  // Distance from destination coords and/or the client's road distance
+  // (client value can only raise the straight-line floor, as on trips).
+  const straightKm = body.to_lat != null
+    ? +haversineKm(body.from_lat, body.from_lng, body.to_lat, body.to_lng).toFixed(2) : null;
+  let clientKm = null;
   if (body.distance_km != null) {
-    sharedDistance = parseMoney(body.distance_km);
-    if (!Number.isFinite(sharedDistance) || sharedDistance < 0 || sharedDistance > 2000) {
+    clientKm = parseMoney(body.distance_km);
+    if (!Number.isFinite(clientKm) || clientKm < 0 || clientKm > 2000) {
       return { status: 400, error: 'distance_invalid' };
     }
   }
-  // Seat requests do not require an agreed price up front, but one that is
-  // sent must respect the type's conventional range / meter floor.
-  let sharedFare = null, sharedAgreed = null, sharedMode = 'meter';
-  if (body.agreed_price !== undefined && body.agreed_price !== null) {
-    const priced = fareFor(regionId, sharedType, sharedDistance, body.agreed_price);
-    if (priced.error) {
-      return { status: 400, error: priced.error, pricing_mode: priced.pricing_mode,
-        conventional_min_egp: priced.conventional_min_egp ?? null,
-        conventional_max_egp: priced.conventional_max_egp ?? null };
-    }
-    sharedFare = priced.fare; sharedAgreed = priced.agreed_price; sharedMode = priced.pricing_mode;
-  } else {
-    sharedMode = vehicleTypeFor(regionId, sharedType)?.pricing_mode || 'meter';
+  const sharedDistance = clientKm === null ? straightKm
+    : straightKm === null ? clientKm : Math.max(clientKm, straightKm);
+  // The vehicle TOTAL: meter total for the distance, or an agreed_price
+  // understood as the total (validated as a total). Nobody is charged the
+  // total alone — fare is total/passenger_count, refreshed on every join.
+  const priced = sharedTotalFor(regionId, sharedType, sharedDistance, body.agreed_price);
+  if (priced.error) {
+    return { status: 400, error: priced.error, pricing_mode: priced.pricing_mode,
+      conventional_min_egp: priced.conventional_min_egp ?? null,
+      conventional_max_egp: priced.conventional_max_egp ?? null,
+      meter_fare: priced.meter_fare ?? undefined };
   }
   const id = randomUUID();
-  run(`INSERT INTO trips (id, kind, rider_id, region_id, vehicle_type_key, status, from_name, from_lat, from_lng, driver_id, fare, agreed_price, pricing_mode)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, 'shared', gate.riderId, regionId,
+  run(`INSERT INTO trips (id, kind, rider_id, region_id, vehicle_type_key, status,
+      from_name, from_lat, from_lng, to_name, to_lat, to_lng, distance_km,
+      driver_id, fare, agreed_price, pricing_mode, total_fare, passenger_count)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, 'shared', gate.riderId, regionId,
     sharedType, 'requested', sharedFromName, Number(body.from_lat), Number(body.from_lng),
+    sharedToName,
+    body.to_lat == null ? null : Number(body.to_lat),
+    body.to_lng == null ? null : Number(body.to_lng),
+    sharedDistance,
     sharedDriver ? sharedDriver.id : null,
-    sharedFare, sharedAgreed, sharedMode);
-  return { status: 201, trip: publicTrip(getTrip(id)) };
+    priced.total, priced.agreed_price ?? null, priced.pricing_mode || 'meter',
+    priced.total, 1);
+  // Joining the vehicle re-splits the total for everyone already seated.
+  if (sharedDriver) refreshSharedGroup(sharedDriver.id);
+  const view = publicTrip(getTrip(id));
+  return { status: 201, trip: view, total: view.total,
+    per_passenger: view.per_passenger, passenger_count: view.passenger_count,
+    fare_split: view.fare_split };
 });
 
 // Places + favorites. Two kinds share the table:
@@ -2251,6 +2724,12 @@ function deleteDriverAccount(d) {
     notifyTripEvent(updated, 'السواق ما بقاش متاح', 'حساب السواق اتحذف من الإدارة. اطلب مشوارك تاني وهنوصّلك بأقرب سواق.');
   }
   const anonymized = row('SELECT COUNT(*) AS c FROM trips WHERE driver_id=? OR current_offer_driver_id=?', d.id, d.id).c;
+  // Shared seats on the deleted vehicle lose their group: each returns to
+  // a solo split snapshot instead of a stale passenger_count.
+  run(`UPDATE trips SET fare=total_fare, passenger_count=1, updated_at=?
+       WHERE kind='shared' AND driver_id=?
+       AND status IN ('requested','offered','accepted','en_route','arrived','boarded')`,
+    nowIso(), d.id);
   run('UPDATE trips SET driver_id=NULL WHERE driver_id=?', d.id);
   run('UPDATE trips SET current_offer_driver_id=NULL WHERE current_offer_driver_id=?', d.id);
   run("UPDATE trip_messages SET sender_id='deleted' WHERE sender_role='driver' AND sender_id=?", d.id);
@@ -2269,11 +2748,14 @@ function deleteDriverAccount(d) {
 function deleteRiderAccount(r) {
   const active = all(`SELECT * FROM trips WHERE rider_id=?
     AND status IN ('requested','offered','accepted','en_route','arrived','boarded')`, r.id);
+  const sharedDriverIds = new Set();
   for (const t of active) {
+    if (t.kind === 'shared' && t.driver_id) sharedDriverIds.add(t.driver_id);
     run(`UPDATE trips SET status='cancelled', cancelled_by='admin',
            current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`, nowIso(), t.id);
     broadcastTrip(getTrip(t.id));
   }
+  for (const driverId of sharedDriverIds) refreshSharedGroup(driverId);
   const anonymized = row('SELECT COUNT(*) AS c FROM trips WHERE rider_id=?', r.id).c;
   run('UPDATE trips SET rider_id=NULL WHERE rider_id=?', r.id);
   run("UPDATE trip_messages SET sender_id='deleted' WHERE sender_role='rider' AND sender_id=?", r.id);
@@ -2518,6 +3000,10 @@ function adminPutAppConfig(req, params, body, auth) {
   }
   broadcastAll({ type: 'app_config_updated', config: result.config,
     updated_at: result.updated_at });
+  if (result.updated.includes('pricing')) {
+    broadcastAll({ type: 'fares_updated', pricing: result.config.pricing,
+      updated_at: result.updated_at });
+  }
   return { config: result.config, updated_at: result.updated_at,
     updated: result.updated, changes: result.changes,
     maintenance_passed_offers: maintenancePassedOffers };
@@ -2669,7 +3155,11 @@ function validatePricingFields(body, existing = null) {
 function vehicleTypeView(vt) {
   if (!vt) return null;
   return { ...vt,
-    pricing_mode: vt.pricing_mode === 'conventional' ? 'conventional' : 'meter',
+    pricing_mode: SHIPPING_KEYS.includes(vt.key) ? 'owner_quote'
+      : vt.pricing_mode === 'conventional' ? 'conventional' : 'meter',
+    fare_rule: SHIPPING_KEYS.includes(vt.key) ? 'owner_quote'
+      : SHARED_KEYS.includes(vt.key) ? 'split_among_passengers' : 'meter_or_conventional',
+    capacity: SHARED_KEYS.includes(vt.key) ? sharedCapacity(vt.key) : null,
     conventional_min_egp: vt.conventional_min_egp ?? null,
     conventional_max_egp: vt.conventional_max_egp ?? null };
 }

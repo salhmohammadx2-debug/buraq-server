@@ -33,6 +33,17 @@ means changing this one address — no app rebuild.
   below the floor rejected) or `"conventional"` (عرفي: no per-km floor;
   the agreed price must lie inside `conventional_min_egp`/
   `conventional_max_egp` for whichever bounds are set).
+- Saleh's pricing rules (2026-12-13) override the above per section:
+  **shared** microbus/toyota — the vehicle TOTAL is split among the
+  passengers (`total`/`per_passenger`/`passenger_count`, updating as seats
+  fill; `trip.fare` is one passenger's share, never the whole total once
+  others are seated); **shipping** tricycle/quarter-truck — the vehicle
+  owner quotes on cargo type/weight/distance and the customer accepts or
+  rejects (`pricing_mode: "owner_quote"`, no fixed meter final price);
+  **orders** — 20 EGP up to 1500 m, +10 EGP per extra km
+  (`20 + max(0, meters-1500) × 0.01`, nearest pound; 1500 m = 20,
+  2500 m = 30, 3000 m = 35, 3500 m = 40), admin-tunable in app-config
+  `pricing.orders` (`base_egp`/`included_distance_m`/`extra_per_km_egp`).
 - Dispatch rule: sequential, nearest driver first, one driver at a time, never
   broadcast. Only REAL registered drivers who are approved by the admin,
   online, and have a fresh GPS fix (≤5 min) are ever offered work or counted
@@ -80,19 +91,31 @@ means changing this one address — no app rebuild.
 ## Vehicle types & fares
 
 ### `GET /api/v1/vehicle-types?region_id=`
-→ `{ region_id, vehicle_types: [VehicleType] }` — region rows override global defaults.
+→ `{ region_id, pricing, vehicle_types: [VehicleType] }` — region rows override global defaults.
 `VehicleType = { id, region_id, key, name_ar, section, flag_fall, per_km,
-pricing_mode: "meter"|"conventional", conventional_min_egp (null|number),
-conventional_max_egp (null|number), fare_source, active }`
+pricing_mode: "meter"|"conventional"|"owner_quote" (tricycle/quarter-truck),
+fare_rule: "meter_or_conventional"|"owner_quote"|"split_among_passengers",
+capacity (14 microbus / 11 toyota, else null),
+conventional_min_egp (null|number), conventional_max_egp (null|number),
+fare_source, active }`. `pricing` is the app-config pricing section below.
 
-### `GET /api/v1/fares?region_id=&distance_km=&agreed_price=`
-→ `{ region_id, distance_km, fares: [VehicleType & { fare, pricing_mode, … }] }`.
+### `GET /api/v1/fares?region_id=&distance_km=&agreed_price=&passenger_count=`
+→ `{ region_id, distance_km, fares: [VehicleType & { fare, pricing_mode, … }],
+pricing, order_fare_egp, order_pricing }`.
 Meter mode: `fare = flag_fall + per_km × distance_km` (`null` with no
 distance). Conventional mode: `fare`/`quoted_price` is the `agreed_price`
 query value clamped into the admin range for preview (`null` when no
 `agreed_price` is passed), plus `requires_agreed_price: true` and the
 `conventional_min_egp`/`conventional_max_egp` bounds. Trip creation itself
 never clamps — see below.
+Shipping types (tricycle/quarter-truck): `fare: null`,
+`pricing_mode: "owner_quote"`, `requires_owner_quote: true` — never a meter
+price. Shared types (microbus/toyota): `fare` is the vehicle TOTAL, plus
+`total`/`total_egp`/`total_fare`, `per_passenger`/`per_passenger_egp`
+(total ÷ `passenger_count` query, defaulting to a full vehicle),
+`passenger_count`, `capacity`, `per_passenger_when_full`, `fare_split`.
+Motorcycle/tricycle entries carry `order_fare_egp` for the distance;
+top-level `order_fare_egp`/`order_pricing` give the order formula result.
 
 ## Drivers (real registered captains only)
 
@@ -222,12 +245,31 @@ Body:
 ```
 { rider_id?, region_id?, kind, vehicle_type_key,
   from_name, from_lat, from_lng, to_name?, to_lat?, to_lng?,
-  distance_km?, agreed_price?, weight_kg?, cargo_description?, voice_request? }
+  distance_km?, agreed_price?, weight_kg?, cargo_type?, cargo_description?,
+  voice_request? }
 ```
-- `kind=shipping`: fare is `null` (price by agreement) unless `agreed_price`
-  is sent, in which case it is validated like below and stored.
-- Pricing by the vehicle type's `pricing_mode` (snapshotted on the trip as
-  `trip.pricing_mode`, with `trip.agreed_price` and `trip.fare`):
+- `kind=shipping` (tricycle/quarter-truck, owner-quote): the customer must
+  describe the cargo — `cargo_type` and/or `cargo_description`, `weight_kg`
+  (> 0), and a distance (`to_lat/to_lng` and/or `distance_km`) — else
+  `400 cargo_description_required | cargo_weight_required |
+  cargo_distance_required`. Sending `agreed_price` →
+  `400 shipping_price_by_owner_quote`. `trip.fare` stays `null`,
+  `trip.pricing_mode: "owner_quote"`, `trip.quote.status:
+  "awaiting_owner_quote"` until the captain quotes and the customer
+  accepts (see quote endpoints below). Response adds `{ quote, cargo }`.
+- `kind=order` (motorcycle/tricycle): fixed order formula from app-config
+  `pricing.orders` — `fare = round(base_egp + max(0, meters -
+  included_distance_m) × extra_per_km_egp/1000)` (defaults 20 EGP ≤ 1500 m,
+  +10/km beyond, nearest pound), `trip.pricing_mode: "order_fixed"`,
+  response adds `order_pricing`. An `agreed_price` different from the
+  formula → `400 { error: "order_price_fixed", order_fare_egp }`.
+- `kind=shared` (microbus/toyota): the priced amount is the vehicle TOTAL
+  (meter total for the distance, or `agreed_price` understood as the total
+  and validated as one); `trip.fare` is one passenger's share. Response
+  adds `{ total, per_passenger, passenger_count, fare_split }` (also on the
+  trip itself, with `total_fare`, `capacity`, `seats_left`).
+- `kind=ride` pricing by the vehicle type's `pricing_mode` (snapshotted on
+  the trip as `trip.pricing_mode`, with `trip.agreed_price` and `trip.fare`):
   - `meter`: `fare` is the meter floor; `agreed_price` above it is accepted
     as the fare, below it → `400 { error: "agreed_price_below_meter_floor",
     meter_fare }`.
@@ -240,6 +282,7 @@ Body:
     A valid conventional trip's `fare` equals the agreed price.
 - `voice_request=true`: the nearest driver auto-accepts at once; the driver
   determines the destination from the voice recording (see `set-destination`).
+  Shipping and shared never auto-accept (owner quote / seat filling first).
   Blocked with `403 voice_order_disabled` when app-config
   `rider.voice_order_enabled` or `rider_sections.voice_order` is off.
 - App-config gates (admin exempt): rider maintenance →
@@ -266,8 +309,11 @@ carries `offer_timeout_seconds`).
 ### `POST /api/v1/trips/:id/offer/respond`
 Header: `Authorization: Bearer <driver token>` — required, must be the
 offered driver himself (else `403 driver_token_required`).
-Body: `{ driver_id, decision: "accept" | "reject" }`
-- `accept` → trip `accepted`, driver assigned.
+Body: `{ driver_id, decision: "accept" | "reject" | "quote", quote_price? }`
+- `accept` → trip `accepted`, driver assigned. Shipping has NO
+  captain-accept: `409 owner_quote_required` (or `quote_pending_customer`
+  once quoted) — the captain quotes, the customer decides.
+- `quote` (shipping only, with `quote_price`) → same as `POST …/quote` below.
 - `reject` → the offer passes to the NEXT nearest driver automatically.
 - No answer within 30s → the offer times out and passes on the same way
   (persisted `offer_expires_at` + sweeper, so it survives restarts; a late
@@ -275,7 +321,30 @@ Body: `{ driver_id, decision: "accept" | "reject" }`
   are excluded for the rest of that search cycle.
 → `{ trip, next_offer? }` or `409 { error: "no_pending_offer_for_driver" }`.
 
-### `POST /api/v1/trips/:id/retry-offer`
+### `POST /api/v1/trips/:id/quote` — shipping owner-quote (captain)
+Header: the offered captain's own token. Body:
+`{ driver_id?, quote_price }` (`price_egp`/`amount_egp` also accepted;
+must be > 0, else `400 quote_price_invalid`; non-shipping →
+`400 quote_only_for_shipping`; not the offered captain →
+`409 no_pending_offer_for_driver`).
+Sets `trip.quote = { status: "pending_customer", price_egp, driver_id,
+submitted_at, … }`; `trip.fare` stays `null` and the offer clock stops
+while the customer decides. The captain may revise his quote while it is
+pending. Emits `trip.quote_submitted` (trip room + admins) + `trip.updated`.
+→ `{ trip, quote }`
+
+### `POST /api/v1/trips/:id/quote/respond` — customer decision
+Header: the trip rider's token (captain token → `403 not_your_trip`).
+Body: `{ decision: "accept" | "reject" }`; no pending quote →
+`409 no_pending_quote`.
+- `accept` → trip `accepted`, driver assigned, `fare = agreed_price =
+  quote price` (the final price), `quote.status: "accepted"`.
+  Emits `trip.quote_accepted`.
+- `reject` → the quote is discarded, the request passes to the NEXT
+  captain (who quotes fresh; `quote.status` back to
+  `"awaiting_owner_quote"`, or `"rejected"` on the ended trip when nobody
+  is left → `no_driver`). Emits `trip.quote_rejected`.
+  → `{ trip, quote: {…rejected quote}, next_offer }`
 From `no_driver`/`requested` only: starts a NEW search cycle (previously
 offered drivers may be offered again). While an offer is pending →
 `409 offer_pending`. → `{ trip, offer }`
@@ -289,6 +358,9 @@ Only the rider cancels. Body: `{}` → `{ trip }` with `status: "cancelled"`, `c
 
 ### `POST /api/v1/trips/:id/set-destination`
 Body: `{ to_name, to_lat, to_lng }` — used by the driver (voice requests) or admin.
+Re-prices by kind: ride meter floor, order formula, shared total re-split;
+shipping updates the cargo distance and invalidates a pending quote (the
+captain re-quotes; an accepted quote stays final).
 → `{ trip }`
 
 ### `POST /api/v1/trips/:id/confirmations`
@@ -303,14 +375,30 @@ Body: `{ sender_role?, sender_id?, kind: "text" | "voice" | "photo", body?, medi
 
 ## Shared trips (demand/count — vehicles depart when full, no fixed schedule)
 
-### `GET /api/v1/shared/vehicles?region_id=`
-→ `{ region_id, vehicles: [{ driver, capacity, requested, seats_left, departs_when_full: true }] }`
+The vehicle TOTAL (meter total for the route distance, or an agreed total)
+is split among the seated passengers: `per_passenger = total /
+passenger_count`, refreshed on every join/cancel and pushed to each
+rider (`trip.updated` on their trip room + `shared.fare_updated` to all
+sockets). `trip.fare` is always one passenger's share.
+
+### `GET /api/v1/shared/vehicles?region_id=&distance_km=`
+→ `{ region_id, distance_km, vehicles: [{ driver, capacity, requested,
+passenger_count, seats_left, departs_when_full: true, total, total_egp,
+total_fare, per_passenger, per_passenger_egp, per_passenger_when_full,
+fare_split }] }` — with `distance_km`, `total` is that route's vehicle
+total; without one it is an existing seat's total or `null` (never
+invented), and `per_passenger` is `null` while nobody is seated.
 
 ### `POST /api/v1/shared/request`
-Body: `{ rider_id?, region_id?, vehicle_type_key?, driver_id?, from_name, from_lat, from_lng, agreed_price? }`
-→ `201 { trip }` (a seat request; the server counts seats, not the driver).
-An `agreed_price` sent here is validated against the type's pricing mode
-(same errors as `POST /trips`) but is not required up front.
+Body: `{ rider_id?, region_id?, vehicle_type_key?, driver_id?, from_name,
+from_lat, from_lng, to_name?, to_lat?, to_lng?, distance_km?, agreed_price? }`
+→ `201 { trip, total, per_passenger, passenger_count, fare_split }` (a seat
+request; the server counts seats, not the driver). The trip carries the
+same split fields plus `total_fare`, `capacity`, `seats_left`.
+An `agreed_price` sent here is the vehicle TOTAL, validated as a total
+against the type's pricing mode (same errors as `POST /trips`) but not
+required up front. Joining re-splits everyone's share; cancelling a seat
+re-splits the remainder.
 
 ## Places & favorites
 
@@ -511,7 +599,15 @@ Exact shape with defaults:
     "update_message": "في نسخة أحدث من التطبيق، حدّث عشان تكمل." },
   "captain": { "offer_timeout_seconds": 30, "subscription_amount_egp": null,
     "verified_only_dispatch": false },
-  "rider": { "voice_order_enabled": true }
+  "rider": { "voice_order_enabled": true },
+  "pricing": {
+    "orders": { "base_egp": 20, "included_distance_m": 1500,
+      "extra_per_km_egp": 10, "round_to_egp": 1,
+      "description": "الأوردرات: ٢٠ جنيه في حدود كيلو ونص…",
+      "included_distance_km": 1.5, "extra_per_meter_egp": 0.01,
+      "per_meter_egp": 0.01, "per_km_egp": 10 },
+    "shared": { "description": "الميكروباص والتويوتا: سعر المركبة الكلي بيتوزع على الركاب…" },
+    "shipping": { "description": "التروسيكل والربع نقل: التسعير لصاحب المركبة…" } }
 }
 ```
 
@@ -532,7 +628,12 @@ international with country code (`+44…`) — stored digits-only international
 URL (`invalid_website_url`); `min_version.rider|captain` is `""` or dotted
 digits (`1.2.0`, `invalid_version`); `captain.offer_timeout_seconds` is an
 integer 10–120; `captain.subscription_amount_egp` is `null` (unset) or
-0–100000. Empty body → `400 empty_update`.
+0–100000; `pricing.orders.base_egp` 0–100000, `included_distance_m`
+1–100000, `extra_per_km_egp` 0–10000, `round_to_egp` 0.01–100 (numbers or
+Arabic-Indic digit strings; derived `extra_per_meter_egp`/`per_*` fields
+are read-only and rejected on PUT), `pricing.*.description` text ≤ 1000.
+A pricing PUT also broadcasts `fares_updated` with the new `pricing`.
+Empty body → `400 empty_update`.
 
 Server-side enforcement (never trust the client; admin exempt):
 - `maintenance.rider.enabled`: `POST /trips` + `POST /shared/request` →
@@ -663,6 +764,11 @@ Server → client events:
 - `{ type: "trip.location", trip_id, lat, lng, driver_id }`
 - `{ type: "chat.message", trip_id, message }`
 - `{ type: "trip.confirmation", trip_id, confirmation }`
+- `{ type: "trip.quote_submitted" | "trip.quote_accepted" |
+  "trip.quote_rejected", trip, quote }` (trip room + admin sockets)
+- `{ type: "shared.fare_updated", driver_id, vehicle_type_key, total,
+  per_passenger, passenger_count, capacity, seats_left, updated_at }`
+  (ALL sockets — a seat joined/left, shares changed)
 - `{ type: "driver.location", driver }` (admin sockets)
 - `{ type: "admin.settings_changed", keys }` (admin sockets)
 - `{ type: "travel_offices_updated", office? | deleted_id?, updated_at }`

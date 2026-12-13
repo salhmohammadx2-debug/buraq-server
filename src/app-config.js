@@ -53,6 +53,28 @@ export function defaultAppConfig() {
       verified_only_dispatch: false,
     },
     rider: { voice_order_enabled: true },
+    // Saleh's pricing rules (2026-12-13): shared microbus/toyota total is
+    // split among the passengers; shipping (tricycle/quarter-truck) is
+    // priced by the vehicle owner quoting on cargo type/weight/distance,
+    // never a fixed meter; orders: 20 EGP up to 1500 m, «كل كيلو زياده
+    // فوق الكيلو ونص بـ 10» — price = base + max(0, meters-included)*0.01,
+    // rounded to the nearest pound. Admin tunes base + included distance
+    // + extra-per-km rate; extra-per-meter is derived.
+    pricing: {
+      orders: {
+        base_egp: 20,
+        included_distance_m: 1500,
+        extra_per_km_egp: 10,
+        round_to_egp: 1,
+        description: 'الأوردرات: ٢٠ جنيه في حدود كيلو ونص (١٥٠٠ متر)، وكل كيلو زيادة فوق الكيلو ونص بـ١٠ جنيه، والتقريب لأقرب جنيه. أمثلة: ١٥٠٠ متر = ٢٠ جنيه، ٢٥٠٠ متر = ٣٠ جنيه، ٣٠٠٠ متر = ٣٥ جنيه، ٣٥٠٠ متر = ٤٠ جنيه.',
+      },
+      shared: {
+        description: 'الميكروباص والتويوتا: سعر المركبة الكلي بيتوزع على الركاب، ومحدش يدفع السعر كله لوحده؛ نصيب الراكب بيقل كل ما المقاعد تتملى.',
+      },
+      shipping: {
+        description: 'التروسيكل والربع نقل: التسعير لصاحب المركبة حسب نوع الحمولة ووزنها والمسافة؛ الكابتن يبعت عرضه والعميل يقبل أو يرفض، ومفيش سعر عدّاد ثابت نهائي.',
+      },
+    },
   };
 }
 
@@ -92,6 +114,22 @@ export function getAppConfig() {
   }
   if (Array.isArray(stored.emails)) cfg.support.email = stored.emails[0] || '';
   else if (typeof stored.email === 'string') cfg.support.emails = stored.email ? [stored.email] : [];
+  // Derived order fields, recomputed on every read so an admin edit can
+  // never leave stale values: extra-per-meter from the extra-per-km rate.
+  const ord = cfg.pricing.orders;
+  const includedM = Number(ord.included_distance_m) > 0 ? Number(ord.included_distance_m) : 1500;
+  const baseEgp = Number.isFinite(Number(ord.base_egp)) ? Number(ord.base_egp) : 20;
+  const extraPerKm = Number.isFinite(Number(ord.extra_per_km_egp))
+    && Number(ord.extra_per_km_egp) >= 0
+    ? Number(ord.extra_per_km_egp) : 10;
+  ord.included_distance_m = includedM;
+  ord.base_egp = baseEgp;
+  ord.extra_per_km_egp = +extraPerKm.toFixed(4);
+  ord.per_km_egp = ord.extra_per_km_egp;
+  ord.included_distance_km = +(includedM / 1000).toFixed(4);
+  ord.base_distance_km = ord.included_distance_km;
+  ord.extra_per_meter_egp = +(extraPerKm / 1000).toFixed(6);
+  ord.per_meter_egp = ord.extra_per_meter_egp;
   return cfg;
 }
 
@@ -138,6 +176,17 @@ const SCHEMA = {
     subscription_amount_egp: 'money_or_null',
     verified_only_dispatch: 'bool' },
   rider: { voice_order_enabled: 'bool' },
+  pricing: {
+    orders: {
+      base_egp: ['number', 0, 100000, 'invalid_order_base_egp'],
+      included_distance_m: ['number', 1, 100000, 'invalid_order_included_distance_m'],
+      extra_per_km_egp: ['number', 0, 10000, 'invalid_order_extra_per_km_egp'],
+      round_to_egp: ['number', 0.01, 100, 'invalid_order_round_to_egp'],
+      description: ['text', 1000],
+    },
+    shared: { description: ['text', 1000] },
+    shipping: { description: ['text', 1000] },
+  },
 };
 
 function arabicDigitsToLatin(s) {
@@ -162,6 +211,16 @@ function normalizeWhatsapp(raw) {
 
 function validateLeaf(kind, value, path) {
   const bad = (error) => ({ error, field: path });
+  if (Array.isArray(kind) && kind[0] === 'number') {
+    // ['number', min, max, errorCode] — JSON number or Arabic-Indic digit
+    // string, finite and inside [min, max]; stored rounded to 6 decimals
+    // (the order extra-per-meter rate needs that precision).
+    const n = typeof value === 'number' ? value
+      : typeof value === 'string' && value.trim() !== ''
+        ? Number(arabicDigitsToLatin(value.trim())) : NaN;
+    return Number.isFinite(n) && n >= kind[1] && n <= kind[2]
+      ? { value: +n.toFixed(6) } : bad(kind[3]);
+  }
   if (Array.isArray(kind)) { // ['text', max]
     if (typeof value !== 'string') return bad('invalid_text');
     const t = value.trim();
@@ -313,18 +372,27 @@ export function updateAppConfig(body, who = 'admin') {
         field: `announcement.${app}.text` };
     }
   }
-  const changes = diffSummary(before, after);
   const updatedKeys = Object.keys(v.value);
   const ts = nowIso();
   for (const key of updatedKeys) {
+    const section = JSON.parse(JSON.stringify(after[key]));
+    // Derived order fields are recomputed on read, never stored stale.
+    if (key === 'pricing' && section.orders) {
+      for (const derived of ['included_distance_km', 'base_distance_km',
+        'extra_per_meter_egp', 'per_meter_egp', 'per_km_egp']) {
+        delete section.orders[derived];
+      }
+    }
     run(`INSERT INTO app_config (key, value, updated_at) VALUES (?,?,?)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value,
            updated_at=excluded.updated_at`,
-      key, JSON.stringify(after[key]), ts);
+      key, JSON.stringify(section), ts);
   }
+  const final = getAppConfig();
+  const changes = diffSummary(before, final);
   logAdminAudit(who, 'app_config.update',
     { keys: updatedKeys, changes });
-  return { config: after, updated_at: ts, updated: updatedKeys, changes };
+  return { config: final, updated_at: ts, updated: updatedKeys, changes };
 }
 
 // ---------- admin audit log ----------

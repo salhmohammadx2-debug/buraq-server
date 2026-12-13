@@ -258,9 +258,16 @@ async function main() {
     const shipRetry = await j('POST', `/api/v1/trips/${ship.data.trip.id}/retry-offer`, {});
     check('shipping offered after fresh location + retry', shipRetry.data.trip.status === 'offered' &&
       shipRetry.data.trip.current_offer_driver_id === cap4Id);
-    const shipAccept = await j('POST', `/api/v1/trips/${ship.data.trip.id}/offer/respond`,
-      { driver_id: cap4Id, decision: 'accept' }, cap4H);
-    check('shipping driver accepts', shipAccept.data.trip.status === 'accepted');
+    // Owner-quote flow: captain quotes, customer accepts -> accepted.
+    const shipQuote = await j('POST', `/api/v1/trips/${ship.data.trip.id}/quote`,
+      { driver_id: cap4Id, quote_price: 150 }, cap4H);
+    check('shipping captain quotes, fare still null',
+      shipQuote.data.quote.status === 'pending_customer' &&
+      shipQuote.data.trip.fare === null);
+    const shipAccept = await j('POST', `/api/v1/trips/${ship.data.trip.id}/quote/respond`,
+      { decision: 'accept' }, riderH);
+    check('shipping customer accepts quote -> accepted, fare = quote',
+      shipAccept.data.trip.status === 'accepted' && shipAccept.data.trip.fare === 150);
     const conf = await j('POST', `/api/v1/trips/${ship.data.trip.id}/confirmations`, { kind: 'loaded', answer: 'yes' });
     check('load confirmation logged', conf.status === 201 && conf.data.confirmation.answer === 'yes');
     const shipGet = await j('GET', `/api/v1/trips/${ship.data.trip.id}`);

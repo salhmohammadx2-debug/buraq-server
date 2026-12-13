@@ -176,8 +176,10 @@ async function freshTests() {
     // Pricing modes. Region = Qus pilot (default fares region).
     const fares0 = await j('GET', '/api/v1/fares?distance_km=4');
     const tuk = fares0.data.fares.find((f) => f.key === 'tuk-tuk');
-    check('default pricing_mode is meter everywhere',
-      fares0.data.fares.every((f) => f.pricing_mode === 'meter' &&
+    check('default pricing_mode meter, shipping types owner_quote (Saleh)',
+      fares0.data.fares.every((f) =>
+        f.pricing_mode === (['tricycle', 'quarter-truck'].includes(f.key)
+          ? 'owner_quote' : 'meter') &&
         f.conventional_min_egp === null && f.conventional_max_egp === null));
     const meterFare = tuk.fare;
     const badMode = await j('PUT', `/api/v1/admin/vehicle-types/${tuk.id}`,

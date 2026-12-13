@@ -135,8 +135,21 @@ CREATE TABLE IF NOT EXISTS trips (
   distance_km REAL, fare REAL,
   agreed_price REAL,
   pricing_mode TEXT NOT NULL DEFAULT 'meter',
+  -- Shared (microbus/toyota): total_fare is the WHOLE vehicle price;
+  -- fare is one passenger's share (total / passenger_count), refreshed
+  -- as seats fill/empty. passenger_count snapshots the split divisor.
+  total_fare REAL,
+  passenger_count INTEGER,
   weight_kg REAL,
+  cargo_type TEXT DEFAULT '',
   cargo_description TEXT DEFAULT '',
+  -- Shipping owner-quote: the captain quotes on cargo type/weight/
+  -- distance; fare stays NULL until the customer accepts the quote.
+  quote_price REAL,
+  quote_status TEXT NOT NULL DEFAULT '',
+  quote_driver_id TEXT,
+  quote_submitted_at TEXT,
+  quote_responded_at TEXT,
   driver_id TEXT REFERENCES drivers(id),
   offered_driver_ids TEXT NOT NULL DEFAULT '[]',
   current_offer_driver_id TEXT REFERENCES drivers(id),
@@ -361,6 +374,16 @@ addColumnIfMissing('vehicle_types', 'conventional_max_egp', 'REAL');
 db.exec("UPDATE vehicle_types SET pricing_mode='meter' WHERE pricing_mode IS NULL OR pricing_mode NOT IN ('meter','conventional')");
 addColumnIfMissing('trips', 'agreed_price', 'REAL');
 addColumnIfMissing('trips', 'pricing_mode', "TEXT NOT NULL DEFAULT 'meter'");
+// Pricing rules (Saleh 2026-12-13): shared split + shipping owner-quote.
+addColumnIfMissing('trips', 'total_fare', 'REAL');
+addColumnIfMissing('trips', 'passenger_count', 'INTEGER');
+addColumnIfMissing('trips', 'cargo_type', "TEXT DEFAULT ''");
+addColumnIfMissing('trips', 'quote_price', 'REAL');
+addColumnIfMissing('trips', 'quote_status', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('trips', 'quote_driver_id', 'TEXT');
+addColumnIfMissing('trips', 'quote_submitted_at', 'TEXT');
+addColumnIfMissing('trips', 'quote_responded_at', 'TEXT');
+db.exec("UPDATE trips SET cargo_type = COALESCE(cargo_type, ''), quote_status = COALESCE(quote_status, '')");
 addColumnIfMissing('trips', 'offered_at', 'TEXT');
 addColumnIfMissing('trips', 'offer_expires_at', 'TEXT');
 
@@ -448,8 +471,16 @@ db.exec("UPDATE drivers SET online=0 WHERE status IN ('pending','rejected','susp
         distance_km REAL, fare REAL,
         agreed_price REAL,
         pricing_mode TEXT NOT NULL DEFAULT 'meter',
+        total_fare REAL,
+        passenger_count INTEGER,
         weight_kg REAL,
+        cargo_type TEXT DEFAULT '',
         cargo_description TEXT DEFAULT '',
+        quote_price REAL,
+        quote_status TEXT NOT NULL DEFAULT '',
+        quote_driver_id TEXT,
+        quote_submitted_at TEXT,
+        quote_responded_at TEXT,
         driver_id TEXT REFERENCES drivers(id),
         offered_driver_ids TEXT NOT NULL DEFAULT '[]',
         current_offer_driver_id TEXT REFERENCES drivers(id),
