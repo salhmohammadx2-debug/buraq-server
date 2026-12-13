@@ -165,8 +165,15 @@ async function main() {
     check('trip messages/confirmations preserved',
       readDb('SELECT id FROM trip_messages').length === 1 &&
       readDb('SELECT id FROM trip_confirmations').length === 1);
-    const tokens = readDb('SELECT token FROM auth_tokens ORDER BY token');
-    check('demo driver token removed, real kept', tokens.length === 1 && tokens[0].token === 'real-token');
+    const tokens = readDb('SELECT token, hashed, expires_at FROM auth_tokens ORDER BY token');
+    const { createHash } = await import('node:crypto');
+    check('demo driver token removed, real kept HASHED (no plaintext secret in DB)',
+      tokens.length === 1 && tokens[0].token === createHash('sha256').update('real-token').digest('hex')
+      && tokens[0].hashed === 1 && !!tokens[0].expires_at, JSON.stringify(tokens));
+    const legacyTok = await j('GET', '/api/v1/drivers/me/status', undefined,
+      { Authorization: 'Bearer real-token' });
+    check('legacy plaintext token still authenticates after hashing migration',
+      legacyTok.status === 200, `got ${legacyTok.status}`);
     check('rider preserved', readDb('SELECT id FROM riders').length === 1);
     const apiDrivers = await j('GET', '/api/v1/drivers');
     check('public list shows only the real driver, no phone',

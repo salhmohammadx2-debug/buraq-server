@@ -33,7 +33,10 @@ import { db, row, all, run, nowIso } from './db.js';
 import { seedIfEmpty, qusRegionId } from './seed.js';
 import { runDemoCleanup, runRetiredVehicleTypes } from './migrate.js';
 import { RETIRED_VEHICLE_TYPE_KEYS } from './seed-data.js';
-import { authenticate, requireRole, ensureAdminToken, issueToken, lookupToken } from './auth.js';
+import { authenticate, requireRole, ensureAdminToken, issueToken, issueSession, lookupToken,
+  hashPassword, verifyPassword, validatePassword, burnPasswordTime, auditAuth,
+  lockState, recordAuthFailure, recordAuthSuccess, revokeSession, revokeAllSessions,
+  listSessions, rotateRefresh, isOwner, tokenHash as requireHash } from './auth.js';
 import { requestOtp, verifyOtp } from './otp.js';
 import { sendPush, notifyTripEvent } from './notify.js';
 import { fcmConfigured } from './fcm.js';
@@ -44,8 +47,13 @@ import { getAppConfig, appConfigPayload, updateAppConfig, offerTimeoutMs,
 seedIfEmpty();
 runDemoCleanup(); // remove old seeded demo drivers/feed from existing DBs (once, exact-match)
 runRetiredVehicleTypes(); // excluded types (covered Toyota) deactivated/offline, records preserved
-const ADMIN_TOKEN = ensureAdminToken();
-const VERSION = '0.3.0-captain-approval';
+ensureAdminToken(); // mints+prints once if needed; validation is by hash lookup
+function reqMeta(req) {
+  return { ip: req?.ip || req?.socket?.remoteAddress || '',
+    userAgent: req?.headers?.['user-agent'] || '',
+    deviceLabel: '' };
+}
+const VERSION = '0.4.0-real-accounts';
 
 // ---------- helpers ----------
 function send(res, status, obj) {
@@ -85,22 +93,62 @@ function haversineKm(aLat, aLng, bLat, bLng) {
 function publicDriver(d) {
   if (!d) return null;
   // Rider-facing view: phone and documents NEVER leave the server toward riders.
-  const { phone, documents_meta, is_demo, reject_reason, status_reason, held, ...rest } = d;
+  const { phone, documents_meta, is_demo, reject_reason, status_reason, held, password_hash, ...rest } = d;
   return { ...rest, verified: d.verified ? 1 : 0, online: d.online ? 1 : 0 };
 }
 function selfDriver(d) {
   // The captain's own view (registration / online responses): includes his
   // own phone and submitted-documents metadata.
   if (!d) return null;
-  const { documents_meta, is_demo, ...rest } = d;
+  const { documents_meta, is_demo, password_hash, ...rest } = d;
   let documents = {};
   try { documents = JSON.parse(documents_meta || '{}'); } catch { documents = {}; }
-  return { ...rest, documents };
+  return { ...rest, documents, has_password: !!d.password_hash };
 }
 function adminDriver(d) {
   if (!d) return null;
   const completed = row("SELECT COUNT(*) AS c FROM trips WHERE driver_id=? AND status='completed'", d.id).c;
-  return { ...selfDriver(d), completed_trips: completed };
+  return { ...selfDriver(d), completed_trips: completed, has_password: !!d.password_hash };
+}
+// Rider views: password_hash NEVER leaves the server in any payload.
+function riderView(r) {
+  if (!r) return null;
+  const { password_hash, ...rest } = r;
+  return { ...rest, has_password: !!password_hash };
+}
+function adminAccountView(a) {
+  if (!a) return null;
+  const { password_hash, ...rest } = a;
+  return { ...rest, has_password: !!password_hash };
+}
+// Server-side account data: earnings from COMPLETED trips only (cash fares
+// actually earned), rating from trip_ratings. Periods are calendar-based
+// in UTC; the apps display them as-is.
+function driverEarnings(driverId) {
+  const sum = (where, ...params) => {
+    const r = row(`SELECT COUNT(*) AS trips, COALESCE(SUM(COALESCE(fare, agreed_price, 0)),0) AS total
+                   FROM trips WHERE driver_id=? AND status='completed' ${where}`, driverId, ...params);
+    return { trips: r.trips, total_egp: +Number(r.total).toFixed(2) };
+  };
+  return {
+    today: sum("AND date(updated_at)=date('now')"),
+    week: sum("AND updated_at>=datetime('now','-7 days')"),
+    month: sum("AND updated_at>=datetime('now','-30 days')"),
+    total: sum(''),
+    currency: 'EGP', payment: 'cash',
+  };
+}
+function driverRatingSummary(driverId) {
+  const r = row('SELECT COUNT(*) AS c, COALESCE(AVG(stars),0) AS avg FROM trip_ratings WHERE driver_id=?', driverId);
+  return { rating: r.c ? +Number(r.avg).toFixed(2) : null, rating_count: r.c };
+}
+function refreshDriverRating(driverId) {
+  const s = driverRatingSummary(driverId);
+  if (s.rating_count) {
+    run('UPDATE drivers SET rating=?, rating_count=?, updated_at=? WHERE id=?',
+      s.rating, s.rating_count, nowIso(), driverId);
+  }
+  return s;
 }
 // Egyptian mobile: accept Arabic-Indic digits, spaces/dashes, +20 / 0020 / 20
 // prefixes. Normalised form is the local 01xxxxxxxxx (11 digits).
@@ -691,6 +739,7 @@ const PUBLIC_ROUTES = new Set([
   'GET /api/v1/vehicle-types',
   'GET /api/v1/fares',
   'GET /api/v1/drivers',
+  'GET /api/v1/drivers/:id/ratings',
   'GET /api/v1/availability',
   'GET /availability',
   'GET /api/v1/places/public',
@@ -704,6 +753,11 @@ const PUBLIC_ROUTES = new Set([
   'POST /api/v1/auth/register',
   'POST /api/v1/auth/otp/request',
   'POST /api/v1/auth/otp/verify',
+  'POST /api/v1/auth/login',
+  'POST /api/v1/auth/admin/login',
+  'POST /api/v1/auth/refresh',
+  'POST /api/v1/auth/password/reset/request',
+  'POST /api/v1/auth/password/reset/verify',
 ]);
 
 function matchRoute(method, path) {
@@ -879,7 +933,52 @@ route('POST', '/api/v1/drivers', (req, params, body, auth) => {
 // same application (re-login / reapply), never a second row. The verified
 // BADGE (verified=1) is separate from approval to work and is granted only
 // by the admin verify action, whatever tier was chosen.
-function registerDriver(req, params, body) {
+// Password gate for re-register / re-login of an EXISTING account.
+// Returns null when access is allowed, or an error result. An account
+// WITH a password can only be re-entered with that password (or its own
+// live session token) — knowing the phone number is no longer enough.
+// A legacy passwordless account may claim a password here (migration).
+function passwordGate(existing, body, auth, role, identifier, meta) {
+  if (body.password !== undefined) {
+    const bad = validatePassword(body.password);
+    if (bad) return { status: 400, error: bad };
+  }
+  if (!existing) {
+    if (config.requirePassword && body.password === undefined) {
+      return { status: 400, error: 'password_required' };
+    }
+    return null;
+  }
+  if (existing.password_hash) {
+    if (auth && auth.role === role && auth.subjectId === existing.id) return null;
+    const lock = lockState('login', identifier, meta.ip);
+    if (lock.locked) return { status: 429, error: 'too_many_attempts', retry_after_seconds: lock.retry_after_seconds };
+    if (body.password === undefined) return { status: 401, error: 'password_required' };
+    if (!verifyPassword(body.password, existing.password_hash)) {
+      const f = recordAuthFailure('login', identifier, meta.ip);
+      auditAuth('login', { role, subjectId: existing.id, identifier, success: false,
+        reason: 'wrong_password', ...meta });
+      return { status: f.locked ? 429 : 401, error: f.locked ? 'too_many_attempts' : 'invalid_credentials' };
+    }
+    recordAuthSuccess('login', identifier, meta.ip);
+    return null;
+  }
+  if (config.requirePassword && body.password === undefined) {
+    return { status: 400, error: 'password_required' };
+  }
+  return null;
+}
+function applyPasswordClaim(table, existing, body, role, identifier, meta) {
+  if (body.password !== undefined && !existing.password_hash) {
+    run(`UPDATE ${table} SET password_hash=?, password_updated_at=?, updated_at=? WHERE id=?`,
+      hashPassword(body.password), nowIso(), nowIso(), existing.id);
+    auditAuth('password_set', { role, subjectId: existing.id, identifier,
+      reason: 'claimed_on_register', ...meta });
+    return true;
+  }
+  return false;
+}
+function registerDriver(req, params, body, auth) {
   const name = cleanText(body.name, 120) || '';
   const phone = normalizeEgyptianPhone(body.phone);
   const vehicleType = body.vehicle_type || body.vehicle_type_key;
@@ -909,8 +1008,12 @@ function registerDriver(req, params, body) {
   if (body.region_id && !row('SELECT id FROM regions WHERE id=?', body.region_id)) {
     return { status: 400, error: 'region_not_found' };
   }
+  const meta = { ...reqMeta(req), deviceLabel: cleanText(body.device_label, 120) || '' };
   const existing = existingAccount;
+  const gate = passwordGate(existing, body, auth, 'driver', phone, meta);
+  if (gate) return gate;
   if (existing) {
+    applyPasswordClaim('drivers', existing, body, 'driver', phone, meta);
     // Same application: refresh name/tier/documents. A REJECTED captain who
     // reapplies goes back to 'pending' (reason cleared); a pending captain
     // stays pending; approved/suspended keep their status and badge. Tier
@@ -929,18 +1032,26 @@ function registerDriver(req, params, body) {
       reapplying ? '' : (existing.reject_reason || ''),
       reapplying ? 1 : 0, reapplying ? 1 : 0,
       reapplying ? 1 : 0, nowIso(), existing.id);
+    run('UPDATE drivers SET last_login_at=? WHERE id=?', nowIso(), existing.id);
     const driver = row('SELECT * FROM drivers WHERE id=?', existing.id);
-    return { status: 200, driver: selfDriver(driver), token: issueToken('driver', driver.id),
+    auditAuth(reapplying ? 'register' : 'login', { role: 'driver', subjectId: driver.id,
+      identifier: phone, reason: reapplying ? 'reapply' : 're_register', ...meta });
+    return { status: 200, driver: selfDriver(driver),
+      ...issueSession('driver', driver.id, meta),
       existing: true, reapplied: reapplying };
   }
   const id = randomUUID();
   run(`INSERT INTO drivers (id, name, phone, verified, rating, trips_count, vehicle_type_key, vehicle_model, plate,
-       region_id, lat, lng, online, is_demo, tier, status, documents_meta)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+       region_id, lat, lng, online, is_demo, tier, status, documents_meta, password_hash, password_updated_at, last_login_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     id, name, phone, 0, 5.0, 0, vehicleType, vehicleModel || '', plate || '',
-    regionId, null, null, 0, 0, tier, 'pending', JSON.stringify(documents));
+    regionId, null, null, 0, 0, tier, 'pending', JSON.stringify(documents),
+    body.password !== undefined ? hashPassword(body.password) : null,
+    body.password !== undefined ? nowIso() : null, nowIso());
   const driver = row('SELECT * FROM drivers WHERE id=?', id);
-  return { status: 201, driver: selfDriver(driver), token: issueToken('driver', driver.id), existing: false };
+  auditAuth('register', { role: 'driver', subjectId: driver.id, identifier: phone, ...meta });
+  return { status: 201, driver: selfDriver(driver),
+    ...issueSession('driver', driver.id, meta), existing: false };
 }
 route('POST', '/api/v1/drivers/register', registerDriver);
 route('POST', '/drivers/register', registerDriver);
@@ -1110,22 +1221,36 @@ route('GET', '/api/v1/availability', availability);
 route('GET', '/availability', availability);
 
 // Auth / registration (OTP stubbed — see src/otp.js)
-route('POST', '/api/v1/auth/register', (req, params, body) => {
+route('POST', '/api/v1/auth/register', (req, params, body, auth) => {
   const name = cleanText(body.name, 120);
   const phone = normalizeEgyptianPhone(body.phone);
   if (!name) return { status: 400, error: 'name_required' };
   if (!phone) return { status: 400, error: 'invalid_phone' };
+  const meta = { ...reqMeta(req), deviceLabel: cleanText(body.device_label, 120) || '' };
   let rider = row('SELECT * FROM riders WHERE phone=?', phone);
+  const gate = passwordGate(rider, body, auth, 'rider', phone, meta);
+  if (gate) return gate;
+  const isNew = !rider;
   if (!rider) {
     const id = randomUUID();
-    run('INSERT INTO riders (id, name, phone) VALUES (?,?,?)', id, name, phone);
+    run('INSERT INTO riders (id, name, phone, password_hash, password_updated_at, last_login_at) VALUES (?,?,?,?,?,?)',
+      id, name, phone,
+      body.password !== undefined ? hashPassword(body.password) : null,
+      body.password !== undefined ? nowIso() : null, nowIso());
     rider = row('SELECT * FROM riders WHERE id=?', id);
+  } else {
+    applyPasswordClaim('riders', rider, body, 'rider', phone, meta);
+    run('UPDATE riders SET last_login_at=? WHERE id=?', nowIso(), rider.id);
+    rider = row('SELECT * FROM riders WHERE id=?', rider.id);
   }
-  const otp = requestOtp(phone);
-  const token = issueToken('rider', rider.id);
+  const otp = isNew ? requestOtp(phone, meta) : { stub: true, error: undefined };
+  const session = issueSession('rider', rider.id, meta);
+  auditAuth(isNew ? 'register' : 'login', { role: 'rider', subjectId: rider.id,
+    identifier: phone, reason: isNew ? '' : 're_register', ...meta });
   // A suspended/held rider re-registering keeps his status (no bypass):
   // the client can show the honest reason from these fields.
-  return { status: 201, rider, token, account_status: rider.status || 'active',
+  return { status: isNew ? 201 : 200, rider: riderView(rider), ...session,
+    existing: !isNew, account_status: rider.status || 'active',
     status_reason: rider.status_reason || '', otp_required: !otp.error, otp_available: !otp.error,
     otp_stub: otp.stub, otp_error: otp.error || undefined,
     note: otp.error
@@ -1151,7 +1276,7 @@ route('GET', '/riders/me/status', riderMeStatus);
 route('POST', '/api/v1/auth/otp/request', (req, params, body) => {
   const phone = normalizeEgyptianPhone(body.phone);
   if (!phone) return { status: 400, error: 'invalid_phone' };
-  const otp = requestOtp(phone);
+  const otp = requestOtp(phone, reqMeta(req));
   if (otp.error) {
     return { status: otp.error === 'too_many_requests' ? 429 : 503,
       error: otp.error, sms_sent: false, stub: true, phone };
@@ -1161,14 +1286,344 @@ route('POST', '/api/v1/auth/otp/request', (req, params, body) => {
 route('POST', '/api/v1/auth/otp/verify', (req, params, body) => {
   const phone = normalizeEgyptianPhone(body.phone);
   if (!phone || body.code === undefined) return { status: 400, error: 'phone_and_code_required' };
-  const v = verifyOtp(phone, body.code);
+  const meta = { ...reqMeta(req), deviceLabel: cleanText(body.device_label, 120) || '' };
+  const v = verifyOtp(phone, body.code, meta);
   if (!v.ok) {
     return { status: v.reason === 'too_many_attempts' ? 429 : 400, error: v.reason, ...v };
   }
   const rider = row('SELECT * FROM riders WHERE phone=?', phone);
-  return { verified: true, rider, token: rider ? issueToken('rider', rider.id) : undefined,
+  // OTP proves phone possession only. While SMS is a dev stub with a known
+  // code, it must NEVER bypass an account password: password accounts are
+  // verified but get no session here (login with password instead).
+  const passwordProtected = !!(rider && rider.password_hash);
+  return { verified: true, rider: riderView(rider),
+    ...(rider && !passwordProtected ? issueSession('rider', rider.id, meta) : {}),
+    password_required: passwordProtected || undefined,
     account_status: rider ? (rider.status || 'active') : undefined,
     status_reason: rider ? (rider.status_reason || '') : undefined, dev_stub: v.dev_stub };
+});
+
+// ---------- real accounts: login / logout / refresh / me / passwords ----------
+// Login by phone + password (rider/captain) or username + password (admin
+// owner/helper). Generic invalid_credentials + dummy scrypt burn for
+// unknown identifiers: the response never reveals whether an account
+// exists. Lockout is persisted (login_attempts) and audited.
+function loginFailure(role, identifier, meta, reason = 'wrong_password') {
+  const f = recordAuthFailure('login', identifier, meta.ip);
+  auditAuth('login', { role, identifier, success: false, reason, ...meta });
+  return { status: f.locked ? 429 : 401,
+    error: f.locked ? 'too_many_attempts' : 'invalid_credentials' };
+}
+function accountPayload(role, acct) {
+  if (role === 'rider') return { rider: riderView(acct), account_status: acct.status || 'active', status_reason: acct.status_reason || '' };
+  if (role === 'driver') return { driver: selfDriver(acct), account_status: acct.status, status_reason: acct.status_reason || '', reject_reason: acct.reject_reason || '' };
+  return { admin: adminAccountView(acct), admin_role: acct.role };
+}
+route('POST', '/api/v1/auth/login', (req, params, body) => {
+  const role = body.role === 'captain' ? 'driver' : (body.role || 'rider');
+  if (!['rider', 'driver'].includes(role)) return { status: 400, error: 'bad_role' };
+  const phone = normalizeEgyptianPhone(body.phone);
+  if (!phone) return { status: 400, error: 'invalid_phone' };
+  if (typeof body.password !== 'string' || !body.password) {
+    return { status: 400, error: 'password_required' };
+  }
+  const meta = { ...reqMeta(req), deviceLabel: cleanText(body.device_label, 120) || '' };
+  const identifier = `${role}:${phone}`;
+  const lock = lockState('login', identifier, meta.ip);
+  if (lock.locked) {
+    auditAuth('login', { role, identifier: phone, success: false, reason: 'locked', ...meta });
+    return { status: 429, error: 'too_many_attempts', retry_after_seconds: lock.retry_after_seconds };
+  }
+  let candidates = role === 'rider'
+    ? all('SELECT * FROM riders WHERE phone=?', phone)
+    : all('SELECT * FROM drivers WHERE phone=? AND is_demo=0', phone);
+  if (role === 'driver' && (body.vehicle_type || body.vehicle_type_key)) {
+    candidates = candidates.filter((d) => d.vehicle_type_key === (body.vehicle_type || body.vehicle_type_key));
+  }
+  if (!candidates.length) { burnPasswordTime(body.password); return loginFailure(role, identifier, meta, 'unknown_account'); }
+  const withPassword = candidates.filter((c) => c.password_hash);
+  if (!withPassword.length) {
+    burnPasswordTime(body.password);
+    auditAuth('login', { role, subjectId: candidates[0].id, identifier: phone,
+      success: false, reason: 'password_not_set', ...meta });
+    return { status: 409, error: 'password_not_set',
+      note: 'This account has no password yet. Set one via register (same phone + password) or ask the admin.' };
+  }
+  const acct = withPassword.find((c) => verifyPassword(body.password, c.password_hash));
+  if (!acct) return loginFailure(role, identifier, meta);
+  recordAuthSuccess('login', identifier, meta.ip);
+  run(`UPDATE ${role === 'rider' ? 'riders' : 'drivers'} SET last_login_at=? WHERE id=?`, nowIso(), acct.id);
+  auditAuth('login', { role, subjectId: acct.id, identifier: phone, ...meta });
+  const fresh = row(`SELECT * FROM ${role === 'rider' ? 'riders' : 'drivers'} WHERE id=?`, acct.id);
+  return { role, ...accountPayload(role, fresh), ...issueSession(role, acct.id, meta) };
+});
+route('POST', '/api/v1/auth/admin/login', (req, params, body) => {
+  const username = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+  if (!username || typeof body.password !== 'string' || !body.password) {
+    return { status: 400, error: 'username_and_password_required' };
+  }
+  const meta = { ...reqMeta(req), deviceLabel: cleanText(body.device_label, 120) || '' };
+  const identifier = `admin:${username}`;
+  const lock = lockState('login', identifier, meta.ip);
+  if (lock.locked) {
+    auditAuth('login', { role: 'admin', identifier: username, success: false, reason: 'locked', ...meta });
+    return { status: 429, error: 'too_many_attempts', retry_after_seconds: lock.retry_after_seconds };
+  }
+  const acct = row('SELECT * FROM admin_accounts WHERE username=?', username);
+  if (!acct) { burnPasswordTime(body.password); return loginFailure('admin', identifier, meta, 'unknown_account'); }
+  if (!verifyPassword(body.password, acct.password_hash)) return loginFailure('admin', identifier, meta);
+  if (acct.status !== 'active') {
+    auditAuth('login', { role: 'admin', subjectId: acct.id, identifier: username,
+      success: false, reason: 'account_suspended', ...meta });
+    return { status: 403, error: 'account_suspended' };
+  }
+  recordAuthSuccess('login', identifier, meta.ip);
+  run('UPDATE admin_accounts SET last_login_at=? WHERE id=?', nowIso(), acct.id);
+  auditAuth('login', { role: 'admin', subjectId: acct.id, identifier: username, ...meta });
+  return { role: 'admin', ...accountPayload('admin', row('SELECT * FROM admin_accounts WHERE id=?', acct.id)),
+    ...issueSession('admin', acct.id, meta) };
+});
+// Refresh rotation (public: the refresh token itself is the credential).
+route('POST', '/api/v1/auth/refresh', (req, params, body) => {
+  const meta = { ...reqMeta(req), deviceLabel: cleanText(body.device_label, 120) || '' };
+  const out = rotateRefresh(body.refresh_token, meta);
+  if (out.error) return { status: 401, error: out.error };
+  let payload = {};
+  if (out.role === 'rider') { const r = row('SELECT * FROM riders WHERE id=?', out.subjectId); if (r) payload = accountPayload('rider', r); }
+  if (out.role === 'driver') { const d = row('SELECT * FROM drivers WHERE id=?', out.subjectId); if (d) payload = accountPayload('driver', d); }
+  if (out.role === 'admin' && out.subjectId !== 'admin') {
+    const a = row('SELECT * FROM admin_accounts WHERE id=?', out.subjectId);
+    if (a) payload = accountPayload('admin', a);
+  }
+  return { role: out.role, ...payload, ...out.session };
+});
+// Logout revokes THIS session immediately (access + refresh). The env
+// bootstrap admin token has no session row — honest no-op for it.
+route('POST', '/api/v1/auth/logout', (req, params, body, auth) => {
+  if (!auth || !['rider', 'driver', 'admin'].includes(auth.role)) {
+    return { status: 403, error: 'login_required' };
+  }
+  const meta = reqMeta(req);
+  let revoked = 0;
+  if (auth.sessionId) revoked = revokeSession(auth.sessionId);
+  if (body.refresh_token) {
+    const rec = row("SELECT * FROM auth_tokens WHERE token=? AND kind='refresh'",
+      requireHash(body.refresh_token));
+    if (rec && rec.role === auth.role && rec.subject_id === auth.subjectId) {
+      revoked += revokeSession(rec.session_id);
+    }
+  }
+  auditAuth('logout', { role: auth.role, subjectId: auth.subjectId, ...meta });
+  return { logged_out: true, revoked };
+});
+route('POST', '/api/v1/auth/logout-all', (req, params, body, auth) => {
+  if (!auth || !['rider', 'driver', 'admin'].includes(auth.role)) {
+    return { status: 403, error: 'login_required' };
+  }
+  const revoked = revokeAllSessions(auth.role, auth.subjectId);
+  auditAuth('logout_all', { role: auth.role, subjectId: auth.subjectId, ...reqMeta(req) });
+  return { logged_out: true, revoked };
+});
+route('GET', '/api/v1/auth/sessions', (req, params, body, auth) => {
+  if (!auth || !['rider', 'driver', 'admin'].includes(auth.role)) {
+    return { status: 403, error: 'login_required' };
+  }
+  return { sessions: listSessions(auth.role, auth.subjectId)
+    .map((s) => ({ ...s, current: s.session_id === auth.sessionId })) };
+});
+route('DELETE', '/api/v1/auth/sessions/:id', (req, params, body, auth) => {
+  if (!auth || !['rider', 'driver', 'admin'].includes(auth.role)) {
+    return { status: 403, error: 'login_required' };
+  }
+  const rec = row(`SELECT * FROM auth_tokens WHERE session_id=? AND role=? AND subject_id=? LIMIT 1`,
+    params.id, auth.role, auth.subjectId);
+  if (!rec) return { status: 404, error: 'session_not_found' };
+  revokeSession(params.id);
+  auditAuth('session_revoke', { role: auth.role, subjectId: auth.subjectId, ...reqMeta(req) });
+  return { revoked: true, session_id: params.id };
+});
+// Own account data from the server (profile + trips/earnings/rating) —
+// the apps render this, they do not invent it locally.
+function mePayload(auth) {
+  if (auth.role === 'rider') {
+    const r = riderFromAuth(auth);
+    if (!r) return null;
+    const stats = row(`SELECT COUNT(*) AS trips,
+      SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) AS completed,
+      SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END) AS cancelled
+      FROM trips WHERE rider_id=?`, r.id);
+    return { role: 'rider', ...accountPayload('rider', r),
+      stats: { trips: stats.trips, completed_trips: stats.completed || 0, cancelled_trips: stats.cancelled || 0 },
+      recent_trips: all('SELECT * FROM trips WHERE rider_id=? ORDER BY created_at DESC LIMIT 20', r.id).map(publicTrip) };
+  }
+  if (auth.role === 'driver') {
+    const d = driverFromAuth(auth);
+    if (!d) return null;
+    return { role: 'driver', ...accountPayload('driver', d),
+      earnings: driverEarnings(d.id), rating_summary: driverRatingSummary(d.id),
+      recent_trips: all('SELECT * FROM trips WHERE driver_id=? ORDER BY created_at DESC LIMIT 20', d.id).map(publicTrip) };
+  }
+  if (auth.role === 'admin') {
+    if (auth.subjectId === 'admin') {
+      return { role: 'admin', admin_role: 'owner', bootstrap: true,
+        admin: { id: 'admin', username: 'admin', name: 'المالك', role: 'owner', status: 'active' } };
+    }
+    const a = row('SELECT * FROM admin_accounts WHERE id=?', auth.subjectId);
+    if (!a) return null;
+    return { role: 'admin', ...accountPayload('admin', a) };
+  }
+  return null;
+}
+route('GET', '/api/v1/auth/me', (req, params, body, auth) => {
+  const me = auth && mePayload(auth);
+  if (!me) return { status: 403, error: 'login_required' };
+  return me;
+});
+route('GET', '/api/v1/riders/me', (req, params, body, auth) => {
+  if (!auth || auth.role !== 'rider') return { status: 403, error: 'rider_token_required' };
+  return mePayload(auth) || { status: 404, error: 'rider_not_found' };
+});
+route('GET', '/api/v1/drivers/me', (req, params, body, auth) => {
+  if (!auth || auth.role !== 'driver') return { status: 403, error: 'driver_token_required' };
+  return mePayload(auth) || { status: 404, error: 'driver_not_found' };
+});
+route('GET', '/api/v1/drivers/me/earnings', (req, params, body, auth) => {
+  const d = driverFromAuth(auth);
+  if (!d) return { status: 403, error: 'driver_token_required' };
+  return { earnings: driverEarnings(d.id), rating_summary: driverRatingSummary(d.id),
+    trips_count: d.trips_count };
+});
+// Profile update (own account only). Phone change needs real SMS
+// verification, which does not exist yet — refused honestly, never faked.
+route('PATCH', '/api/v1/auth/me', (req, params, body, auth) => {
+  if (!auth || !['rider', 'driver', 'admin'].includes(auth.role)) {
+    return { status: 403, error: 'login_required' };
+  }
+  const name = body.name === undefined ? undefined : cleanText(body.name, 120);
+  if (name !== undefined && !name) return { status: 400, error: 'name_required' };
+  if (body.phone !== undefined) {
+    const phone = normalizeEgyptianPhone(body.phone);
+    if (!phone) return { status: 400, error: 'invalid_phone' };
+    const current = auth.role === 'rider' ? riderFromAuth(auth)?.phone
+      : auth.role === 'driver' ? driverFromAuth(auth)?.phone : null;
+    if (current && phone !== current) {
+      return { status: 400, error: 'phone_change_requires_sms',
+        note: 'Phone change needs SMS verification; no SMS provider is connected yet.' };
+    }
+  }
+  if (name !== undefined) {
+    const table = auth.role === 'rider' ? 'riders' : auth.role === 'driver' ? 'drivers' : 'admin_accounts';
+    if (!(auth.role === 'admin' && auth.subjectId === 'admin')) {
+      run(`UPDATE ${table} SET name=?, updated_at=? WHERE id=?`, name, nowIso(), auth.subjectId);
+    }
+  }
+  auditAuth('profile_update', { role: auth.role, subjectId: auth.subjectId, ...reqMeta(req) });
+  return mePayload(auth);
+});
+// Set/change own password. Changing revokes every OTHER session.
+function setOwnPassword(req, params, body, auth) {
+  if (!auth || !['rider', 'driver', 'admin'].includes(auth.role)) {
+    return { status: 403, error: 'login_required' };
+  }
+  if (auth.role === 'admin' && auth.subjectId === 'admin') {
+    return { status: 400, error: 'bootstrap_token_has_no_password',
+      note: 'Create an owner admin account (POST /api/v1/admin/accounts/bootstrap) and log in with it.' };
+  }
+  const bad = validatePassword(body.new_password || body.password, { admin: auth.role === 'admin' });
+  if (bad) return { status: 400, error: bad };
+  const table = auth.role === 'rider' ? 'riders' : auth.role === 'driver' ? 'drivers' : 'admin_accounts';
+  const acct = row(`SELECT * FROM ${table} WHERE id=?`, auth.subjectId);
+  if (!acct) return { status: 404, error: 'account_not_found' };
+  const meta = reqMeta(req);
+  if (acct.password_hash) {
+    if (!verifyPassword(body.current_password || '', acct.password_hash)) {
+      const f = recordAuthFailure('password_change', `${auth.role}:${auth.subjectId}`, meta.ip);
+      auditAuth('password_change', { role: auth.role, subjectId: auth.subjectId,
+        success: false, reason: 'wrong_current_password', ...meta });
+      return { status: f.locked ? 429 : 401, error: f.locked ? 'too_many_attempts' : 'invalid_credentials' };
+    }
+  }
+  run(`UPDATE ${table} SET password_hash=?, password_updated_at=?, updated_at=? WHERE id=?`,
+    hashPassword(body.new_password || body.password), nowIso(), nowIso(), auth.subjectId);
+  const revoked = revokeAllSessions(auth.role, auth.subjectId, auth.sessionId);
+  auditAuth(acct.password_hash ? 'password_change' : 'password_set',
+    { role: auth.role, subjectId: auth.subjectId, ...meta });
+  return { password_set: true, other_sessions_revoked: revoked };
+}
+route('POST', '/api/v1/auth/password/set', setOwnPassword);
+route('POST', '/api/v1/auth/password/change', setOwnPassword);
+// Password reset via OTP. Until a real SMS provider exists this only works
+// in explicit dev-OTP mode and says so; the admin reset endpoints below
+// are the honest recovery path in the pilot.
+route('POST', '/api/v1/auth/password/reset/request', (req, params, body) => {
+  const phone = normalizeEgyptianPhone(body.phone);
+  if (!phone) return { status: 400, error: 'invalid_phone' };
+  const otp = requestOtp(phone, reqMeta(req));
+  if (otp.error) {
+    return { status: otp.error === 'too_many_requests' ? 429 : 503, error: otp.error,
+      sms_sent: false, stub: true,
+      note: 'No SMS provider connected: ask the admin to reset your password.' };
+  }
+  return { ...otp, phone, note: 'Dev stub: no SMS was sent.' };
+});
+route('POST', '/api/v1/auth/password/reset/verify', (req, params, body) => {
+  const role = body.role === 'captain' ? 'driver' : (body.role || 'rider');
+  if (!['rider', 'driver'].includes(role)) return { status: 400, error: 'bad_role' };
+  const phone = normalizeEgyptianPhone(body.phone);
+  if (!phone || body.code === undefined) return { status: 400, error: 'phone_and_code_required' };
+  const bad = validatePassword(body.new_password);
+  if (bad) return { status: 400, error: bad };
+  const meta = reqMeta(req);
+  const v = verifyOtp(phone, body.code, meta);
+  if (!v.ok) return { status: v.reason === 'too_many_attempts' ? 429 : 400, error: v.reason, ...v };
+  const table = role === 'rider' ? 'riders' : 'drivers';
+  const acct = row(`SELECT * FROM ${table} WHERE phone=? ORDER BY created_at LIMIT 1`, phone);
+  if (!acct) return { status: 404, error: 'account_not_found' };
+  run(`UPDATE ${table} SET password_hash=?, password_updated_at=?, updated_at=? WHERE id=?`,
+    hashPassword(body.new_password), nowIso(), nowIso(), acct.id);
+  revokeAllSessions(role, acct.id);
+  auditAuth('password_reset', { role, subjectId: acct.id, identifier: phone,
+    reason: 'otp_dev_stub', ...meta });
+  return { password_reset: true, dev_stub: true, note: 'All sessions revoked; log in with the new password.' };
+});
+// Rider rates the captain after a completed trip (server-side, one rating
+// per trip, editable). Driver rating = average of real ratings.
+route('POST', '/api/v1/trips/:id/rating', (req, params, body, auth) => {
+  if (!auth || auth.role !== 'rider') return { status: 403, error: 'rider_token_required' };
+  const trip = getTrip(params.id);
+  if (!trip) return { status: 404, error: 'trip_not_found' };
+  if (trip.rider_id !== auth.subjectId) return { status: 403, error: 'not_your_trip' };
+  if (trip.status !== 'completed' || !trip.driver_id) {
+    return { status: 409, error: 'trip_not_completed' };
+  }
+  const stars = Number(body.stars);
+  if (!Number.isInteger(stars) || stars < 1 || stars > 5) {
+    return { status: 400, error: 'stars_invalid' };
+  }
+  const tags = body.tags === undefined ? [] : body.tags;
+  if (!Array.isArray(tags) || tags.length > 10 ||
+      !tags.every((t) => typeof t === 'string' && t.length <= 40 && !SPOOF_CHARS.test(t))) {
+    return { status: 400, error: 'tags_invalid' };
+  }
+  const comment = cleanLongText(body.comment, 500);
+  if (comment === null) return { status: 400, error: 'comment_invalid' };
+  run(`INSERT INTO trip_ratings (id, trip_id, rider_id, driver_id, stars, tags, comment)
+       VALUES (?,?,?,?,?,?,?)
+       ON CONFLICT(trip_id, rider_id) DO UPDATE SET stars=excluded.stars,
+         tags=excluded.tags, comment=excluded.comment, updated_at=datetime('now')`,
+    randomUUID(), trip.id, auth.subjectId, trip.driver_id, stars,
+    JSON.stringify(tags), comment);
+  const summary = refreshDriverRating(trip.driver_id);
+  const rating = row('SELECT * FROM trip_ratings WHERE trip_id=? AND rider_id=?', trip.id, auth.subjectId);
+  return { rating: { ...rating, tags: JSON.parse(rating.tags || '[]') }, driver_rating: summary };
+});
+route('GET', '/api/v1/drivers/:id/ratings', (req, params) => {
+  const d = row('SELECT id FROM drivers WHERE id=? AND is_demo=0', params.id);
+  if (!d) return { status: 404, error: 'driver_not_found' };
+  const ratings = all(`SELECT stars, tags, comment, created_at FROM trip_ratings
+                       WHERE driver_id=? ORDER BY created_at DESC LIMIT 50`, params.id)
+    .map((r) => ({ ...r, tags: JSON.parse(r.tags || '[]') }));
+  return { driver_id: params.id, ...driverRatingSummary(params.id), ratings };
 });
 
 // Rider account control gate: a suspended (إيقاف) or held/pending (تعليق)
@@ -2728,12 +3183,127 @@ function adminListDrivers(req, params, body, auth) {
 }
 route('GET', '/api/v1/admin/drivers', adminListDrivers);
 route('GET', '/admin/drivers', adminListDrivers);
+// ---------- admin accounts: owner (Saleh) + helpers ----------
+// Bootstrap: the holder of the bootstrap admin token (env/minted, which
+// only Saleh has) creates the FIRST owner account once. After that,
+// account management is owner-account-only; helpers keep full operational
+// control but can never touch admin accounts (Saleh's settled rule).
+function validUsername(u) {
+  return typeof u === 'string' && /^[a-z0-9][a-z0-9._-]{2,39}$/.test(u.trim().toLowerCase());
+}
+function createAdminAccount(body, role, createdBy, meta) {
+  const username = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+  const name = cleanText(body.name, 120);
+  if (!validUsername(username)) return { status: 400, error: 'username_invalid' };
+  if (!name) return { status: 400, error: 'name_required' };
+  const bad = validatePassword(body.password, { admin: true });
+  if (bad) return { status: 400, error: bad };
+  const phone = body.phone ? normalizeEgyptianPhone(body.phone) : null;
+  if (body.phone && !phone) return { status: 400, error: 'invalid_phone' };
+  if (row('SELECT id FROM admin_accounts WHERE username=?', username)) {
+    return { status: 409, error: 'username_taken' };
+  }
+  const id = randomUUID();
+  run(`INSERT INTO admin_accounts (id, username, name, phone, password_hash, role, status, created_by, password_updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
+    id, username, name, phone, hashPassword(body.password), role, 'active', createdBy, nowIso());
+  auditAuth('admin_account_create', { role: 'admin', subjectId: id, identifier: username,
+    reason: `role=${role} by=${createdBy}`, ...meta });
+  return { status: 201, admin: adminAccountView(row('SELECT * FROM admin_accounts WHERE id=?', id)) };
+}
+route('POST', '/api/v1/admin/accounts/bootstrap', (req, params, body, auth) => {
+  if (!isOwner(auth)) return { status: 403, error: 'owner_only' };
+  if (row('SELECT id FROM admin_accounts LIMIT 1')) {
+    return { status: 409, error: 'admin_accounts_exist',
+      note: 'Bootstrap is one-time. Log in as owner to manage accounts.' };
+  }
+  return createAdminAccount(body, 'owner', 'bootstrap', reqMeta(req));
+});
+route('GET', '/api/v1/admin/accounts', (req, params, body, auth) => {
+  if (!isOwner(auth)) return { status: 403, error: 'owner_only' };
+  return { accounts: all('SELECT * FROM admin_accounts ORDER BY created_at').map(adminAccountView) };
+});
+route('POST', '/api/v1/admin/accounts', (req, params, body, auth) => {
+  if (!isOwner(auth)) return { status: 403, error: 'owner_only' };
+  const role = body.role === undefined ? 'helper' : body.role;
+  if (!['owner', 'helper'].includes(role)) return { status: 400, error: 'bad_role' };
+  return createAdminAccount(body, role, auth.subjectId, reqMeta(req));
+});
+function adminAccountAction(action) {
+  return (req, params, body, auth) => {
+    if (!isOwner(auth)) return { status: 403, error: 'owner_only' };
+    const acct = row('SELECT * FROM admin_accounts WHERE id=?', params.id);
+    if (!acct) return { status: 404, error: 'admin_account_not_found' };
+    const meta = reqMeta(req);
+    const owners = row("SELECT COUNT(*) AS c FROM admin_accounts WHERE role='owner' AND status='active'").c;
+    if (action === 'suspend' || action === 'delete') {
+      if (acct.id === auth.subjectId) return { status: 403, error: 'cannot_touch_own_account' };
+      if (acct.role === 'owner' && owners <= 1) return { status: 403, error: 'last_owner_protected' };
+    }
+    if (action === 'suspend') {
+      run("UPDATE admin_accounts SET status='suspended', updated_at=? WHERE id=?", nowIso(), acct.id);
+      revokeAllSessions('admin', acct.id); // kick: sessions die now
+    } else if (action === 'activate') {
+      run("UPDATE admin_accounts SET status='active', updated_at=? WHERE id=?", nowIso(), acct.id);
+    } else if (action === 'kick') {
+      revokeAllSessions('admin', acct.id);
+    } else if (action === 'delete') {
+      revokeAllSessions('admin', acct.id);
+      run('DELETE FROM auth_tokens WHERE role=? AND subject_id=?', 'admin', acct.id);
+      run('DELETE FROM admin_accounts WHERE id=?', acct.id);
+      auditAuth('admin_account_delete', { role: 'admin', subjectId: acct.id,
+        identifier: acct.username, reason: `by=${auth.subjectId}`, ...meta });
+      return { deleted: true, id: acct.id };
+    } else if (action === 'reset-password') {
+      const bad = validatePassword(body.new_password || body.password, { admin: true });
+      if (bad) return { status: 400, error: bad };
+      run('UPDATE admin_accounts SET password_hash=?, password_updated_at=?, updated_at=? WHERE id=?',
+        hashPassword(body.new_password || body.password), nowIso(), nowIso(), acct.id);
+      revokeAllSessions('admin', acct.id);
+    }
+    auditAuth(`admin_account_${action.replace('-', '_')}`, { role: 'admin',
+      subjectId: acct.id, identifier: acct.username, reason: `by=${auth.subjectId}`, ...meta });
+    return { admin: adminAccountView(row('SELECT * FROM admin_accounts WHERE id=?', acct.id)) };
+  };
+}
+for (const action of ['suspend', 'activate', 'delete', 'kick', 'reset-password']) {
+  route('POST', `/api/v1/admin/accounts/:id/${action}`, adminAccountAction(action));
+}
+// Auth audit trail (owner only — it contains identifiers).
+route('GET', '/api/v1/admin/auth-audit', (req, params, body, auth) => {
+  if (!isOwner(auth)) return { status: 403, error: 'owner_only' };
+  const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 100));
+  return { audit: all('SELECT * FROM auth_audit ORDER BY created_at DESC, rowid DESC LIMIT ?', limit) };
+});
+// Admin password reset for rider/captain (honest recovery while SMS does
+// not exist). Revokes all their sessions; audited with the admin's id.
+function adminResetPassword(role) {
+  return (req, params, body, auth) => {
+    if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+    if (isProtectedAccount(params.id)) return { status: 403, error: 'protected_account' };
+    const table = role === 'rider' ? 'riders' : 'drivers';
+    const acct = row(`SELECT * FROM ${table} WHERE id=?`, params.id);
+    if (!acct) return { status: 404, error: role === 'rider' ? 'rider_not_found' : 'driver_not_found' };
+    const bad = validatePassword(body.new_password || body.password);
+    if (bad) return { status: 400, error: bad };
+    run(`UPDATE ${table} SET password_hash=?, password_updated_at=?, updated_at=? WHERE id=?`,
+      hashPassword(body.new_password || body.password), nowIso(), nowIso(), acct.id);
+    revokeAllSessions(role, acct.id);
+    auditAuth('password_reset', { role, subjectId: acct.id, identifier: acct.phone || '',
+      reason: `by_admin=${auth.subjectId}`, ...reqMeta(req) });
+    return { password_reset: true, id: acct.id };
+  };
+}
+route('POST', '/api/v1/admin/riders/:id/reset-password', adminResetPassword('rider'));
+route('POST', '/api/v1/admin/drivers/:id/reset-password', adminResetPassword('driver'));
+
 // Full account control (Saleh's order): every captain AND rider account can
 // be activated (تشغيل), suspended (إيقاف), held pending (تعليق), or deleted
 // (حذف) by the admin, per person, with an optional reason. Owner/admin
 // accounts are untouchable through these endpoints.
 function isProtectedAccount(id) {
   if (!id || id === 'admin' || id === 'owner') return true;
+  if (row('SELECT id FROM admin_accounts WHERE id=?', id)) return true;
   return !!row("SELECT token FROM auth_tokens WHERE role='admin' AND subject_id=? LIMIT 1", id);
 }
 function adminReason(body) {
@@ -2800,6 +3370,7 @@ function deleteDriverAccount(d) {
   run('UPDATE trips SET driver_id=NULL WHERE driver_id=?', d.id);
   run('UPDATE trips SET current_offer_driver_id=NULL WHERE current_offer_driver_id=?', d.id);
   run("UPDATE trip_messages SET sender_id='deleted' WHERE sender_role='driver' AND sender_id=?", d.id);
+  run('DELETE FROM trip_ratings WHERE driver_id=?', d.id);
   run('DELETE FROM vehicle_change_requests WHERE driver_id=?', d.id);
   run('DELETE FROM places WHERE owner_id=? AND COALESCE(is_public,0)=0', d.id);
   run('DELETE FROM feed_likes WHERE liker_id=?', d.id);
@@ -2827,6 +3398,7 @@ function deleteRiderAccount(r) {
   run('UPDATE trips SET rider_id=NULL WHERE rider_id=?', r.id);
   run("UPDATE trip_messages SET sender_id='deleted' WHERE sender_role='rider' AND sender_id=?", r.id);
   run("UPDATE complaints SET rider_id=NULL, rider_phone='' WHERE rider_id=?", r.id);
+  run("UPDATE trip_ratings SET rider_id='deleted', comment='' WHERE rider_id=?", r.id);
   run('DELETE FROM places WHERE owner_id=? AND COALESCE(is_public,0)=0', r.id);
   run('DELETE FROM feed_likes WHERE liker_id=?', r.id);
   run("DELETE FROM push_tokens WHERE subject_role='rider' AND subject_id=?", r.id);
@@ -3001,7 +3573,7 @@ for (const action of ['approve', 'reject']) {
 function adminListRiders(req, params, body, auth) {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
   const riders = all('SELECT * FROM riders ORDER BY created_at').map((r) => ({
-    ...r,
+    ...riderView(r),
     trips_count: row('SELECT COUNT(*) AS c FROM trips WHERE rider_id=?', r.id).c,
   }));
   return { riders };
@@ -3010,7 +3582,7 @@ route('GET', '/api/v1/admin/riders', adminListRiders);
 route('GET', '/admin/riders', adminListRiders);
 function adminRiderView(r) {
   if (!r) return null;
-  return { ...r, trips_count: row('SELECT COUNT(*) AS c FROM trips WHERE rider_id=?', r.id).c };
+  return { ...riderView(r), trips_count: row('SELECT COUNT(*) AS c FROM trips WHERE rider_id=?', r.id).c };
 }
 function adminRiderAction(action) {
   return (req, params, body, auth) => {
@@ -3313,7 +3885,9 @@ const server = createServer(async (req, res) => {
       console.log(`[auth] permissive pilot request: ${req.method} ${url.pathname} (no token)`);
     }
     const body = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) ? await readBody(req) : {};
-    const result = await found.handler({ ...req, query: Object.fromEntries(url.searchParams) }, found.params, body, auth);
+    const result = await found.handler({ ...req, headers: req.headers, socket: req.socket,
+      ip: req.socket?.remoteAddress || '', query: Object.fromEntries(url.searchParams) },
+      found.params, body, auth);
     if (result && typeof result.status === 'number' && result.error) return send(res, result.status, result);
     if (result && result.status && (result.status === 201 || result.status === 404 || result.status === 400 || result.status === 403 || result.status === 409)) {
       const { status, ...rest } = result;
@@ -3345,29 +3919,30 @@ wss.on('connection', (ws, req) => {
     ws.close(4403, 'bad_role');
     return;
   }
+  // Real accounts: a socket's identity comes from its session token, never
+  // from a claimed subject_id. With REQUIRE_AUTH (default) rider/captain
+  // sockets MUST present their token (query param — browser WebSocket
+  // cannot set headers); the claimed subject must match it. The tokenless
+  // legacy path exists only in explicit permissive-pilot mode.
+  const given = url.searchParams.get('token') || '';
   if (role !== 'admin') {
-    // A token, when presented, must be real and match role+subject. (The
-    // current apps connect without one; that legacy path stays, but a
-    // forged/mismatched token is never honoured.)
-    const given = url.searchParams.get('token');
+    const wantRole = role === 'captain' ? 'driver' : role;
     if (given) {
       const rec = lookupToken(given);
-      const wantRole = role === 'captain' ? 'driver' : role;
       if (!rec || rec.role !== wantRole || rec.subject_id !== subjectId) {
         ws.close(4403, 'bad_token');
         return;
       }
+    } else if (config.requireAuth) {
+      ws.close(4403, 'token_required');
+      return;
     }
   }
   if (role === 'admin') {
-    // Admin broadcasts carry driver/trip internals: the role claim alone is
-    // never enough — a valid admin token is required (query param, since
-    // browser WebSocket cannot set an Authorization header).
-    const given = url.searchParams.get('token') || '';
     const rec = given ? lookupToken(given) : null;
-    const ok = (config.adminToken && given === config.adminToken) ||
-      (ADMIN_TOKEN && given === ADMIN_TOKEN) ||
-      (rec && rec.role === 'admin');
+    const acctOk = rec && rec.role === 'admin' && (rec.subject_id === 'admin' ||
+      row("SELECT id FROM admin_accounts WHERE id=? AND status='active'", rec.subject_id));
+    const ok = (config.adminToken && given === config.adminToken) || acctOk;
     if (!ok) { ws.close(4403, 'admin_token_required'); return; }
     adminSockets.add(ws);
   }

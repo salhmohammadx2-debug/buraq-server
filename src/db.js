@@ -2,6 +2,7 @@
 // Every region-scoped table carries region_id so the admin app can open
 // new governorates/markazes without code changes.
 import { DatabaseSync } from 'node:sqlite';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { config } from './config.js';
@@ -10,6 +11,9 @@ mkdirSync(dirname(config.dbPath), { recursive: true });
 
 export const db = new DatabaseSync(config.dbPath);
 db.exec('PRAGMA journal_mode = WAL;');
+// WAL + NORMAL: durable against app crashes, no fsync per statement
+// (FULL made first-boot seeding take seconds on slow storage).
+db.exec('PRAGMA synchronous = NORMAL;');
 db.exec('PRAGMA foreign_keys = ON;');
 
 const SCHEMA = `
@@ -79,6 +83,13 @@ CREATE TABLE IF NOT EXISTS drivers (
   -- JSON metadata about submitted documents (names/types only, no binaries).
   documents_meta TEXT NOT NULL DEFAULT '{}',
   location_updated_at TEXT,
+  -- Real account credential: scrypt hash only (src/auth.js), never plaintext.
+  -- NULL = legacy passwordless account (migration window; see REQUIRE_PASSWORD).
+  password_hash TEXT,
+  password_updated_at TEXT,
+  phone_verified INTEGER NOT NULL DEFAULT 0,
+  rating_count INTEGER NOT NULL DEFAULT 0,
+  last_login_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -111,15 +122,88 @@ CREATE TABLE IF NOT EXISTS riders (
   -- status_reason is the admin's optional reason, cleared on activate.
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','pending','suspended')),
   status_reason TEXT NOT NULL DEFAULT '',
+  password_hash TEXT,
+  password_updated_at TEXT,
+  last_login_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Admin accounts (Saleh = owner; helpers he creates). Operational admin
+-- routes accept any active admin account; account management is owner-only.
+-- The bootstrap ADMIN_TOKEN / minted token stays as the owner recovery path.
+CREATE TABLE IF NOT EXISTS admin_accounts (
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  phone TEXT,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'helper' CHECK (role IN ('owner','helper')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended')),
+  created_by TEXT,
+  last_login_at TEXT,
+  password_updated_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Sessions. token stores ONLY the SHA-256 hash of the bearer token —
+-- a leaked DB yields no usable token. kind: access (apps' token) or
+-- refresh (rotates; reuse of a rotated refresh revokes the whole family).
 CREATE TABLE IF NOT EXISTS auth_tokens (
   token TEXT PRIMARY KEY,
   role TEXT NOT NULL CHECK (role IN ('rider','driver','admin')),
   subject_id TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'access' CHECK (kind IN ('access','refresh')),
+  session_id TEXT,
+  family_id TEXT,
+  expires_at TEXT,
+  revoked_at TEXT,
+  last_seen_at TEXT,
+  device_label TEXT NOT NULL DEFAULT '',
+  hashed INTEGER NOT NULL DEFAULT 0, -- 1 only for rows this code issued hashed
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Auth audit trail: every login/register/logout/password/OTP/admin-account
+-- event. Never stores passwords, tokens, or raw IPs (ip_hash only).
+CREATE TABLE IF NOT EXISTS auth_audit (
+  id TEXT PRIMARY KEY,
+  event TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT '',
+  subject_id TEXT NOT NULL DEFAULT '',
+  identifier TEXT NOT NULL DEFAULT '',
+  success INTEGER NOT NULL DEFAULT 1,
+  reason TEXT NOT NULL DEFAULT '',
+  ip_hash TEXT NOT NULL DEFAULT '',
+  user_agent TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Persisted brute-force counters (login + OTP). Survives server restarts,
+-- unlike the old in-memory OTP map.
+CREATE TABLE IF NOT EXISTS login_attempts (
+  key TEXT PRIMARY KEY,
+  scope TEXT NOT NULL,
+  identifier TEXT NOT NULL DEFAULT '',
+  fails INTEGER NOT NULL DEFAULT 0,
+  locked_until TEXT,
+  window_started_at TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Rider -> captain ratings on completed trips (server-side account data).
+CREATE TABLE IF NOT EXISTS trip_ratings (
+  id TEXT PRIMARY KEY,
+  trip_id TEXT NOT NULL REFERENCES trips(id),
+  rider_id TEXT NOT NULL,
+  driver_id TEXT NOT NULL,
+  stars INTEGER NOT NULL CHECK (stars BETWEEN 1 AND 5),
+  tags TEXT NOT NULL DEFAULT '[]',
+  comment TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(trip_id, rider_id)
 );
 
 CREATE TABLE IF NOT EXISTS trips (
@@ -235,6 +319,8 @@ CREATE TABLE IF NOT EXISTS otp_codes (
   id TEXT PRIMARY KEY,
   phone TEXT NOT NULL,
   code_hash TEXT NOT NULL,
+  salt TEXT NOT NULL DEFAULT '',
+  attempts INTEGER NOT NULL DEFAULT 0,
   expires_at TEXT NOT NULL,
   used INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -552,6 +638,52 @@ try {
     } finally {
       db.exec('PRAGMA foreign_keys = ON;');
     }
+  }
+}
+
+// ---------- real-accounts migrations (idempotent, existing DBs) ----------
+addColumnIfMissing('drivers', 'password_hash', 'TEXT');
+addColumnIfMissing('drivers', 'password_updated_at', 'TEXT');
+addColumnIfMissing('drivers', 'phone_verified', 'INTEGER NOT NULL DEFAULT 0');
+addColumnIfMissing('drivers', 'rating_count', 'INTEGER NOT NULL DEFAULT 0');
+addColumnIfMissing('drivers', 'last_login_at', 'TEXT');
+addColumnIfMissing('riders', 'password_hash', 'TEXT');
+addColumnIfMissing('riders', 'password_updated_at', 'TEXT');
+addColumnIfMissing('riders', 'last_login_at', 'TEXT');
+addColumnIfMissing('auth_tokens', 'kind', "TEXT NOT NULL DEFAULT 'access'");
+addColumnIfMissing('auth_tokens', 'session_id', 'TEXT');
+addColumnIfMissing('auth_tokens', 'family_id', 'TEXT');
+addColumnIfMissing('auth_tokens', 'expires_at', 'TEXT');
+addColumnIfMissing('auth_tokens', 'revoked_at', 'TEXT');
+addColumnIfMissing('auth_tokens', 'last_seen_at', 'TEXT');
+addColumnIfMissing('auth_tokens', 'device_label', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('auth_tokens', 'hashed', 'INTEGER NOT NULL DEFAULT 0');
+addColumnIfMissing('otp_codes', 'salt', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('otp_codes', 'attempts', 'INTEGER NOT NULL DEFAULT 0');
+db.exec(`CREATE INDEX IF NOT EXISTS idx_auth_tokens_subject ON auth_tokens(role, subject_id, kind);
+         CREATE INDEX IF NOT EXISTS idx_auth_tokens_session ON auth_tokens(session_id);
+         CREATE INDEX IF NOT EXISTS idx_auth_tokens_family ON auth_tokens(family_id);
+         CREATE INDEX IF NOT EXISTS idx_auth_audit_created ON auth_audit(created_at);
+         CREATE INDEX IF NOT EXISTS idx_trip_ratings_driver ON trip_ratings(driver_id);`);
+// Legacy plaintext tokens -> SHA-256 hashes in place. The presented token
+// keeps working (lookup hashes it first), but the DB no longer contains a
+// usable secret. Legacy sessions get a 30-day grace expiry from migration
+// so nobody is logged out by the upgrade itself; refresh is available
+// after the next password login / re-register.
+{
+  const legacy = db.prepare('SELECT token, role, subject_id FROM auth_tokens WHERE COALESCE(hashed,0)=0').all();
+  if (legacy.length) {
+    const grace = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
+    const upd = db.prepare(`UPDATE auth_tokens SET token=?, hashed=1, kind='access',
+      session_id=COALESCE(session_id, ?), family_id=COALESCE(family_id, ?),
+      expires_at=COALESCE(expires_at, ?) WHERE token=?`);
+    for (const t of legacy) {
+      const hash = createHash('sha256').update(t.token).digest('hex');
+      const sid = randomUUID();
+      try { upd.run(hash, sid, sid, grace, t.token); }
+      catch { db.prepare('DELETE FROM auth_tokens WHERE token=?').run(t.token); }
+    }
+    console.log(`[migrate] hashed ${legacy.length} legacy plaintext auth token(s); 30-day grace expiry applied`);
   }
 }
 

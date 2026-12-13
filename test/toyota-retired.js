@@ -160,8 +160,11 @@ async function main() {
     check('fresh: admin cannot (re)create the toyota type',
       adminType.status === 409 && adminType.data.error === 'vehicle_type_retired');
   } finally {
+    // Wait for actual exit (WAL checkpoint) before opening the DB file
+    // directly — a fixed sleep raced slow shutdowns and saw an empty DB.
+    const exited = new Promise((r) => child.on('exit', r));
     child.kill();
-    await sleep(300);
+    await Promise.race([exited, sleep(10000)]);
   }
 
   // ---------- legacy DB: migration retires, records preserved ----------

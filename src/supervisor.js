@@ -59,6 +59,7 @@ export function isValidBackupName(name) {
 
 const state = {
   adminToken: '',
+  lookupToken: null, // hash-lookup validator (plaintext token unknowable)
   child: null,
   running: false,
   startedAt: null,
@@ -224,12 +225,22 @@ function readBody(req) {
   });
 }
 function isAuthorized(req) {
-  if (!state.adminToken) return false;
   const m = /^Bearer\s+(.+)$/.exec(req.headers['authorization'] || '');
   if (!m) return false;
-  const given = Buffer.from(m[1]);
-  const expected = Buffer.from(state.adminToken);
-  return given.length === expected.length && timingSafeEqual(given, expected);
+  if (state.adminToken) {
+    const given = Buffer.from(m[1]);
+    const expected = Buffer.from(state.adminToken);
+    if (given.length === expected.length && timingSafeEqual(given, expected)) return true;
+  }
+  // Hashed session/bootstrap tokens: validate by SHA-256 lookup in a
+  // short-lived DB connection (never held open — that would block the
+  // child server's own writes). Server control (stop/update/backup) is
+  // OWNER-only: bootstrap token or an active owner admin account;
+  // helpers do not get supervisor access.
+  if (state.lookupToken) {
+    try { return state.lookupToken(m[1]); } catch { return false; }
+  }
+  return false;
 }
 function serverVersion() {
   try { return JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')).version || null; }
@@ -506,14 +517,33 @@ async function handle(req, res) {
 
 // ---------- boot ----------
 async function resolveAdminToken() {
-  if (config.adminToken) return config.adminToken;
-  // Same logic as the server (src/auth.js): mint once, print once, persist in
-  // the DB — so supervisor and server share exactly one admin token, and the
-  // child server finds it already stored and never prints it again.
+  // Validation is by hash lookup: only the SHA-256 of the bootstrap token
+  // is stored, so on later boots nobody — including this supervisor — can
+  // recover the plaintext. The token Saleh saved keeps working; a fresh
+  // one is minted+printed once only when none exists.
   const { ensureAdminToken } = await import('./auth.js');
-  const token = ensureAdminToken();
   const { db } = await import('./db.js');
+  const token = config.adminToken || ensureAdminToken() || '';
   try { db.close(); } catch { /* child reopens it */ }
+  const { DatabaseSync } = await import('node:sqlite');
+  const { createHash } = await import('node:crypto');
+  state.lookupToken = (given) => {
+    let conn;
+    try { conn = new DatabaseSync(config.dbPath, { readOnly: true }); }
+    catch { conn = new DatabaseSync(config.dbPath); }
+    try {
+      const hash = createHash('sha256').update(String(given)).digest('hex');
+      const rec = conn.prepare(
+        `SELECT role, subject_id FROM auth_tokens WHERE token=? AND kind='access'
+           AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>datetime('now'))`)
+        .get(hash);
+      if (!rec || rec.role !== 'admin') return false;
+      if (rec.subject_id === 'admin') return true;
+      return !!conn.prepare(
+        "SELECT id FROM admin_accounts WHERE id=? AND role='owner' AND status='active'")
+        .get(rec.subject_id);
+    } finally { try { conn.close(); } catch {} }
+  };
   return token;
 }
 

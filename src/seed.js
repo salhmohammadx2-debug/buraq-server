@@ -4,10 +4,17 @@
 // posts are ever seeded: drivers exist only by real captain registration,
 // feed posts only when the admin publishes them.
 import { randomUUID } from 'node:crypto';
-import { row, run } from './db.js';
+import { db, row, run } from './db.js';
 import { GOVERNORATES, GOV_CENTERS, VEHICLE_TYPES } from './seed-data.js';
 
 export function seedIfEmpty() {
+  // One transaction: 305 region rows as autocommits made first boot crawl
+  // on slow phone storage.
+  db.exec('BEGIN');
+  try { seedInner(); db.exec('COMMIT'); }
+  catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+}
+function seedInner() {
   if (!row('SELECT COUNT(*) AS c FROM regions').c) {
     const insGov = 'INSERT INTO regions (id, kind, parent_id, name_ar, lat, lng, is_active, is_pilot) VALUES (?,?,?,?,?,?,?,?)';
     const insMarkaz = 'INSERT INTO regions (id, kind, parent_id, name_ar, is_active, is_pilot) VALUES (?,?,?,?,?,?)';

@@ -43,8 +43,26 @@ export const config = {
   // Admin token: set ADMIN_TOKEN env var on real deployments. When empty,
   // a random token is printed ONCE at startup (local pilot only).
   adminToken: process.env.ADMIN_TOKEN || fileCfg.adminToken || '',
-  requireAuth: bool(process.env.REQUIRE_AUTH ?? fileCfg.requireAuth, false),
-  allowDevOtp: bool(process.env.ALLOW_DEV_OTP ?? fileCfg.allowDevOtp, true),
+  // Real accounts (Saleh): auth is REQUIRED by default and the dev OTP code
+  // is OFF by default — both must be explicitly relaxed for a local pilot
+  // (REQUIRE_AUTH=false / ALLOW_DEV_OTP=true), never silently open.
+  requireAuth: bool(process.env.REQUIRE_AUTH ?? fileCfg.requireAuth, true),
+  allowDevOtp: bool(process.env.ALLOW_DEV_OTP ?? fileCfg.allowDevOtp, false),
+  // Passwords: optional during the migration window so existing app installs
+  // (which send no password yet) are not locked out; once an account HAS a
+  // password it is always enforced. REQUIRE_PASSWORD=true makes new
+  // registrations set one (flip it when the apps ship the password field).
+  requirePassword: bool(process.env.REQUIRE_PASSWORD ?? fileCfg.requirePassword, false),
+  // Session lifetimes. Access token = what the apps already store as
+  // `token` (long-lived so login persists); refresh token rotates and
+  // revokes the old pair on every use. Admin sessions are shorter.
+  sessionTtlDays: Number(process.env.SESSION_TTL_DAYS || fileCfg.sessionTtlDays || 30),
+  refreshTtlDays: Number(process.env.REFRESH_TTL_DAYS || fileCfg.refreshTtlDays || 90),
+  adminSessionTtlDays: Number(process.env.ADMIN_SESSION_TTL_DAYS || fileCfg.adminSessionTtlDays || 7),
+  adminRefreshTtlDays: Number(process.env.ADMIN_REFRESH_TTL_DAYS || fileCfg.adminRefreshTtlDays || 30),
+  // Brute-force lockout (persisted in login_attempts, survives restarts).
+  authMaxFails: Number(process.env.AUTH_MAX_FAILS || fileCfg.authMaxFails || 5),
+  authLockMinutes: Number(process.env.AUTH_LOCK_MINUTES || fileCfg.authLockMinutes || 15),
   // Dispatch timing (ms). Offer timeout: how long one driver has to answer
   // before the offer passes to the next. Location freshness: a driver whose
   // last GPS update is older than this is invisible to availability/dispatch.

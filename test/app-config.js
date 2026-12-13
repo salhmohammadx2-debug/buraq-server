@@ -144,7 +144,7 @@ async function main() {
 
     // ---- WS listener + partial merge PUT ----
     const events = [];
-    const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?role=rider&subject_id=cfg-test`);
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?role=rider&subject_id=${riderId}&token=${riderReg.data.token}`);
     ws.on('message', (raw) => { try { events.push(JSON.parse(raw.toString())); } catch { /* ignore */ } });
     await new Promise((resolve, reject) => { ws.on('open', resolve); ws.on('error', reject); });
     await sleep(150);
@@ -275,14 +275,15 @@ async function main() {
       { ...tripBody, kind: 'order' }, riderH);
     check('order trip blocked when orders section off',
       orderOff.status === 403 && orderOff.data.error === 'section_disabled' &&
-      orderOff.data.section === 'orders');
+      orderOff.data.section === 'orders', JSON.stringify(orderOff.data).slice(0, 300));
     await j('PUT', '/api/v1/admin/app-config',
       { rider_sections: { orders: true }, captain_sections: { vehicle_change: false } },
       adminH);
     const vcOff = await j('POST', '/api/v1/drivers/me/vehicle-change',
       { vehicle_type: 'tuk-tuk', tier: 'unverified' }, capU.h);
     check('vehicle-change blocked when captain section off',
-      vcOff.status === 403 && vcOff.data.error === 'section_disabled');
+      vcOff.status === 403 && vcOff.data.error === 'section_disabled',
+      JSON.stringify(vcOff.data).slice(0, 300));
     await j('PUT', '/api/v1/admin/app-config',
       { captain_sections: { vehicle_change: true } }, adminH);
 

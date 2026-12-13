@@ -5,24 +5,23 @@ It is the ONLY address the apps talk to. Moving the server (PC → free cloud �
 means changing this one address — no app rebuild.
 
 - All requests/responses are JSON. Errors: `{ "error": "<code>" }` with an HTTP status.
-- Auth: `Authorization: Bearer <token>`. Rider tokens are issued by
-  `/auth/register` and `/auth/otp/verify`; driver tokens by
-  `/drivers/register`. Admin endpoints ALWAYS need an admin token, and driver
-  self-service (online/location/offer-respond) ALWAYS needs that driver's own
-  token. While `REQUIRE_AUTH=false` (local pilot default), other requests
-  without a token are allowed and logged as anonymous pilot identity. With
-  `REQUIRE_AUTH=true`, everything requires a valid token EXCEPT the public
-  bootstrap routes, which never need one: `GET /health`, `/version`,
-  regions/vehicle-types/fares/drivers/availability/places-public/feed/
-  shared-vehicles/travel-offices/ticket-prices/app-config reads, and
-  `POST /drivers/register`, `/auth/register`,
-  `/auth/otp/request`, `/auth/otp/verify` (a new captain/rider has no token
-  until registration issues one). Auth failures are `401
-  {"error":"unauthorized"}`. When `ALLOW_DEV_OTP=false` and no SMS provider
-  is connected, OTP request fails `503
-  {"error":"otp_provider_not_connected","sms_sent":false}` and rider
-  registration returns `otp_available:false` — never a fake sent code. TODO
-  before public launch: short-lived signed tokens, rate limits.
+- Auth (real accounts): `Authorization: Bearer <token>`. Passwords are
+  scrypt-hashed server-side; session tokens are random, stored only as
+  SHA-256 hashes, expire, rotate via refresh token, and are revoked on
+  logout. `REQUIRE_AUTH=true` and `ALLOW_DEV_OTP=false` are the DEFAULTS
+  now — relaxing either is an explicit local-pilot choice. Everything
+  requires a valid token EXCEPT public bootstrap reads (`GET /health`,
+  `/version`, regions/vehicle-types/fares/drivers/driver-ratings/
+  availability/places-public/feed/shared-vehicles/travel-offices/
+  ticket-prices/app-config) and `POST /drivers/register`, `/auth/register`,
+  `/auth/login`, `/auth/admin/login`, `/auth/refresh`, `/auth/otp/*`,
+  `/auth/password/reset/*`. WebSocket sockets must present
+  `?role=&subject_id=&token=` matching the session. Auth failures are
+  `401 {"error":"unauthorized"}`; brute-force lockout is `429
+  {"error":"too_many_attempts","retry_after_seconds":N}` (persisted).
+  OTP is still an honest stub: no SMS provider is connected, so with dev
+  OTP off, OTP request fails `503 otp_provider_not_connected` — never a
+  fake sent code. See "Real accounts" below.
 - Privacy rule (enforced server-side): driver phone numbers are NEVER returned
   to riders. Chat is in-app only. No WhatsApp with drivers.
 - Money rule: cash only. There is no wallet and no electronic payment endpoint.
@@ -263,6 +262,79 @@ Body: `{ phone }` → `{ id, expires_at, sms_sent: false, stub: true, phone }`
 Body: `{ phone, code }` → `{ verified, rider, token, dev_stub }` or `400 { ok:false, reason }`.
 Dev only (`ALLOW_DEV_OTP=true`): accepts code `000000`. With a real provider
 connected, this endpoint verifies the provider's code instead.
+
+## Real accounts (passwords, sessions, admin owner/helpers)
+
+Registration accepts an optional `password` (min 8 chars rider/captain,
+10 admin; weak/common rejected `password_too_short|password_too_weak`).
+During the migration window (`REQUIRE_PASSWORD=false`, default) accounts
+without a password keep working and may claim one by re-registering with
+the same phone + `password`, or via `POST /auth/password/set` with their
+session. Once an account HAS a password it is enforced everywhere:
+re-registering that phone without/with a wrong password is
+`401 password_required|invalid_credentials` — knowing a phone number no
+longer impersonates its owner. Flip `REQUIRE_PASSWORD=true` when the apps
+ship the password field so new registrations must set one.
+
+Every register/login/refresh returns a session:
+`{ token, refresh_token, token_type:"Bearer", session_id, expires_at,
+refresh_expires_at }` (`token` is the access token the apps already store;
+rider/captain 30d access / 90d refresh, admin 7d / 30d — config
+`SESSION_TTL_DAYS` etc.). Apps should persist BOTH tokens: on `401`, call
+refresh once and retry; on refresh `401`, send the user to login.
+
+- `POST /api/v1/auth/login` `{ role:"rider"|"driver", phone, password, vehicle_type?, device_label? }`
+  → session + `rider|driver` + `account_status`. Unknown phone and wrong
+  password are the same `401 invalid_credentials`. Passwordless legacy
+  account → `409 password_not_set`. 5 wrong tries (per identifier+IP)
+  lock login for 15 min (`429 too_many_attempts`), persisted across
+  restarts.
+- `POST /api/v1/auth/admin/login` `{ username, password }` → session +
+  `admin` + `admin_role:"owner"|"helper"`.
+- `POST /api/v1/auth/refresh` `{ refresh_token }` → NEW session pair; the
+  old access+refresh die. Reusing a rotated refresh revokes the whole
+  session family (`401 refresh_token_reused`).
+- `POST /api/v1/auth/logout` (session) revokes this session immediately;
+  `POST /api/v1/auth/logout-all` revokes all; `GET /api/v1/auth/sessions`
+  lists own sessions; `DELETE /api/v1/auth/sessions/:id` revokes one.
+- `GET /api/v1/auth/me` → own server-side account data: rider profile +
+  trip stats + recent trips; captain profile + `earnings`
+  (today/week/month/total, completed cash trips) + `rating_summary`;
+  admin account. Aliases: `GET /api/v1/riders/me`, `GET /api/v1/drivers/me`,
+  `GET /api/v1/drivers/me/earnings`.
+- `PATCH /api/v1/auth/me` `{ name }` renames own account. Phone change →
+  `400 phone_change_requires_sms` until a real SMS provider exists.
+- `POST /api/v1/auth/password/set|change`
+  `{ current_password?, new_password }` — current required when one is
+  set; all other sessions are revoked.
+- `POST /api/v1/auth/password/reset/request|verify` — OTP-based; works
+  only in explicit dev-OTP mode (`dev_stub:true`, no SMS sent) and revokes
+  all sessions. Real recovery in the pilot is the admin reset below.
+- `POST /api/v1/trips/:id/rating` (rider, own completed trip)
+  `{ stars:1..5, tags?, comment? }` — one editable rating per trip;
+  captain `rating` is the average of real ratings.
+  `GET /api/v1/drivers/:id/ratings` is public and identity-free.
+
+Admin accounts: the bootstrap admin token holder creates the first owner
+ONCE via `POST /api/v1/admin/accounts/bootstrap { username, name, password }`
+(second call `409 admin_accounts_exist`). Owner-only:
+`GET|POST /api/v1/admin/accounts` (create helper/owner),
+`POST /api/v1/admin/accounts/:id/suspend|activate|kick|delete|reset-password`
+(suspend/kick revoke sessions instantly; own/last-owner account is
+protected), and `GET /api/v1/admin/auth-audit` (every register/login/
+logout/password/OTP/admin-account event; no passwords/tokens/raw IPs).
+Helpers keep full operational admin access but get `403 owner_only` on
+all account management. Supervisor (server control) accepts only the
+bootstrap token or an owner session. Admin recovery for users:
+`POST /api/v1/admin/riders/:id/reset-password` and
+`POST /api/v1/admin/drivers/:id/reset-password` `{ new_password }`
+(revokes their sessions, audited).
+
+OTP honesty: `sms_sent:false, stub:true` always until a provider is
+connected. Dev code `000000` exists only with `ALLOW_DEV_OTP=true`
+(off by default) and even then OTP success issues NO session for a
+password-protected account (`password_required:true`) — it only marks
+`phone_verified`.
 
 ## Trips (lifecycle + sequential dispatch)
 

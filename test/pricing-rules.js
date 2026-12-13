@@ -63,7 +63,7 @@ async function main() {
 
   async function makeRider(name) {
     const r = await j('POST', '/api/v1/auth/register', { name, phone: nextPhone() });
-    return { id: r.data.rider.id, h: { Authorization: `Bearer ${r.data.token}` } };
+    return { id: r.data.rider.id, token: r.data.token, h: { Authorization: `Bearer ${r.data.token}` } };
   }
   async function makeCaptain(name, vehicle, dLat = 0) {
     const r = await j('POST', '/api/v1/drivers/register',
@@ -189,7 +189,8 @@ async function main() {
 
     // ---------- shared split ----------
     const events = [];
-    const ws = new WebSocket(`ws://127.0.0.1:34577/ws?role=rider&subject_id=pricing-test`);
+    const wsRider = await makeRider('راكب متابعة');
+    const ws = new WebSocket(`ws://127.0.0.1:34577/ws?role=rider&subject_id=${wsRider.id}&token=${wsRider.token}`);
     ws.on('message', (raw) => { try { events.push(JSON.parse(raw.toString())); } catch { /* ignore */ } });
     await new Promise((resolve, reject) => { ws.on('open', resolve); ws.on('error', reject); });
     await sleep(150);

@@ -1277,7 +1277,8 @@ async function main() {
     wsStranger.ws.send(JSON.stringify(
       { type: 'chat', trip_id: tripW.data.trip.id, kind: 'text', body: 'تسلل' }));
     await sleep(500);
-    check('WS stranger subscribe refused',
+    check('WS stranger subscribe refused (socket closed: no token, or not_your_trip)',
+      wsStranger.closed === true ||
       wsStranger.msgs.some((m) => m.error === 'not_your_trip'),
       JSON.stringify(wsStranger.msgs).slice(0, 160));
     const msgsW = await j('GET', `/api/v1/trips/${tripW.data.trip.id}/messages`, undefined, adminH);

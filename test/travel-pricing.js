@@ -71,7 +71,8 @@ async function freshTests() {
 
     // WS sync listener (rider socket, no trip subscription).
     const events = [];
-    const ws = new WebSocket(`ws://127.0.0.1:34574/ws?role=rider&subject_id=sync-test`);
+    const wsReg = await j('POST', '/api/v1/auth/register', { name: 'راكب متابعة', phone: '01012345679' });
+    const ws = new WebSocket(`ws://127.0.0.1:34574/ws?role=rider&subject_id=${wsReg.data.rider.id}&token=${wsReg.data.token}`);
     ws.on('message', (raw) => { try { events.push(JSON.parse(raw.toString())); } catch { /* ignore */ } });
     await new Promise((resolve, reject) => { ws.on('open', resolve); ws.on('error', reject); });
     await sleep(150);
