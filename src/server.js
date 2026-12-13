@@ -201,6 +201,34 @@ function sweepExpiredOffers() {
 const routes = [];
 function route(method, pattern, handler, opts = {}) { routes.push({ method, pattern: pattern.split('/').filter(Boolean), handler, opts }); }
 
+// Bootstrap / public-read routes: reachable WITHOUT a token even when
+// REQUIRE_AUTH=true. Registration must be public — a captain/rider has no
+// token until registration issues one, so gating it makes signup impossible
+// (the client then misreports the 401 as «السيرفر غير متصل»). Health must be
+// public so the admin app / supervisor can tell "up" from "down". The reads
+// below expose no phone numbers or private data (publicDriver strips them).
+// Everything else requires a valid token when REQUIRE_AUTH=true, and admin
+// routes always require the admin token (handler-level requireRole checks).
+const PUBLIC_ROUTES = new Set([
+  'GET /health',
+  'GET /version',
+  'GET /api/v1/regions',
+  'GET /api/v1/regions/:id',
+  'GET /api/v1/vehicle-types',
+  'GET /api/v1/fares',
+  'GET /api/v1/drivers',
+  'GET /api/v1/availability',
+  'GET /availability',
+  'GET /api/v1/places/public',
+  'GET /api/v1/feed/posts',
+  'GET /api/v1/shared/vehicles',
+  'POST /api/v1/drivers/register',
+  'POST /drivers/register',
+  'POST /api/v1/auth/register',
+  'POST /api/v1/auth/otp/request',
+  'POST /api/v1/auth/otp/verify',
+]);
+
 function matchRoute(method, path) {
   const parts = path.split('/').filter(Boolean);
   for (const r of routes) {
@@ -417,17 +445,22 @@ route('POST', '/api/v1/auth/register', (req, params, body) => {
   }
   const otp = requestOtp(body.phone);
   const token = issueToken('rider', rider.id);
-  return { status: 201, rider, token, otp_required: true, otp_stub: otp.stub,
-    note: 'Phone verification is STUBBED: no SMS is sent until a real provider is connected.' };
+  return { status: 201, rider, token, otp_required: !otp.error, otp_available: !otp.error,
+    otp_stub: otp.stub, otp_error: otp.error || undefined,
+    note: otp.error
+      ? 'Phone verification unavailable: no SMS provider connected and dev OTP is off. Account created, phone NOT verified.'
+      : 'Phone verification is STUBBED: no SMS is sent until a real provider is connected.' };
 });
 route('POST', '/api/v1/auth/otp/request', (req, params, body) => {
   if (!body.phone) return { status: 400, error: 'phone_required' };
-  return { ...requestOtp(body.phone), phone: body.phone };
+  const otp = requestOtp(body.phone);
+  if (otp.error) return { status: 503, error: otp.error, sms_sent: false, stub: true, phone: body.phone };
+  return { ...otp, phone: body.phone };
 });
 route('POST', '/api/v1/auth/otp/verify', (req, params, body) => {
   if (!body.phone || body.code === undefined) return { status: 400, error: 'phone_and_code_required' };
   const v = verifyOtp(body.phone, body.code);
-  if (!v.ok) return { status: 400, ...v };
+  if (!v.ok) return { status: 400, error: v.reason, ...v };
   const rider = row('SELECT * FROM riders WHERE phone=?', body.phone);
   return { verified: true, rider, token: rider ? issueToken('rider', rider.id) : undefined, dev_stub: v.dev_stub };
 });
@@ -926,7 +959,11 @@ const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
     const found = matchRoute(req.method, url.pathname);
     if (!found) return send(res, 404, { error: 'not_found', path: url.pathname });
-    const auth = authenticate(req);
+    let auth = authenticate(req);
+    if (auth === null && PUBLIC_ROUTES.has(`${req.method} /${found.pattern.join('/')}`)) {
+      // Public bootstrap route: no token (or a stale/invalid one) is fine.
+      auth = { role: 'anonymous', subjectId: 'anonymous', via: 'public' };
+    }
     if (auth === null) return send(res, 401, { error: 'unauthorized' });
     if (auth.via === 'permissive-pilot' && req.method !== 'GET') {
       console.log(`[auth] permissive pilot request: ${req.method} ${url.pathname} (no token)`);

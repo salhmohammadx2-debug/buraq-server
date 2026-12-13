@@ -10,9 +10,18 @@ means changing this one address — no app rebuild.
   `/drivers/register`. Admin endpoints ALWAYS need an admin token, and driver
   self-service (online/location/offer-respond) ALWAYS needs that driver's own
   token. While `REQUIRE_AUTH=false` (local pilot default), other requests
-  without a token are allowed and logged as anonymous pilot identity. TODO
-  before public launch: require auth everywhere, short-lived signed tokens,
-  rate limits.
+  without a token are allowed and logged as anonymous pilot identity. With
+  `REQUIRE_AUTH=true`, everything requires a valid token EXCEPT the public
+  bootstrap routes, which never need one: `GET /health`, `/version`,
+  regions/vehicle-types/fares/drivers/availability/places-public/feed/
+  shared-vehicles reads, and `POST /drivers/register`, `/auth/register`,
+  `/auth/otp/request`, `/auth/otp/verify` (a new captain/rider has no token
+  until registration issues one). Auth failures are `401
+  {"error":"unauthorized"}`. When `ALLOW_DEV_OTP=false` and no SMS provider
+  is connected, OTP request fails `503
+  {"error":"otp_provider_not_connected","sms_sent":false}` and rider
+  registration returns `otp_available:false` — never a fake sent code. TODO
+  before public launch: short-lived signed tokens, rate limits.
 - Privacy rule (enforced server-side): driver phone numbers are NEVER returned
   to riders. Chat is in-app only. No WhatsApp with drivers.
 - Money rule: cash only. There is no wallet and no electronic payment endpoint.

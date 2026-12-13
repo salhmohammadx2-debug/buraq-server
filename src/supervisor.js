@@ -9,7 +9,7 @@
 // main server uses). No user input ever reaches a spawned command: external
 // tools run via execFile with fixed argument arrays and no shell. The admin
 // token is never written to the log file.
-import { createServer } from 'node:http';
+import { createServer, get as httpGet } from 'node:http';
 import { spawn, execFile } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
 import {
@@ -225,11 +225,28 @@ function serverVersion() {
   try { return JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')).version || null; }
   catch { return null; }
 }
-function statusPayload() {
+// Probe the child's /health (public route) so status can distinguish
+// "process spawned" from "actually answering". Without this, the admin app
+// showed a stale «المشرف شغّل السيرفر بس لسه ما ردش علينا» warning while the
+// status card already said running.
+function probeHealth(timeoutMs = 800) {
+  return new Promise((resolveProbe) => {
+    if (!state.running) return resolveProbe(false);
+    const req = httpGet(
+      { host: '127.0.0.1', port: config.port, path: '/health', timeout: timeoutMs },
+      (res) => { res.resume(); resolveProbe(res.statusCode === 200); },
+    );
+    req.on('timeout', () => { req.destroy(); resolveProbe(false); });
+    req.on('error', () => resolveProbe(false));
+  });
+}
+async function statusPayload() {
   let dbSize = 0;
   try { dbSize = statSync(config.dbPath).size; } catch { /* DB not created yet */ }
+  const healthy = await probeHealth();
   return {
     running: state.running,
+    healthy,
     pid: state.running && state.child ? state.child.pid : null,
     uptime_sec: state.running && state.startedAt
       ? Math.floor((Date.now() - state.startedAt.getTime()) / 1000) : 0,
@@ -408,7 +425,7 @@ async function handle(req, res) {
 
   try {
     if (req.method === 'GET' && path === '/supervisor/status') {
-      return send(res, 200, statusPayload());
+      return send(res, 200, await statusPayload());
     }
     if (req.method === 'GET' && path === '/supervisor/logs') {
       const lines = Math.min(1000, Math.max(1, Number(url.searchParams.get('lines')) || 200));

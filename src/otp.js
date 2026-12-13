@@ -16,6 +16,12 @@ export const DEV_CODE = '000000';
 function hash(code) { return createHash('sha256').update(code).digest('hex'); }
 
 export function requestOtp(phone) {
+  if (!config.allowDevOtp) {
+    // No SMS provider is connected and dev codes are off: fail honestly with
+    // a clear error code instead of pretending a code was sent.
+    console.log(`[otp-stub] OTP requested for ${phone}. REJECTED: provider not connected, dev OTP off.`);
+    return { id: null, expires_at: null, sms_sent: false, stub: true, error: 'otp_provider_not_connected' };
+  }
   console.log(`[otp-stub] OTP requested for ${phone}. NO SMS SENT — provider not connected.`);
   const id = randomUUID();
   const expires = new Date(Date.now() + 10 * 60 * 1000).toISOString();
@@ -26,12 +32,12 @@ export function requestOtp(phone) {
 }
 
 export function verifyOtp(phone, code) {
-  const rec = row('SELECT * FROM otp_codes WHERE phone=? AND used=0 ORDER BY created_at DESC', phone);
-  if (!rec) return { ok: false, reason: 'no_code_requested' };
-  if (new Date(rec.expires_at) < new Date()) return { ok: false, reason: 'expired' };
   if (!config.allowDevOtp) {
     return { ok: false, reason: 'otp_provider_not_connected' };
   }
+  const rec = row('SELECT * FROM otp_codes WHERE phone=? AND used=0 ORDER BY created_at DESC', phone);
+  if (!rec) return { ok: false, reason: 'no_code_requested' };
+  if (new Date(rec.expires_at) < new Date()) return { ok: false, reason: 'expired' };
   if (hash(String(code)) !== rec.code_hash) return { ok: false, reason: 'wrong_code' };
   run('UPDATE otp_codes SET used=1 WHERE id=?', rec.id);
   run('UPDATE riders SET phone_verified=1 WHERE phone=?', phone);

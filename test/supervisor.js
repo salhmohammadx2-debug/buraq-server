@@ -103,7 +103,7 @@ async function main() {
     }), supLogs.slice(-500));
 
     const status = (await j('GET', SUP + '/supervisor/status', undefined, adminH)).data;
-    check('status shape', status.running === true && typeof status.pid === 'number'
+    check('status shape', status.running === true && status.healthy === true && typeof status.pid === 'number'
       && typeof status.uptime_sec === 'number' && !!status.started_at
       && !!status.server_version && status.node_version === process.version
       && status.db_path.endsWith('test.db') && status.db_size_bytes > 0
@@ -170,9 +170,11 @@ async function main() {
     check('config persisted to buraq.config.json, other keys preserved',
       fileCfg.requireAuth === true && fileCfg.customKey === 'keep-me' && fileCfg.allowDevOtp === true,
       JSON.stringify(fileCfg));
-    check('child restarted with new config (pid changed, auth enforced)', await waitFor(async () => {
+    check('child restarted with new config (pid changed, auth enforced, health public)', await waitFor(async () => {
       const s = (await j('GET', SUP + '/supervisor/status', undefined, adminH)).data;
-      return s.pid && s.pid !== pidBefore && !(await healthOk()) && (await healthOk(adminH));
+      const prot = await j('GET', BASE + '/api/v1/trips');
+      return s.pid && s.pid !== pidBefore && s.healthy === true && (await healthOk())
+        && prot.status === 401 && prot.data.error === 'unauthorized';
     }));
     const cfgOff = await j('POST', SUP + '/supervisor/config',
       { require_auth: false, allow_dev_otp: false }, adminH);
@@ -181,8 +183,10 @@ async function main() {
       && (await waitFor(() => healthOk())));
     const otpReq = await j('POST', BASE + '/api/v1/auth/otp/request', { phone: '01000000009' });
     const otpVerify = await j('POST', BASE + '/api/v1/auth/otp/verify', { phone: '01000000009', code: '000000' });
-    check('allow_dev_otp=false takes effect (dev code rejected)',
-      otpReq.status === 200 && otpVerify.status === 400, JSON.stringify(otpVerify.data));
+    check('allow_dev_otp=false fails honestly (clear error code, no fake SMS)',
+      otpReq.status === 503 && otpReq.data.error === 'otp_provider_not_connected'
+      && otpVerify.status === 400 && otpVerify.data.error === 'otp_provider_not_connected',
+      JSON.stringify({ otpReq: otpReq.data, otpVerify: otpVerify.data }));
 
     // Stop / start / restart cycle
     const stop = await j('POST', SUP + '/supervisor/stop', {}, adminH);
