@@ -158,7 +158,7 @@ route('GET', '/api/v1/vehicle-types', (req) => {
   const rows = all('SELECT * FROM vehicle_types WHERE (region_id=? OR region_id IS NULL) AND active=1 ORDER BY section, key', regionId);
   // Region-specific rows win over global defaults.
   const byKey = new Map();
-  for (const r of rows) byKey.set(r.key, r);
+  for (const r of rows) { if (!byKey.has(r.key) || r.region_id) byKey.set(r.key, r); } // region row always wins over global
   return { region_id: regionId, vehicle_types: [...byKey.values()] };
 });
 route('GET', '/api/v1/fares', (req) => {
@@ -166,7 +166,7 @@ route('GET', '/api/v1/fares', (req) => {
   const distanceKm = req.query.distance_km ? Number(req.query.distance_km) : null;
   const rows = all('SELECT * FROM vehicle_types WHERE (region_id=? OR region_id IS NULL) AND active=1', regionId);
   const byKey = new Map();
-  for (const r of rows) byKey.set(r.key, r);
+  for (const r of rows) { if (!byKey.has(r.key) || r.region_id) byKey.set(r.key, r); } // region row always wins over global
   const fares = [...byKey.values()].map((vt) => ({
     ...vt,
     fare: distanceKm == null ? null : +(vt.flag_fall + vt.per_km * distanceKm).toFixed(2),
