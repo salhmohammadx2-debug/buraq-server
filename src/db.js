@@ -293,7 +293,18 @@ CREATE TABLE IF NOT EXISTS complaints (
   id TEXT PRIMARY KEY,
   rider_id TEXT,
   rider_phone TEXT NOT NULL,
-  type TEXT NOT NULL CHECK (type IN ('lost_item','driver_behavior','app_problem','other')),
+  -- Who sent it: 'rider' (original) or 'captain' (captain app, to admin).
+  -- source_* mirror the sender account (id/name/phone from HIS token,
+  -- never from the request body); driver_id is set for captain complaints.
+  -- rider_id/rider_phone stay for backward compatibility (rider_phone
+  -- carries the sender phone for captain rows too, it is NOT NULL legacy).
+  source_role TEXT NOT NULL DEFAULT 'rider' CHECK (source_role IN ('rider','captain')),
+  source_id TEXT,
+  source_name TEXT NOT NULL DEFAULT '',
+  source_phone TEXT NOT NULL DEFAULT '',
+  driver_id TEXT,
+  trip_id TEXT,
+  type TEXT NOT NULL CHECK (type IN ('lost_item','driver_behavior','rider_behavior','app_problem','other')),
   description TEXT NOT NULL,
   confirmation_number TEXT NOT NULL UNIQUE,
   status TEXT NOT NULL DEFAULT 'received',
@@ -302,7 +313,11 @@ CREATE TABLE IF NOT EXISTS complaints (
 
 CREATE TABLE IF NOT EXISTS feed_posts (
   id TEXT PRIMARY KEY,
+  -- 'admin' (news/announcement/lost&found) or 'captain' (lost&found only:
+  -- found_item = item a passenger forgot, lost_item = captain lost it).
   author_role TEXT NOT NULL DEFAULT 'admin',
+  author_id TEXT,
+  author_name TEXT NOT NULL DEFAULT '',
   kind TEXT NOT NULL CHECK (kind IN ('found_item','lost_item','news','announcement')),
   title TEXT NOT NULL,
   body TEXT NOT NULL,
@@ -628,6 +643,8 @@ try {
       db.exec(`CREATE TABLE feed_posts_new (
         id TEXT PRIMARY KEY,
         author_role TEXT NOT NULL DEFAULT 'admin',
+        author_id TEXT,
+        author_name TEXT NOT NULL DEFAULT '',
         kind TEXT NOT NULL CHECK (kind IN ('found_item','lost_item','news','announcement')),
         title TEXT NOT NULL,
         body TEXT NOT NULL,
@@ -640,6 +657,66 @@ try {
       db.exec(`INSERT INTO feed_posts_new (${common}) SELECT ${common} FROM feed_posts`);
       db.exec('DROP TABLE feed_posts');
       db.exec('ALTER TABLE feed_posts_new RENAME TO feed_posts');
+      db.exec('COMMIT');
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch { /* already rolled back */ }
+      throw e;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+}
+
+// ---------- captain complaints + lost&found feed (existing DBs) ----------
+// Complaints gain a source (rider|captain) so the admin can tell a captain
+// complaint from a rider one; feed posts gain an author so an approved
+// captain can publish lost&found (found/forgotten items) next to admin
+// posts. Legacy complaints are rider complaints: backfill source_* from
+// rider_id/rider_phone. The complaints.type CHECK must also allow
+// 'rider_behavior' (a captain complaining about a rider) — rebuild once,
+// column intersection copied, no data lost.
+addColumnIfMissing('complaints', 'source_role', "TEXT NOT NULL DEFAULT 'rider'");
+addColumnIfMissing('complaints', 'source_id', 'TEXT');
+addColumnIfMissing('complaints', 'source_name', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('complaints', 'source_phone', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('complaints', 'driver_id', 'TEXT');
+addColumnIfMissing('complaints', 'trip_id', 'TEXT');
+addColumnIfMissing('feed_posts', 'author_id', 'TEXT');
+addColumnIfMissing('feed_posts', 'author_name', "TEXT NOT NULL DEFAULT ''");
+db.exec(`UPDATE complaints SET source_role='rider' WHERE source_role IS NULL OR source_role NOT IN ('rider','captain');
+         UPDATE complaints SET source_id=rider_id WHERE source_role='rider' AND source_id IS NULL;
+         UPDATE complaints SET source_phone=rider_phone WHERE source_phone IS NULL OR source_phone='';
+         UPDATE feed_posts SET author_role='admin' WHERE author_role IS NULL OR author_role='';
+         UPDATE feed_posts SET author_name=COALESCE(author_name,'')`);
+{
+  const complaintsSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='complaints'").get()?.sql || '';
+  if (complaintsSql && !complaintsSql.includes("'rider_behavior'")) {
+    const oldCols = tableColumns('complaints');
+    console.log('[migrate] rebuilding complaints to allow type=rider_behavior + source_role');
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      db.exec('BEGIN');
+      db.exec(`CREATE TABLE complaints_new (
+        id TEXT PRIMARY KEY,
+        rider_id TEXT,
+        rider_phone TEXT NOT NULL,
+        source_role TEXT NOT NULL DEFAULT 'rider' CHECK (source_role IN ('rider','captain')),
+        source_id TEXT,
+        source_name TEXT NOT NULL DEFAULT '',
+        source_phone TEXT NOT NULL DEFAULT '',
+        driver_id TEXT,
+        trip_id TEXT,
+        type TEXT NOT NULL CHECK (type IN ('lost_item','driver_behavior','rider_behavior','app_problem','other')),
+        description TEXT NOT NULL,
+        confirmation_number TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL DEFAULT 'received',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`);
+      const newCols = tableColumns('complaints_new');
+      const common = oldCols.filter((c) => newCols.includes(c)).join(', ');
+      db.exec(`INSERT INTO complaints_new (${common}) SELECT ${common} FROM complaints`);
+      db.exec('DROP TABLE complaints');
+      db.exec('ALTER TABLE complaints_new RENAME TO complaints');
       db.exec('COMMIT');
     } catch (e) {
       try { db.exec('ROLLBACK'); } catch { /* already rolled back */ }

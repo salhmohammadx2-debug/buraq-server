@@ -108,7 +108,9 @@ async function main() {
       ['POST', '/api/v1/admin/travel-offices', {}],
       ['POST', '/api/v1/admin/ticket-prices/metro', {}],
       ['POST', '/api/v1/admin/ticket-prices/trains', {}],
-      ['POST', '/api/v1/feed/posts', {}],
+      // POST /api/v1/feed/posts is NOT admin-only anymore: an approved
+      // captain publishes lost&found there too (captain rules). Role checks
+      // for it live in the complaints/feed section below.
       ['POST', '/api/v1/admin/regions', {}],
       ['POST', '/api/v1/admin/vehicle-types', {}],
       ...['verify', 'suspend', 'pending', 'activate', 'approve', 'reject', 'delete']
@@ -706,6 +708,13 @@ async function main() {
       (await adm('POST', '/api/v1/feed/posts', { kind: 'ad', title: 'س', body: 'س' })).status === 400);
     check('feed title huge -> 400',
       (await adm('POST', '/api/v1/feed/posts', { title: 'x'.repeat(201), body: 'س' })).status === 400);
+    // feed publish roles: rider/no-token refused, captain lost&found only
+    check('feed publish no-token -> 401',
+      (await j('POST', '/api/v1/feed/posts', {})).status === 401);
+    check('feed publish rider -> 403',
+      (await j('POST', '/api/v1/feed/posts', {}, rider.h)).status === 403);
+    check('feed publish captain news -> 400 bad_kind (not admin)',
+      (await j('POST', '/api/v1/feed/posts', { kind: 'news', title: 'س', body: 'س' }, cap.h)).status === 400);
 
     // push token mutations
     for (const [label, body] of [

@@ -3306,11 +3306,89 @@ route('DELETE', '/api/v1/admin/ticket-prices/trains/:id', (req, params, body, au
   return { deleted: true, id: existing.id, ...payload };
 });
 
-// Complaints (private — admin only to list) + feed (likes only, NO comments)
-route('POST', '/api/v1/complaints', (req, params, body, auth) => {
+// Complaints (private — admin only to list) + feed (likes only, NO comments).
+// Two senders, one inbox: a rider complaint (original flow) and a CAPTAIN
+// complaint to the admin (captain token; identity name/phone come from his
+// account, never from the body). Every complaint carries source_role
+// ('rider'|'captain') + source_id/source_name/source_phone so the admin app
+// can tell who sent it; captain rows also carry driver_id/captain_id.
+// Feed: the admin publishes anything; an APPROVED captain publishes
+// lost&found only (found_item = a passenger forgot it in his vehicle,
+// lost_item = he lost something). Likes work exactly the same for rider
+// and captain tokens (toggle, liker = the authenticated account).
+const RIDER_COMPLAINT_TYPES = ['lost_item', 'driver_behavior', 'app_problem', 'other'];
+const CAPTAIN_COMPLAINT_TYPES = ['lost_item', 'rider_behavior', 'app_problem', 'other'];
+const FEED_KINDS = ['news', 'found_item', 'lost_item', 'announcement'];
+const CAPTAIN_FEED_KINDS = ['found_item', 'lost_item'];
+function complaintView(c) {
+  if (!c) return null;
+  const sourceRole = c.source_role === 'captain' ? 'captain' : 'rider';
+  return { ...c, source_role: sourceRole,
+    source_id: c.source_id ?? (sourceRole === 'captain' ? c.driver_id : c.rider_id) ?? null,
+    source_name: c.source_name || '',
+    source_phone: c.source_phone || c.rider_phone || '',
+    phone: c.source_phone || c.rider_phone || '',
+    captain_id: sourceRole === 'captain' ? (c.driver_id ?? c.source_id ?? null) : null,
+    driver_id: c.driver_id ?? null, trip_id: c.trip_id ?? null };
+}
+function insertComplaint({ sourceRole, sourceId, sourceName, sourcePhone, riderId, driverId, tripId, type, description }) {
+  const confirmation = 'BRQ-' + String(Math.floor(100000 + Math.random() * 900000));
+  const id = randomUUID();
+  run(`INSERT INTO complaints (id, rider_id, rider_phone, source_role, source_id,
+       source_name, source_phone, driver_id, trip_id, type, description, confirmation_number)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    id, riderId || null, sourcePhone, sourceRole, sourceId || null,
+    sourceName || '', sourcePhone, driverId || null, tripId || null,
+    type, description, confirmation);
+  const complaint = complaintView(row('SELECT * FROM complaints WHERE id=?', id));
+  sendPush({ subjectRole: 'admin', subjectId: 'admin',
+    title: sourceRole === 'captain' ? 'شكوى جديدة من كابتن' : 'شكوى جديدة',
+    body: `شكوى ${complaint.type} برقم ${confirmation}` });
+  emitToAdmins({ type: 'complaint.created', source_role: sourceRole, complaint });
+  return { status: 201, complaint, confirmation_number: confirmation,
+    note: 'Complaint is private to the admin. It is NEVER published on the public feed.' };
+}
+// Captain complaint (captain token only). Any captain status may reach the
+// admin this way — pending/rejected/suspended included, that is the point
+// of the channel. Optional trip_id must be a trip HE drove.
+function captainComplaint(req, params, body, auth) {
+  const d = driverFromAuth(auth);
+  if (!d) return { status: 403, error: 'driver_token_required' };
   const type = cleanText(body.type, 40);
   const description = cleanLongText(body.description, 2000);
-  if (!['lost_item', 'driver_behavior', 'app_problem', 'other'].includes(type)) {
+  if (!CAPTAIN_COMPLAINT_TYPES.includes(type)) {
+    return { status: 400, error: 'bad_type', types: CAPTAIN_COMPLAINT_TYPES };
+  }
+  if (!description) return { status: 400, error: 'description_required' };
+  let tripId = null;
+  if (body.trip_id !== undefined && body.trip_id !== null && body.trip_id !== '') {
+    if (typeof body.trip_id !== 'string' || body.trip_id.length > 80) {
+      return { status: 400, error: 'bad_trip_id' };
+    }
+    const trip = row('SELECT id, driver_id FROM trips WHERE id=?', body.trip_id);
+    if (!trip) return { status: 404, error: 'trip_not_found' };
+    if (trip.driver_id !== d.id) return { status: 403, error: 'not_your_trip' };
+    tripId = trip.id;
+  }
+  return insertComplaint({ sourceRole: 'captain', sourceId: d.id,
+    sourceName: d.name || '', sourcePhone: d.phone || '',
+    driverId: d.id, tripId, type, description });
+}
+route('POST', '/api/v1/captain/complaints', captainComplaint);
+route('GET', '/api/v1/captain/complaints', (req, params, body, auth) => {
+  const d = driverFromAuth(auth);
+  if (!d) return { status: 403, error: 'driver_token_required' };
+  return { complaints: all(`SELECT * FROM complaints
+    WHERE source_role='captain' AND driver_id=? ORDER BY created_at DESC LIMIT 100`, d.id)
+    .map(complaintView) };
+});
+route('POST', '/api/v1/complaints', (req, params, body, auth) => {
+  // A captain token on the shared endpoint is a captain complaint (same
+  // handler as /captain/complaints) — never a rider complaint in disguise.
+  if (auth && auth.role === 'driver') return captainComplaint(req, params, body, auth);
+  const type = cleanText(body.type, 40);
+  const description = cleanLongText(body.description, 2000);
+  if (!RIDER_COMPLAINT_TYPES.includes(type)) {
     return { status: 400, error: 'bad_type' };
   }
   const phone = normalizeEgyptianPhone(body.rider_phone);
@@ -3319,26 +3397,105 @@ route('POST', '/api/v1/complaints', (req, params, body, auth) => {
   }
   const riderId = auth && auth.role === 'rider' ? auth.subjectId
     : (typeof body.rider_id === 'string' && body.rider_id.length <= 80 ? body.rider_id : null);
-  if (riderId && !row('SELECT id FROM riders WHERE id=?', riderId)) {
+  const rider = riderId ? row('SELECT id, name FROM riders WHERE id=?', riderId) : null;
+  if (riderId && !rider) {
     return { status: 400, error: 'rider_not_found' };
   }
-  const confirmation = 'BRQ-' + String(Math.floor(100000 + Math.random() * 900000));
-  const id = randomUUID();
-  run('INSERT INTO complaints (id, rider_id, rider_phone, type, description, confirmation_number) VALUES (?,?,?,?,?,?)',
-    id, riderId, phone, type, description, confirmation);
-  const c = row('SELECT * FROM complaints WHERE id=?', id);
-  sendPush({ subjectRole: 'admin', subjectId: 'admin', title: 'شكوى جديدة', body: `شكوى ${c.type} برقم ${confirmation}` });
-  return { status: 201, complaint: c, confirmation_number: confirmation,
-    note: 'Complaint is private to the admin. It is NEVER published on the public feed.' };
+  return insertComplaint({ sourceRole: 'rider', sourceId: riderId,
+    sourceName: rider ? rider.name || '' : '', sourcePhone: phone,
+    riderId, type, description });
 });
 route('GET', '/api/v1/complaints', (req, params, body, auth) => {
   if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
-  return { complaints: all('SELECT * FROM complaints ORDER BY created_at DESC LIMIT 100') };
+  const sourceRole = req.query.source_role;
+  if (sourceRole !== undefined && !['rider', 'captain'].includes(sourceRole)) {
+    return { status: 400, error: 'bad_source_role', source_roles: ['rider', 'captain'] };
+  }
+  const limitRaw = Number(req.query.limit);
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0
+    ? Math.min(500, Math.floor(limitRaw)) : 100;
+  const rows = sourceRole
+    ? all('SELECT * FROM complaints WHERE source_role=? ORDER BY created_at DESC LIMIT ?', sourceRole, limit)
+    : all('SELECT * FROM complaints ORDER BY created_at DESC LIMIT ?', limit);
+  return { complaints: rows.map(complaintView) };
 });
-route('GET', '/api/v1/feed/posts', () => {
-  return { posts: all('SELECT * FROM feed_posts ORDER BY created_at DESC') };
+// Public post shape: author_role/author_name are shown (a captain's
+// lost&found post is trusted because it is his), but author_id and any
+// phone stay out of the public feed — contact goes through the admin /
+// in-app, never a captain number. The admin (and the author himself on
+// his own list) sees author_id. liked_by_me follows the caller's token.
+function feedPostView(post, auth, likedIds) {
+  if (!post) return null;
+  const { author_id, ...rest } = post;
+  const view = { ...rest, author_role: post.author_role || 'admin',
+    author_name: post.author_name || '',
+    liked_by_me: likedIds ? likedIds.has(post.id) : false };
+  const isAdmin = auth && auth.role === 'admin';
+  const isAuthor = auth && auth.role === 'driver' && author_id && auth.subjectId === author_id;
+  if (isAdmin || isAuthor) view.author_id = author_id ?? null;
+  if (isAdmin) view.captain_id = post.author_role === 'captain' ? (author_id ?? null) : null;
+  return view;
+}
+function likedPostIds(auth) {
+  if (!auth || (auth.role !== 'rider' && auth.role !== 'driver')) return null;
+  return new Set(all('SELECT post_id FROM feed_likes WHERE liker_id=?', auth.subjectId)
+    .map((r) => r.post_id));
+}
+route('GET', '/api/v1/feed/posts', (req, params, body, auth) => {
+  const liked = likedPostIds(auth);
+  return { posts: all('SELECT * FROM feed_posts ORDER BY created_at DESC')
+    .map((post) => feedPostView(post, auth, liked)) };
+});
+function insertFeedPost({ authorRole, authorId, authorName, kind, title, postBody, photoMeta }) {
+  if (row('SELECT id FROM feed_posts WHERE kind=? AND title=? AND body=?', kind, title, postBody)) {
+    return { status: 409, error: 'duplicate_post' };
+  }
+  const id = randomUUID();
+  run('INSERT INTO feed_posts (id, author_role, author_id, author_name, kind, title, body, photo_meta) VALUES (?,?,?,?,?,?,?,?)',
+    id, authorRole, authorId || null, authorName || '', kind, title, postBody, photoMeta);
+  const post = row('SELECT * FROM feed_posts WHERE id=?', id);
+  emitToAdmins({ type: 'feed.post_created', author_role: authorRole,
+    post: feedPostView(post, { role: 'admin', subjectId: 'admin' }, null) });
+  return { status: 201, post };
+}
+// Captain lost&found publish (captain token, APPROVED captains only — a
+// public post is a working captain's word; pending/rejected/suspended get
+// the same honest account errors as vehicle-change). Kind is found_item
+// (passenger forgot it) or lost_item; news/announcement stay admin-only.
+function captainFeedPost(req, params, body, auth) {
+  const d = driverFromAuth(auth);
+  if (!d) return { status: 403, error: 'driver_token_required' };
+  if (d.status === 'pending') return { status: 403, error: d.held ? 'account_held' : 'account_pending', reason: d.status_reason || '', driver: selfDriver(d) };
+  if (d.status === 'rejected') return { status: 403, error: 'account_rejected', reason: d.reject_reason || '', driver: selfDriver(d) };
+  if (d.status === 'suspended') return { status: 403, error: 'driver_suspended', reason: d.status_reason || '', driver: selfDriver(d) };
+  const kind = body.kind || 'found_item';
+  if (!CAPTAIN_FEED_KINDS.includes(kind)) {
+    return { status: 400, error: 'bad_kind', kinds: CAPTAIN_FEED_KINDS };
+  }
+  const title = cleanText(body.title, 200);
+  const postBody = cleanLongText(body.body, 5000);
+  const photoMeta = cleanText(body.photo_meta, 500);
+  if (!title || !postBody || photoMeta === null) {
+    return { status: 400, error: 'title_and_body_required' };
+  }
+  const out = insertFeedPost({ authorRole: 'captain', authorId: d.id,
+    authorName: d.name || '', kind, title, postBody, photoMeta });
+  if (out.error) return out;
+  return { status: 201, post: feedPostView(out.post, auth, null) };
+}
+route('POST', '/api/v1/captain/feed/posts', captainFeedPost);
+route('GET', '/api/v1/captain/feed/posts', (req, params, body, auth) => {
+  const d = driverFromAuth(auth);
+  if (!d) return { status: 403, error: 'driver_token_required' };
+  const liked = likedPostIds(auth);
+  return { posts: all(`SELECT * FROM feed_posts
+    WHERE author_role='captain' AND author_id=? ORDER BY created_at DESC LIMIT 100`, d.id)
+    .map((post) => feedPostView(post, auth, liked)) };
 });
 route('POST', '/api/v1/feed/posts', (req, params, body, auth) => {
+  // A captain token on the shared endpoint publishes lost&found under the
+  // captain rules above; everybody else must be admin (unchanged).
+  if (auth && auth.role === 'driver') return captainFeedPost(req, params, body, auth);
   if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
   const title = cleanText(body.title, 200);
   const postBody = cleanLongText(body.body, 5000);
@@ -3347,35 +3504,38 @@ route('POST', '/api/v1/feed/posts', (req, params, body, auth) => {
   if (!title || !postBody || photoMeta === null) {
     return { status: 400, error: 'title_and_body_required' };
   }
-  if (!['news', 'found_item', 'lost_item', 'announcement'].includes(kind)) {
+  if (!FEED_KINDS.includes(kind)) {
     return { status: 400, error: 'bad_kind' };
   }
-  if (row('SELECT id FROM feed_posts WHERE kind=? AND title=? AND body=?', kind, title, postBody)) {
-    return { status: 409, error: 'duplicate_post' };
-  }
-  const id = randomUUID();
-  run('INSERT INTO feed_posts (id, kind, title, body, photo_meta) VALUES (?,?,?,?,?)',
-    id, kind, title, postBody, photoMeta);
-  return { status: 201, post: row('SELECT * FROM feed_posts WHERE id=?', id) };
+  const out = insertFeedPost({ authorRole: 'admin', authorId: null,
+    authorName: '', kind, title, postBody, photoMeta });
+  if (out.error) return out;
+  return { status: 201, post: feedPostView(out.post, auth, null) };
 });
 route('POST', '/api/v1/feed/posts/:id/like', (req, params, body, auth) => {
   const post = row('SELECT * FROM feed_posts WHERE id=?', params.id);
   if (!post) return { status: 404, error: 'post_not_found' };
-  // The liker is the authenticated account, never a body claim (one person
-  // cannot inflate/deflate likes by inventing liker ids).
+  // Same rules for rider and captain: the liker is the authenticated
+  // account, never a body claim (one person cannot inflate/deflate likes
+  // by inventing liker ids). The body fallback exists only for the
+  // permissive-pilot mode without tokens, exactly as before.
   const liker = auth && (auth.role === 'rider' || auth.role === 'driver')
     ? auth.subjectId
     : typeof body.liker_id === 'string' && body.liker_id.length <= 80
       ? body.liker_id : 'anonymous';
+  const likerRole = auth && auth.role === 'driver' ? 'captain'
+    : auth && auth.role === 'rider' ? 'rider' : 'anonymous';
   const existing = row('SELECT * FROM feed_likes WHERE post_id=? AND liker_id=?', post.id, liker);
   if (existing) {
     run('DELETE FROM feed_likes WHERE post_id=? AND liker_id=?', post.id, liker);
-    run('UPDATE feed_posts SET likes_count = likes_count - 1 WHERE id=?', post.id);
-    return { liked: false, likes_count: row('SELECT likes_count FROM feed_posts WHERE id=?', post.id).likes_count };
+    run('UPDATE feed_posts SET likes_count = MAX(0, likes_count - 1) WHERE id=?', post.id);
+    return { liked: false, liked_by_me: false, liker_role: likerRole, post_id: post.id,
+      likes_count: row('SELECT likes_count FROM feed_posts WHERE id=?', post.id).likes_count };
   }
   run('INSERT INTO feed_likes (post_id, liker_id) VALUES (?,?)', post.id, liker);
   run('UPDATE feed_posts SET likes_count = likes_count + 1 WHERE id=?', post.id);
-  return { liked: true, likes_count: row('SELECT likes_count FROM feed_posts WHERE id=?', post.id).likes_count };
+  return { liked: true, liked_by_me: true, liker_role: likerRole, post_id: post.id,
+    likes_count: row('SELECT likes_count FROM feed_posts WHERE id=?', post.id).likes_count };
 });
 
 // Push tokens + notifications log.
@@ -3640,6 +3800,12 @@ function deleteDriverAccount(d) {
   run('DELETE FROM vehicle_change_requests WHERE driver_id=?', d.id);
   run('DELETE FROM places WHERE owner_id=? AND COALESCE(is_public,0)=0', d.id);
   run('DELETE FROM feed_likes WHERE liker_id=?', d.id);
+  // His complaints stay for the admin record, anonymized; his lost&found
+  // posts stay up anonymized (the item may still be claimed via admin).
+  run(`UPDATE complaints SET driver_id=NULL, source_id=NULL, source_name='',
+       source_phone='', rider_phone='' WHERE source_role='captain' AND driver_id=?`, d.id);
+  run(`UPDATE feed_posts SET author_id=NULL, author_name=''
+       WHERE author_role='captain' AND author_id=?`, d.id);
   run("DELETE FROM push_tokens WHERE subject_role='driver' AND subject_id=?", d.id);
   run("DELETE FROM notifications_log WHERE subject_role='driver' AND subject_id=?", d.id);
   run("DELETE FROM auth_tokens WHERE role='driver' AND subject_id=?", d.id);
@@ -3663,7 +3829,8 @@ function deleteRiderAccount(r) {
   const anonymized = row('SELECT COUNT(*) AS c FROM trips WHERE rider_id=?', r.id).c;
   run('UPDATE trips SET rider_id=NULL WHERE rider_id=?', r.id);
   run("UPDATE trip_messages SET sender_id='deleted' WHERE sender_role='rider' AND sender_id=?", r.id);
-  run("UPDATE complaints SET rider_id=NULL, rider_phone='' WHERE rider_id=?", r.id);
+  run(`UPDATE complaints SET rider_id=NULL, rider_phone='', source_id=NULL,
+       source_name='', source_phone='' WHERE rider_id=?`, r.id);
   run("UPDATE trip_ratings SET rider_id='deleted', comment='' WHERE rider_id=?", r.id);
   run('DELETE FROM places WHERE owner_id=? AND COALESCE(is_public,0)=0', r.id);
   run('DELETE FROM feed_likes WHERE liker_id=?', r.id);

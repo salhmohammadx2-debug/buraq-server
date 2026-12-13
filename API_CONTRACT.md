@@ -693,21 +693,67 @@ and never changes prices. Manual admin edit above is the update path.
 
 ## Complaints (private) & feed (likes only — NO comments)
 
-### `POST /api/v1/complaints`
+Two senders, one admin inbox. Every complaint carries
+`source_role: "rider" | "captain"`, `source_id`, `source_name`,
+`source_phone` (alias `phone`); captain rows also carry `driver_id` /
+`captain_id` and optional `trip_id`. Complaints go to the admin ONLY and
+are NEVER published on the feed. Admin sockets get a WS
+`{ type: "complaint.created", source_role, complaint }` event; new feed
+posts emit `{ type: "feed.post_created", author_role, post }`.
+
+### `POST /api/v1/complaints` — rider complaint
 Body: `{ rider_id?, rider_phone, type: "lost_item" | "driver_behavior" | "app_problem" | "other", description }`
-→ `201 { complaint, confirmation_number: "BRQ-######", note }`.
-Complaints go to the admin ONLY and are NEVER published on the feed.
+→ `201 { complaint, confirmation_number: "BRQ-######", note }`
+(`complaint.source_role: "rider"`). A **captain token** on this endpoint is
+treated as a captain complaint (below), never as a rider one.
 
-### `GET /api/v1/complaints` — admin only → `{ complaints: [] }`
+### `POST /api/v1/captain/complaints` — captain token only
+Body: `{ type: "lost_item" | "rider_behavior" | "app_problem" | "other", description, trip_id? }`
+→ `201 { complaint, confirmation_number: "BRQ-######", note }` with
+`complaint.source_role: "captain"`. The captain's name/phone come from his
+account (body identity fields are ignored). Any captain status may complain
+(pending/rejected/suspended included). `trip_id`, when sent, must be a trip
+he drove (`404 trip_not_found` / `403 not_your_trip`). Rider/admin token →
+`403 driver_token_required`; bad type → `400 bad_type` (+ `types` list).
 
-### `GET /api/v1/feed/posts` → `{ posts: [Post] }`
-`Post = { id, kind: "found_item" | "news", title, body, photo_meta, likes_count }`
+### `GET /api/v1/captain/complaints` — captain token only
+→ `{ complaints: [] }` — only his own, newest first.
 
-### `POST /api/v1/feed/posts` — admin only
-Body: `{ kind?, title, body, photo_meta? }` → `201 { post }`
+### `GET /api/v1/complaints?source_role=rider|captain&limit=N` — admin only
+→ `{ complaints: [] }` (both sources, newest first, default limit 100,
+max 500; bad `source_role` → `400 bad_source_role`).
 
-### `POST /api/v1/feed/posts/:id/like`
-Body: `{ liker_id }` → `{ liked: true|false, likes_count }` (toggle).
+### `GET /api/v1/feed/posts` → `{ posts: [Post] }` (public)
+`Post = { id, author_role: "admin" | "captain", author_name, kind:
+"found_item" | "lost_item" | "news" | "announcement", title, body,
+photo_meta, likes_count, liked_by_me, created_at }`.
+`liked_by_me` follows the caller's rider/captain token (`false` anonymous).
+The public shape never carries `author_id` or any phone number; with an
+admin token each post also carries `author_id` + `captain_id`.
+
+### `POST /api/v1/feed/posts` — admin (any kind) or captain (lost&found)
+Admin body: `{ kind?, title, body, photo_meta? }` → `201 { post }`
+(`author_role: "admin"`). A captain token here follows the captain rules
+below. Rider token → `403 admin_only`.
+
+### `POST /api/v1/captain/feed/posts` — captain token, APPROVED captains only
+Lost&found publish: `found_item` = a passenger forgot it in his vehicle,
+`lost_item` = the captain lost something. `news`/`announcement` stay
+admin-only (`400 bad_kind` + `kinds` list).
+Body: `{ kind?: "found_item" | "lost_item" (default "found_item"), title, body, photo_meta? }`
+→ `201 { post }` with `post.author_role: "captain"`, `author_name` = his
+name, `author_id` = his id (own response only). Pending/rejected/suspended
+→ `403 account_pending` / `account_held` / `account_rejected` /
+`driver_suspended`. Exact duplicate (kind+title+body) → `409 duplicate_post`.
+
+### `GET /api/v1/captain/feed/posts` — captain token only
+→ `{ posts: [] }` — only his own posts, newest first.
+
+### `POST /api/v1/feed/posts/:id/like` — rider OR captain token, same rules
+Toggle like; the liker is the authenticated account (a body `liker_id` is
+ignored). → `{ liked: true|false, liked_by_me, liker_role: "rider" |
+"captain", post_id, likes_count }`. Unknown post → `404 post_not_found`.
+No comments anywhere — likes only.
 
 ## Push tokens & notification log (FCM scaffold, env-configured)
 
