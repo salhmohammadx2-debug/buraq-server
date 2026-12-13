@@ -57,7 +57,7 @@ function haversineKm(aLat, aLng, bLat, bLng) {
 function publicDriver(d) {
   if (!d) return null;
   // Rider-facing view: phone and documents NEVER leave the server toward riders.
-  const { phone, documents_meta, is_demo, reject_reason, ...rest } = d;
+  const { phone, documents_meta, is_demo, reject_reason, status_reason, held, ...rest } = d;
   return { ...rest, verified: d.verified ? 1 : 0, online: d.online ? 1 : 0 };
 }
 function selfDriver(d) {
@@ -390,13 +390,16 @@ function registerDriver(req, params, body) {
     const newTier = existing.tier === 'verified' || tier === 'verified' ? 'verified' : 'unverified';
     const reapplying = existing.status === 'rejected';
     run(`UPDATE drivers SET name=?, tier=?, documents_meta=?, vehicle_model=?, plate=?, region_id=?,
-           status=?, reject_reason=?, online=CASE WHEN ? THEN 0 ELSE online END, updated_at=? WHERE id=?`,
+           status=?, reject_reason=?, held=CASE WHEN ? THEN 0 ELSE held END,
+           status_reason=CASE WHEN ? THEN '' ELSE status_reason END,
+           online=CASE WHEN ? THEN 0 ELSE online END, updated_at=? WHERE id=?`,
       name, newTier,
       JSON.stringify({ ...JSON.parse(existing.documents_meta || '{}'), ...documents }),
       body.vehicle_model ?? existing.vehicle_model, body.plate ?? existing.plate,
       body.region_id || existing.region_id,
       reapplying ? 'pending' : existing.status,
       reapplying ? '' : (existing.reject_reason || ''),
+      reapplying ? 1 : 0, reapplying ? 1 : 0,
       reapplying ? 1 : 0, nowIso(), existing.id);
     const driver = row('SELECT * FROM drivers WHERE id=?', existing.id);
     return { status: 200, driver: selfDriver(driver), token: issueToken('driver', driver.id),
@@ -427,9 +430,9 @@ function updateDriverPresence(params, body, auth) {
   const wantOnline = body.online === undefined ? d.online === 1 : !!body.online;
   const hasCoordsEarly = body.lat !== undefined && body.lng !== undefined && body.lat !== null && body.lng !== null;
   if (d.status !== 'approved' && (wantOnline || hasCoordsEarly)) {
-    const error = d.status === 'pending' ? 'account_pending'
+    const error = d.status === 'pending' ? (d.held ? 'account_held' : 'account_pending')
       : d.status === 'rejected' ? 'account_rejected' : 'driver_suspended';
-    return { status: 403, error, driver: selfDriver(d) };
+    return { status: 403, error, reason: d.status_reason || d.reject_reason || '', driver: selfDriver(d) };
   }
   const hasCoords = body.lat !== undefined && body.lng !== undefined && body.lat !== null && body.lng !== null;
   if (hasCoords && !validCoords(body.lat, body.lng)) return { status: 400, error: 'invalid_coordinates' };
@@ -474,6 +477,7 @@ function driverMeStatus(req, params, body, auth) {
   const d = driverFromAuth(auth);
   if (!d) return { status: 403, error: 'driver_token_required' };
   return { driver: selfDriver(d), status: d.status, reject_reason: d.reject_reason || '',
+    status_reason: d.status_reason || '', held: d.held ? 1 : 0,
     vehicle_change: vehicleChangeView(pendingVehicleChange(d.id) || latestVehicleChange(d.id)) };
 }
 route('GET', '/api/v1/drivers/me/status', driverMeStatus);
@@ -482,9 +486,9 @@ route('GET', '/drivers/me/status', driverMeStatus);
 function requestVehicleChange(req, params, body, auth) {
   const d = driverFromAuth(auth);
   if (!d) return { status: 403, error: 'driver_token_required' };
-  if (d.status === 'pending') return { status: 403, error: 'account_pending', driver: selfDriver(d) };
-  if (d.status === 'rejected') return { status: 403, error: 'account_rejected', driver: selfDriver(d) };
-  if (d.status === 'suspended') return { status: 403, error: 'driver_suspended', driver: selfDriver(d) };
+  if (d.status === 'pending') return { status: 403, error: d.held ? 'account_held' : 'account_pending', reason: d.status_reason || '', driver: selfDriver(d) };
+  if (d.status === 'rejected') return { status: 403, error: 'account_rejected', reason: d.reject_reason || '', driver: selfDriver(d) };
+  if (d.status === 'suspended') return { status: 403, error: 'driver_suspended', reason: d.status_reason || '', driver: selfDriver(d) };
   const toType = body.vehicle_type || body.to_vehicle_type_key || body.vehicle_type_key;
   const tier = body.tier === undefined ? 'unverified' : body.tier;
   if (!toType) return { status: 400, error: 'vehicle_type_required' };
@@ -567,7 +571,10 @@ route('POST', '/api/v1/auth/register', (req, params, body) => {
   }
   const otp = requestOtp(body.phone);
   const token = issueToken('rider', rider.id);
-  return { status: 201, rider, token, otp_required: !otp.error, otp_available: !otp.error,
+  // A suspended/held rider re-registering keeps his status (no bypass):
+  // the client can show the honest reason from these fields.
+  return { status: 201, rider, token, account_status: rider.status || 'active',
+    status_reason: rider.status_reason || '', otp_required: !otp.error, otp_available: !otp.error,
     otp_stub: otp.stub, otp_error: otp.error || undefined,
     note: otp.error
       ? 'Phone verification unavailable: no SMS provider connected and dev OTP is off. Account created, phone NOT verified.'
@@ -584,11 +591,33 @@ route('POST', '/api/v1/auth/otp/verify', (req, params, body) => {
   const v = verifyOtp(body.phone, body.code);
   if (!v.ok) return { status: 400, error: v.reason, ...v };
   const rider = row('SELECT * FROM riders WHERE phone=?', body.phone);
-  return { verified: true, rider, token: rider ? issueToken('rider', rider.id) : undefined, dev_stub: v.dev_stub };
+  return { verified: true, rider, token: rider ? issueToken('rider', rider.id) : undefined,
+    account_status: rider ? (rider.status || 'active') : undefined,
+    status_reason: rider ? (rider.status_reason || '') : undefined, dev_stub: v.dev_stub };
 });
+
+// Rider account control gate: a suspended (إيقاف) or held/pending (تعليق)
+// rider cannot order — honest 403 with the admin's reason, never a fake
+// "server down". Returns {riderId} or an error result object.
+function riderOrderGate(body, auth) {
+  const riderId = (auth && auth.role === 'rider') ? auth.subjectId
+    : (body.rider_id && body.rider_id !== 'anonymous' ? body.rider_id : null);
+  if (!riderId) return { riderId: null };
+  const rider = row('SELECT * FROM riders WHERE id=?', riderId);
+  if (!rider) return { status: 404, error: 'rider_not_found' };
+  if (rider.status === 'suspended') {
+    return { status: 403, error: 'rider_suspended', reason: rider.status_reason || '' };
+  }
+  if (rider.status === 'pending') {
+    return { status: 403, error: 'account_pending', reason: rider.status_reason || '' };
+  }
+  return { riderId };
+}
 
 // Trips
 route('POST', '/api/v1/trips', (req, params, body, auth) => {
+  const gate = riderOrderGate(body, auth);
+  if (gate.error) return gate;
   const regionId = resolveRegionForPoint(body.region_id || qusRegionId(),
     body.from_lat, body.from_lng);
   const kind = body.kind || 'ride';
@@ -601,7 +630,7 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
   run(`INSERT INTO trips (id, kind, rider_id, region_id, vehicle_type_key, status, from_name, from_lat, from_lng,
       to_name, to_lat, to_lng, distance_km, fare, weight_kg, cargo_description, voice_request)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    id, kind, body.rider_id || auth.subjectId, regionId, body.vehicle_type_key, 'requested',
+    id, kind, gate.riderId, regionId, body.vehicle_type_key, 'requested',
     body.from_name || '', body.from_lat, body.from_lng, body.to_name || '', body.to_lat ?? null, body.to_lng ?? null,
     distanceKm, fare, body.weight_kg ?? null, body.cargo_description || '', body.voice_request ? 1 : 0);
   let trip = getTrip(id);
@@ -649,7 +678,11 @@ route('POST', '/api/v1/trips/:id/offer/respond', (req, params, body, auth) => {
   if (!driver || driver.is_demo || driver.status !== 'approved') {
     run("UPDATE trips SET offer_status='driver_unavailable', updated_at=? WHERE id=?", nowIso(), trip.id);
     const next = offerNextDriver(getTrip(trip.id));
-    return { status: 409, error: 'driver_suspended', trip: publicTrip(getTrip(trip.id)), next_offer: next };
+    const error = !driver ? 'driver_not_found'
+      : driver.status === 'pending' ? (driver.held ? 'account_held' : 'account_pending')
+      : driver.status === 'rejected' ? 'account_rejected' : 'driver_suspended';
+    return { status: 409, error, reason: driver ? (driver.status_reason || driver.reject_reason || '') : '',
+      trip: publicTrip(getTrip(trip.id)), next_offer: next };
   }
   if (body.decision === 'accept') {
     run(`UPDATE trips SET status='accepted', offer_status='accepted', driver_id=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
@@ -763,10 +796,12 @@ route('GET', '/api/v1/shared/vehicles', (req) => {
   return { region_id: regionId, vehicles: out };
 });
 route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
+  const gate = riderOrderGate(body, auth);
+  if (gate.error) return gate;
   const regionId = body.region_id || qusRegionId();
   const id = randomUUID();
   run(`INSERT INTO trips (id, kind, rider_id, region_id, vehicle_type_key, status, from_name, from_lat, from_lng, driver_id)
-      VALUES (?,?,?,?,?,?,?,?,?,?)`, id, 'shared', body.rider_id || auth.subjectId, regionId,
+      VALUES (?,?,?,?,?,?,?,?,?,?)`, id, 'shared', gate.riderId, regionId,
     body.vehicle_type_key || 'microbus', 'requested', body.from_name || '', body.from_lat, body.from_lng, body.driver_id || null);
   return { status: 201, trip: publicTrip(getTrip(id)) };
 });
@@ -986,40 +1021,134 @@ function adminListDrivers(req, params, body, auth) {
 }
 route('GET', '/api/v1/admin/drivers', adminListDrivers);
 route('GET', '/admin/drivers', adminListDrivers);
+// Full account control (Saleh's order): every captain AND rider account can
+// be activated (تشغيل), suspended (إيقاف), held pending (تعليق), or deleted
+// (حذف) by the admin, per person, with an optional reason. Owner/admin
+// accounts are untouchable through these endpoints.
+function isProtectedAccount(id) {
+  if (!id || id === 'admin' || id === 'owner') return true;
+  return !!row("SELECT token FROM auth_tokens WHERE role='admin' AND subject_id=? LIMIT 1", id);
+}
+function adminReason(body) {
+  return typeof body?.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
+}
+// A pending offer to a driver who just lost the right to work passes to the
+// next driver in the sequential dispatch.
+function passPendingOffers(driverId, offerStatus) {
+  const pending = all("SELECT * FROM trips WHERE status='offered' AND current_offer_driver_id=?", driverId);
+  for (const t of pending) {
+    run('UPDATE trips SET offer_status=?, updated_at=? WHERE id=?', offerStatus, nowIso(), t.id);
+    offerNextDriver(getTrip(t.id));
+  }
+  return pending.length;
+}
+// Delete a captain account + his tokens. Trip history is PRESERVED but
+// anonymized: driver references are nulled, his id is scrubbed from offer
+// lists, chat sender ids become 'deleted'. An active assigned trip ends
+// honestly as no_driver (the rider is told, never left hanging on a ghost).
+function deleteDriverAccount(d) {
+  const offered = all("SELECT id, offered_driver_ids FROM trips WHERE offered_driver_ids LIKE ?", `%"${d.id}"%`);
+  for (const t of offered) {
+    let ids = [];
+    try { ids = JSON.parse(t.offered_driver_ids || '[]'); } catch { ids = []; }
+    run('UPDATE trips SET offered_driver_ids=? WHERE id=?',
+      JSON.stringify(ids.filter((x) => x !== d.id)), t.id);
+  }
+  passPendingOffers(d.id, 'driver_deleted');
+  const active = all(`SELECT * FROM trips WHERE driver_id=?
+    AND status IN ('accepted','en_route','arrived','boarded')`, d.id);
+  for (const t of active) {
+    run(`UPDATE trips SET status='no_driver', offer_status='driver_deleted',
+           driver_id=NULL, current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`,
+      nowIso(), t.id);
+    const updated = getTrip(t.id);
+    broadcastTrip(updated);
+    notifyTripEvent(updated, 'السواق ما بقاش متاح', 'حساب السواق اتحذف من الإدارة. اطلب مشوارك تاني وهنوصّلك بأقرب سواق.');
+  }
+  const anonymized = row('SELECT COUNT(*) AS c FROM trips WHERE driver_id=? OR current_offer_driver_id=?', d.id, d.id).c;
+  run('UPDATE trips SET driver_id=NULL WHERE driver_id=?', d.id);
+  run('UPDATE trips SET current_offer_driver_id=NULL WHERE current_offer_driver_id=?', d.id);
+  run("UPDATE trip_messages SET sender_id='deleted' WHERE sender_role='driver' AND sender_id=?", d.id);
+  run('DELETE FROM vehicle_change_requests WHERE driver_id=?', d.id);
+  run('DELETE FROM places WHERE owner_id=? AND COALESCE(is_public,0)=0', d.id);
+  run('DELETE FROM feed_likes WHERE liker_id=?', d.id);
+  run("DELETE FROM push_tokens WHERE subject_role='driver' AND subject_id=?", d.id);
+  run("DELETE FROM notifications_log WHERE subject_role='driver' AND subject_id=?", d.id);
+  run("DELETE FROM auth_tokens WHERE role='driver' AND subject_id=?", d.id);
+  run('DELETE FROM drivers WHERE id=?', d.id);
+  emitToAdmins({ type: 'driver.deleted', driver_id: d.id });
+  return { deleted: true, id: d.id, anonymized_trips: anonymized };
+}
+// Delete a rider account + his tokens, same anonymized-history rule. An
+// active trip of his is cancelled by the admin (honest, broadcast).
+function deleteRiderAccount(r) {
+  const active = all(`SELECT * FROM trips WHERE rider_id=?
+    AND status IN ('requested','offered','accepted','en_route','arrived','boarded')`, r.id);
+  for (const t of active) {
+    run(`UPDATE trips SET status='cancelled', cancelled_by='admin',
+           current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`, nowIso(), t.id);
+    broadcastTrip(getTrip(t.id));
+  }
+  const anonymized = row('SELECT COUNT(*) AS c FROM trips WHERE rider_id=?', r.id).c;
+  run('UPDATE trips SET rider_id=NULL WHERE rider_id=?', r.id);
+  run("UPDATE trip_messages SET sender_id='deleted' WHERE sender_role='rider' AND sender_id=?", r.id);
+  run("UPDATE complaints SET rider_id=NULL, rider_phone='' WHERE rider_id=?", r.id);
+  run('DELETE FROM places WHERE owner_id=? AND COALESCE(is_public,0)=0', r.id);
+  run('DELETE FROM feed_likes WHERE liker_id=?', r.id);
+  run("DELETE FROM push_tokens WHERE subject_role='rider' AND subject_id=?", r.id);
+  run("DELETE FROM notifications_log WHERE subject_role='rider' AND subject_id=?", r.id);
+  run("DELETE FROM auth_tokens WHERE role='rider' AND subject_id=?", r.id);
+  run('DELETE FROM riders WHERE id=?', r.id);
+  emitToAdmins({ type: 'rider.deleted', rider_id: r.id });
+  return { deleted: true, id: r.id, anonymized_trips: anonymized };
+}
+
 function adminDriverAction(action) {
   return (req, params, body, auth) => {
     if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+    if (isProtectedAccount(params.id)) return { status: 403, error: 'protected_account' };
     const d = row('SELECT * FROM drivers WHERE id=? AND is_demo=0', params.id);
     if (!d) return { status: 404, error: 'driver_not_found' };
+    const reason = adminReason(body);
     if (action === 'verify') {
       const verified = body.verified === false ? 0 : 1;
       run('UPDATE drivers SET verified=?, tier=?, updated_at=? WHERE id=?',
         verified, verified ? 'verified' : d.tier, nowIso(), d.id);
     } else if (action === 'suspend') {
-      run("UPDATE drivers SET status='suspended', online=0, updated_at=? WHERE id=?", nowIso(), d.id);
-      // A pending offer to a just-suspended driver passes to the next driver.
-      const pending = all("SELECT * FROM trips WHERE status='offered' AND current_offer_driver_id=?", d.id);
-      for (const t of pending) {
-        run("UPDATE trips SET offer_status='driver_suspended', updated_at=? WHERE id=?", nowIso(), t.id);
-        offerNextDriver(getTrip(t.id));
-      }
+      if (d.status === 'suspended') return { status: 409, error: 'already_suspended', driver: adminDriver(d) };
+      run("UPDATE drivers SET status='suspended', held=0, status_reason=?, online=0, updated_at=? WHERE id=?",
+        reason, nowIso(), d.id);
+      passPendingOffers(d.id, 'driver_suspended');
+      emitToAdmins({ type: 'driver.suspended', driver_id: d.id });
+    } else if (action === 'pending') {
+      // تعليق: back to pending review. held=1 marks it as an admin hold on
+      // an existing captain, not a fresh application.
+      if (d.status === 'pending' && d.held) return { status: 409, error: 'already_pending', driver: adminDriver(d) };
+      if (d.status === 'pending') return { status: 409, error: 'already_pending', driver: adminDriver(d) };
+      run("UPDATE drivers SET status='pending', held=1, status_reason=?, online=0, updated_at=? WHERE id=?",
+        reason, nowIso(), d.id);
+      passPendingOffers(d.id, 'driver_held');
+      emitToAdmins({ type: 'driver.held', driver_id: d.id });
     } else if (action === 'approve') {
       if (d.status !== 'pending') return { status: 409, error: 'not_pending', driver: adminDriver(d) };
-      run("UPDATE drivers SET status='approved', reject_reason='', updated_at=? WHERE id=?", nowIso(), d.id);
+      run("UPDATE drivers SET status='approved', held=0, status_reason='', reject_reason='', updated_at=? WHERE id=?", nowIso(), d.id);
       emitToAdmins({ type: 'driver.approved', driver_id: d.id });
     } else if (action === 'reject') {
       if (d.status !== 'pending') return { status: 409, error: 'not_pending', driver: adminDriver(d) };
-      const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
-      run("UPDATE drivers SET status='rejected', reject_reason=?, online=0, updated_at=? WHERE id=?",
+      run("UPDATE drivers SET status='rejected', held=0, reject_reason=?, online=0, updated_at=? WHERE id=?",
         reason, nowIso(), d.id);
       emitToAdmins({ type: 'driver.rejected', driver_id: d.id });
     } else if (action === 'activate') {
-      run("UPDATE drivers SET status='approved', reject_reason='', updated_at=? WHERE id=?", nowIso(), d.id);
+      if (d.status === 'approved') return { status: 409, error: 'already_active', driver: adminDriver(d) };
+      run("UPDATE drivers SET status='approved', held=0, status_reason='', reject_reason='', updated_at=? WHERE id=?", nowIso(), d.id);
+      emitToAdmins({ type: 'driver.activated', driver_id: d.id });
+    } else if (action === 'delete') {
+      return deleteDriverAccount(d);
     }
     return { driver: adminDriver(row('SELECT * FROM drivers WHERE id=?', d.id)) };
   };
 }
-for (const action of ['verify', 'suspend', 'activate', 'approve', 'reject']) {
+for (const action of ['verify', 'suspend', 'pending', 'activate', 'approve', 'reject', 'delete']) {
   route('POST', `/api/v1/admin/drivers/:id/${action}`, adminDriverAction(action));
   route('POST', `/admin/drivers/:id/${action}`, adminDriverAction(action));
 }
@@ -1099,6 +1228,39 @@ function adminListRiders(req, params, body, auth) {
 }
 route('GET', '/api/v1/admin/riders', adminListRiders);
 route('GET', '/admin/riders', adminListRiders);
+function adminRiderView(r) {
+  if (!r) return null;
+  return { ...r, trips_count: row('SELECT COUNT(*) AS c FROM trips WHERE rider_id=?', r.id).c };
+}
+function adminRiderAction(action) {
+  return (req, params, body, auth) => {
+    if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+    if (isProtectedAccount(params.id)) return { status: 403, error: 'protected_account' };
+    const r = row('SELECT * FROM riders WHERE id=?', params.id);
+    if (!r) return { status: 404, error: 'rider_not_found' };
+    const reason = adminReason(body);
+    if (action === 'suspend') {
+      if (r.status === 'suspended') return { status: 409, error: 'already_suspended', rider: adminRiderView(r) };
+      run("UPDATE riders SET status='suspended', status_reason=?, updated_at=? WHERE id=?", reason, nowIso(), r.id);
+      emitToAdmins({ type: 'rider.suspended', rider_id: r.id });
+    } else if (action === 'pending') {
+      if (r.status === 'pending') return { status: 409, error: 'already_pending', rider: adminRiderView(r) };
+      run("UPDATE riders SET status='pending', status_reason=?, updated_at=? WHERE id=?", reason, nowIso(), r.id);
+      emitToAdmins({ type: 'rider.held', rider_id: r.id });
+    } else if (action === 'activate') {
+      if (r.status === 'active') return { status: 409, error: 'already_active', rider: adminRiderView(r) };
+      run("UPDATE riders SET status='active', status_reason='', updated_at=? WHERE id=?", nowIso(), r.id);
+      emitToAdmins({ type: 'rider.activated', rider_id: r.id });
+    } else if (action === 'delete') {
+      return deleteRiderAccount(r);
+    }
+    return { rider: adminRiderView(row('SELECT * FROM riders WHERE id=?', r.id)) };
+  };
+}
+for (const action of ['suspend', 'pending', 'activate', 'delete']) {
+  route('POST', `/api/v1/admin/riders/:id/${action}`, adminRiderAction(action));
+  route('POST', `/admin/riders/:id/${action}`, adminRiderAction(action));
+}
 route('GET', '/api/v1/admin/settings', (req, params, body, auth) => {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
   const rows = all('SELECT * FROM admin_settings');

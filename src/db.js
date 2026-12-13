@@ -64,6 +64,12 @@ CREATE TABLE IF NOT EXISTS drivers (
   -- grandfathered to 'approved' by the migration below.
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','suspended')),
   reject_reason TEXT NOT NULL DEFAULT '',
+  -- Admin account control: status_reason is the optional reason the admin
+  -- wrote for suspend/pending (shown to the captain, cleared on activate).
+  -- held=1 distinguishes an approved captain the admin put back to
+  -- 'pending' (تعليق) from a brand-new application awaiting first review.
+  status_reason TEXT NOT NULL DEFAULT '',
+  held INTEGER NOT NULL DEFAULT 0,
   -- JSON metadata about submitted documents (names/types only, no binaries).
   documents_meta TEXT NOT NULL DEFAULT '{}',
   location_updated_at TEXT,
@@ -94,7 +100,13 @@ CREATE TABLE IF NOT EXISTS riders (
   name TEXT NOT NULL,
   phone TEXT NOT NULL UNIQUE,
   phone_verified INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  -- Admin account control: only 'active' riders may order. 'suspended'
+  -- (إيقاف) and 'pending' (تعليق) block ordering with an honest error;
+  -- status_reason is the admin's optional reason, cleared on activate.
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','pending','suspended')),
+  status_reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS auth_tokens (
@@ -249,6 +261,13 @@ addColumnIfMissing('drivers', 'location_updated_at', 'TEXT');
 // SQLite forbids non-constant defaults in ADD COLUMN: add plain, then backfill.
 addColumnIfMissing('drivers', 'updated_at', 'TEXT');
 db.exec("UPDATE drivers SET updated_at = COALESCE(updated_at, created_at, datetime('now'))");
+addColumnIfMissing('drivers', 'status_reason', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('drivers', 'held', 'INTEGER NOT NULL DEFAULT 0');
+addColumnIfMissing('riders', 'status', "TEXT NOT NULL DEFAULT 'active'");
+addColumnIfMissing('riders', 'status_reason', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('riders', 'updated_at', 'TEXT');
+db.exec("UPDATE riders SET status = COALESCE(NULLIF(status,''), 'active'), status_reason = COALESCE(status_reason, ''), updated_at = COALESCE(updated_at, created_at, datetime('now'))");
+db.exec("UPDATE drivers SET status_reason = COALESCE(status_reason, ''), held = COALESCE(held, 0)");
 addColumnIfMissing('places', 'category', "TEXT DEFAULT ''");
 addColumnIfMissing('places', 'region_id', 'TEXT');
 addColumnIfMissing('places', 'is_public', 'INTEGER DEFAULT 0');
@@ -286,6 +305,8 @@ addColumnIfMissing('trips', 'offer_expires_at', 'TEXT');
         tier TEXT NOT NULL DEFAULT 'unverified' CHECK (tier IN ('verified','unverified')),
         status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','suspended')),
         reject_reason TEXT NOT NULL DEFAULT '',
+        status_reason TEXT NOT NULL DEFAULT '',
+        held INTEGER NOT NULL DEFAULT 0,
         documents_meta TEXT NOT NULL DEFAULT '{}',
         location_updated_at TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -311,8 +332,8 @@ addColumnIfMissing('trips', 'offer_expires_at', 'TEXT');
   }
 }
 db.exec("UPDATE drivers SET reject_reason = COALESCE(reject_reason, '')");
-// Pending/rejected captains are never online.
-db.exec("UPDATE drivers SET online=0 WHERE status IN ('pending','rejected')");
+// Pending/rejected/suspended captains are never online.
+db.exec("UPDATE drivers SET online=0 WHERE status IN ('pending','rejected','suspended')");
 
 // The trips.status CHECK constraint must allow 'no_driver'. SQLite cannot
 // alter a CHECK in place, so rebuild the table once when the old constraint

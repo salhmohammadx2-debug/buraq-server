@@ -323,10 +323,25 @@ All endpoints require an admin token.
 Grants the verified badge (`verified: 1`, tier `verified`). Body
 `{ verified: false }` removes the badge. → `{ driver }`
 ### `POST /api/v1/admin/drivers/:id/suspend` (alias `/admin/drivers/:id/suspend`)
-`status: "suspended"`, forced offline, cannot go online or receive offers;
-a pending offer passes to the next driver. → `{ driver }`
+Body `{ reason? }` (stored as `status_reason`, shown to the captain).
+`status: "suspended"`, forced offline, cannot go online
+(`403 driver_suspended` + `reason`) or receive offers; a pending offer
+passes to the next driver. Already suspended → `409 already_suspended`.
+→ `{ driver }`
+### `POST /api/v1/admin/drivers/:id/pending` (alias `/admin/drivers/:id/pending`)
+تعليق: body `{ reason? }`. Back to `status: "pending"` with `held: 1`
+(admin hold on an existing captain, distinct from a fresh application;
+appears in the applications queue marked held). Forced offline, cannot go
+online (`403 account_held` + `reason`) or receive offers; a pending offer
+passes on. Already pending → `409 already_pending`. → `{ driver }`
 ### `POST /api/v1/admin/drivers/:id/activate` (alias `/admin/drivers/:id/activate`)
-`status: "approved"` (stays offline until the captain goes online). → `{ driver }`
+`status: "approved"`, `held: 0`, reasons cleared (stays offline until the
+captain goes online). Already approved → `409 already_active`. → `{ driver }`
+### `POST /api/v1/admin/drivers/:id/delete` (alias `/admin/drivers/:id/delete`)
+Deletes the captain account + his auth/push tokens. Trip history is
+preserved anonymized (`driver_id`/`current_offer_driver_id` nulled, id
+scrubbed from `offered_driver_ids`, chat sender becomes `deleted`); an
+active assigned trip ends as `no_driver`. → `{ deleted: true, id, anonymized_trips }`
 ### `GET /api/v1/admin/applications` (alias `GET /admin/applications`)
 → `{ applications: [DriverAdmin pending], vehicle_changes: [...pending with
 driver_name/driver_phone/documents metadata], counts: {applications,
@@ -346,7 +361,23 @@ to the request; badge granted only for verified tier + `verified: true`
 Body `{ reason? }`. Captain keeps current vehicle; reason shown to him.
 → `{ vehicle_change, driver }`
 ### `GET /api/v1/admin/riders` (alias `GET /admin/riders`)
-→ `{ riders: [{ id, name, phone, phone_verified, created_at, trips_count }] }`
+→ `{ riders: [{ id, name, phone, phone_verified, status, status_reason, created_at, trips_count }] }`
+Rider `status` is `active` | `pending` (تعليق) | `suspended` (إيقاف);
+only `active` riders may order — trip/shared creation by a suspended rider
+→ `403 rider_suspended` + `reason`, by a held rider → `403 account_pending`
++ `reason`. Re-registering never bypasses the status (`account_status` +
+`status_reason` are returned by register/OTP-verify).
+### `POST /api/v1/admin/riders/:id/suspend|pending|activate|delete`
+(aliases `/admin/riders/:id/...`) Same account control as captains, per
+rider. `suspend`/`pending` take `{ reason? }`; `activate` restores
+`active` and clears the reason; same-state repeats → `409
+already_suspended|already_pending|already_active`. `delete` removes the
+rider + tokens, cancels his active trips (`cancelled_by: "admin"`), and
+preserves history anonymized (`rider_id` nulled). → `{ rider }` or
+`{ deleted: true, id, anonymized_trips }`.
+Owner/admin accounts are untouchable through all account-control
+endpoints: id `admin`/`owner` or any admin-token subject →
+`403 protected_account`.
 
 ### `GET /api/v1/admin/settings` → `{ settings: { key: value } }`
 ### `PUT /api/v1/admin/settings`

@@ -10,7 +10,7 @@
   "name": "buraq-server",
   "scripts": {
     "start": "node src/server.js",
-    "test": "node test/e2e.js && node test/migration.js && node test/supervisor.js && node test/auth-required.js && node test/applications.js && node test/regions-cascade.js && node test/availability-region.js",
+    "test": "node test/e2e.js && node test/migration.js && node test/supervisor.js && node test/auth-required.js && node test/applications.js && node test/regions-cascade.js && node test/availability-region.js && node test/account-control.js",
     "supervisor": "node src/supervisor.js"
   },
   "type": "module",
