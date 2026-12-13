@@ -331,7 +331,7 @@ route('POST', '/api/v1/trips/:id/set-destination', (req, params, body) => {
   const trip = getTrip(params.id);
   if (!trip) return { status: 404, error: 'trip_not_found' };
   run('UPDATE trips SET to_name=?, to_lat=?, to_lng=?, updated_at=? WHERE id=?',
-    body.to_name || '', body.to_lat ?? null, body.to_lng ?? null, trip.id);
+    body.to_name || '', body.to_lat ?? null, body.to_lng ?? null, nowIso(), trip.id);
   const t = getTrip(trip.id);
   broadcastTrip(t);
   return { trip: publicTrip(t) };
