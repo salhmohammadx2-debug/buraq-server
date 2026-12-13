@@ -439,6 +439,32 @@ async function main() {
     const statsNoAdmin = await j('GET', '/api/v1/admin/statistics', undefined, r1.h);
     check('statistics are admin-only', statsNoAdmin.status === 403);
 
+    // Coupon rides along scheduled bookings + captain-cancel re-dispatch.
+    const sched = await j('POST', '/api/v1/trips', tripBody('ride', 'tuk-tuk',
+      { coupon_code: 'FIVEOFF',
+        scheduled_at: new Date(Date.now() + 3600000).toISOString() }), r2.h);
+    check('scheduled trip holds coupon while waiting for its time',
+      sched.status === 201 && sched.data.trip.status === 'requested' &&
+      sched.data.trip.coupon.status === 'reserved' &&
+      sched.data.scheduled === true, JSON.stringify(sched.data).slice(0, 250));
+    const schedCancel = await j('POST',
+      `/api/v1/trips/${sched.data.trip.id}/cancel`, {}, r2.h);
+    check('cancelling a scheduled trip releases its coupon',
+      schedCancel.data.trip.coupon.status === 'released');
+    const ccTrip = await j('POST', '/api/v1/trips',
+      tripBody('ride', 'tuk-tuk', { coupon_code: 'FIVEOFF' }), r2.h);
+    const ccOffered = ccTrip.data.trip.current_offer_driver_id;
+    const ccCaptain = [tuk, tukA, tukB].find((c) => c.id === ccOffered);
+    await j('POST', `/api/v1/trips/${ccTrip.data.trip.id}/offer/respond`,
+      { driver_id: ccOffered, decision: 'accept' }, ccCaptain.h);
+    const cc = await j('POST', `/api/v1/trips/${ccTrip.data.trip.id}/captain-cancel`,
+      { driver_id: ccOffered, reason: 'عطل' }, ccCaptain.h);
+    check('captain-cancel re-dispatch keeps coupon reserved for next captain',
+      cc.data.trip.coupon.status === 'reserved' &&
+      cc.data.trip.current_offer_driver_id !== ccOffered,
+      JSON.stringify(cc.data.trip).slice(0, 250));
+    await j('POST', `/api/v1/trips/${ccTrip.data.trip.id}/cancel`, {}, r2.h);
+
     // ---- restart persistence ----
     child.kill('SIGKILL'); await sleep(300);
     child = await boot();

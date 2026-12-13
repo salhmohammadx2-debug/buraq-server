@@ -693,21 +693,67 @@ and never changes prices. Manual admin edit above is the update path.
 
 ## Complaints (private) & feed (likes only — NO comments)
 
-### `POST /api/v1/complaints`
+Two senders, one admin inbox. Every complaint carries
+`source_role: "rider" | "captain"`, `source_id`, `source_name`,
+`source_phone` (alias `phone`); captain rows also carry `driver_id` /
+`captain_id` and optional `trip_id`. Complaints go to the admin ONLY and
+are NEVER published on the feed. Admin sockets get a WS
+`{ type: "complaint.created", source_role, complaint }` event; new feed
+posts emit `{ type: "feed.post_created", author_role, post }`.
+
+### `POST /api/v1/complaints` — rider complaint
 Body: `{ rider_id?, rider_phone, type: "lost_item" | "driver_behavior" | "app_problem" | "other", description }`
-→ `201 { complaint, confirmation_number: "BRQ-######", note }`.
-Complaints go to the admin ONLY and are NEVER published on the feed.
+→ `201 { complaint, confirmation_number: "BRQ-######", note }`
+(`complaint.source_role: "rider"`). A **captain token** on this endpoint is
+treated as a captain complaint (below), never as a rider one.
 
-### `GET /api/v1/complaints` — admin only → `{ complaints: [] }`
+### `POST /api/v1/captain/complaints` — captain token only
+Body: `{ type: "lost_item" | "rider_behavior" | "app_problem" | "other", description, trip_id? }`
+→ `201 { complaint, confirmation_number: "BRQ-######", note }` with
+`complaint.source_role: "captain"`. The captain's name/phone come from his
+account (body identity fields are ignored). Any captain status may complain
+(pending/rejected/suspended included). `trip_id`, when sent, must be a trip
+he drove (`404 trip_not_found` / `403 not_your_trip`). Rider/admin token →
+`403 driver_token_required`; bad type → `400 bad_type` (+ `types` list).
 
-### `GET /api/v1/feed/posts` → `{ posts: [Post] }`
-`Post = { id, kind: "found_item" | "news", title, body, photo_meta, likes_count }`
+### `GET /api/v1/captain/complaints` — captain token only
+→ `{ complaints: [] }` — only his own, newest first.
 
-### `POST /api/v1/feed/posts` — admin only
-Body: `{ kind?, title, body, photo_meta? }` → `201 { post }`
+### `GET /api/v1/complaints?source_role=rider|captain&limit=N` — admin only
+→ `{ complaints: [] }` (both sources, newest first, default limit 100,
+max 500; bad `source_role` → `400 bad_source_role`).
 
-### `POST /api/v1/feed/posts/:id/like`
-Body: `{ liker_id }` → `{ liked: true|false, likes_count }` (toggle).
+### `GET /api/v1/feed/posts` → `{ posts: [Post] }` (public)
+`Post = { id, author_role: "admin" | "captain", author_name, kind:
+"found_item" | "lost_item" | "news" | "announcement", title, body,
+photo_meta, likes_count, liked_by_me, created_at }`.
+`liked_by_me` follows the caller's rider/captain token (`false` anonymous).
+The public shape never carries `author_id` or any phone number; with an
+admin token each post also carries `author_id` + `captain_id`.
+
+### `POST /api/v1/feed/posts` — admin (any kind) or captain (lost&found)
+Admin body: `{ kind?, title, body, photo_meta? }` → `201 { post }`
+(`author_role: "admin"`). A captain token here follows the captain rules
+below. Rider token → `403 admin_only`.
+
+### `POST /api/v1/captain/feed/posts` — captain token, APPROVED captains only
+Lost&found publish: `found_item` = a passenger forgot it in his vehicle,
+`lost_item` = the captain lost something. `news`/`announcement` stay
+admin-only (`400 bad_kind` + `kinds` list).
+Body: `{ kind?: "found_item" | "lost_item" (default "found_item"), title, body, photo_meta? }`
+→ `201 { post }` with `post.author_role: "captain"`, `author_name` = his
+name, `author_id` = his id (own response only). Pending/rejected/suspended
+→ `403 account_pending` / `account_held` / `account_rejected` /
+`driver_suspended`. Exact duplicate (kind+title+body) → `409 duplicate_post`.
+
+### `GET /api/v1/captain/feed/posts` — captain token only
+→ `{ posts: [] }` — only his own posts, newest first.
+
+### `POST /api/v1/feed/posts/:id/like` — rider OR captain token, same rules
+Toggle like; the liker is the authenticated account (a body `liker_id` is
+ignored). → `{ liked: true|false, liked_by_me, liker_role: "rider" |
+"captain", post_id, likes_count }`. Unknown post → `404 post_not_found`.
+No comments anywhere — likes only.
 
 ## Push tokens & notification log (FCM scaffold, env-configured)
 
@@ -1103,6 +1149,80 @@ There is no arbitrary command execution endpoint — only these fixed actions.
 Unexpected server crash → auto-restart with backoff (2s initial, doubling,
 max 5 rapid retries, then it stays down and `status` reports
 `running: false` with `last_exit`).
+
+## Suggestions (Saleh approved): captain-cancel, receipts, scheduled, weekly, SOS, rolling rating
+
+### 1. `POST /api/v1/trips/:id/captain-cancel` (alias `driver-cancel`) — captain token
+The ASSIGNED captain (`accepted`/`en_route`/`arrived`) cancels his acceptance
+with optional `{ reason }`. The rider's trip does **not** die: the cancel is
+recorded (`trip_captain_cancels`, `trip.captain_cancel_count`), the captain is
+excluded from this search cycle, the rider is notified instantly (WS
+`trip.captain_cancelled` + push), and the trip re-dispatches sequentially to
+the next captain (or ends honestly `no_driver`). →
+`{ trip, captain_cancel, cancelled_by:'driver', reason, redispatch, offer }`.
+Boarded → `409 trip_boarded`; not the assigned captain →
+`409 not_assigned_captain` (a merely-offered captain uses offer/respond reject).
+
+### 2. Chat delivered/read receipts
+Every message carries `delivered_at`, `read_at`, `receipt_by_role/id` and a
+derived `status: 'sent'|'delivered'|'read'` (+ `delivered`/`read` booleans).
+Fetching `GET /trips/:id/messages` (or joining the trip WS room, or already
+sitting in it when a message lands) marks the other side's messages
+**delivered** server-side. Explicit receipts:
+`POST /trips/:id/messages/delivered` and `POST /trips/:id/messages/read`
+(body `{ message_ids: [...] }`, or empty = all pending), plus single-message
+`POST /trips/:id/messages/:messageId/delivered|read`. Read implies delivered.
+WS equivalents: send `{type:'chat.delivered'|'chat.read', trip_id, message_ids}`.
+Receipts broadcast to the trip room as `{type:'chat.receipt', receipt, by_role,
+message_ids, messages}`. The sender receipting his own message →
+`409 cannot_receipt_own_message`.
+
+### 4. Scheduled trips — `POST /api/v1/trips/scheduled` (or `scheduled_at` on `POST /trips`)
+Same body as trip creation plus `scheduled_at` (aliases `scheduled_for`,
+`pickup_at`, `dispatch_at`): future only (`400 scheduled_at_in_past`), at most
+30 days ahead (`400 scheduled_at_too_far`). The trip is stored `requested`
+with `is_scheduled:true`, `scheduled_status:'scheduled'`, `dispatch_at`, and
+is **never offered before its time**; the sweeper dispatches it automatically
+when the time comes (persisted, restart-safe), WS `trip.scheduled_dispatched`
++ rider push. `GET /api/v1/trips/scheduled` lists my upcoming bookings
+(admin: all); `GET /trips?status=scheduled` works too.
+`POST /trips/:id/reschedule { scheduled_at }` moves a still-scheduled booking
+(rider only, before dispatch). Cancel works as usual.
+
+### 6. Weekly earnings report + subscription reminder data — captain token
+`GET /api/v1/drivers/me/weekly-report` (aliases `drivers/me/earnings/weekly`,
+`/drivers/me/weekly-report`) → `{ weekly_report, earnings, rating_summary,
+subscription, trips_count }`. `weekly_report` = last 7 calendar days (UTC):
+`days[]` day-by-day `{date, trips, total_egp}`, `trips`, `total_egp`,
+`avg_per_trip_egp`, `avg_per_day_egp`, `by_kind[]`, `best_day`,
+`previous_week`, `change_egp`, `change_percent`, `captain_cancels`.
+`subscription` (also in `drivers/me/status`, `auth/me`, `drivers/me/earnings`,
+and the captain's own `driver` view — never rider-facing):
+`{ status:'none'|'active'|'expiring_soon'|'expired', expires_at, started_at,
+amount_egp, days_left, reminder:{ needed, level, message_ar } }`
+(`expiring_soon` = ≤3 days left; `none` = admin has not set one yet).
+Admin: `POST /api/v1/admin/drivers/:id/subscription` with `{ days }`
+(extends from max(now, current expiry)) or `{ expires_at }`, optional
+`amount_egp` (stored only when the admin enters it — never invented);
+`GET /api/v1/admin/subscription-reminders` lists captains needing a reminder.
+
+### 7. SOS — `POST /api/v1/sos` (alias `/sos`) — rider or captain token
+Body `{ lat, lng, trip_id?, message? }`. Location falls back to the captain's
+last GPS / the trip pickup; none available → `400 sos_location_required`
+(never invented). The alert is stored (`sos_alerts`, status `active`) and
+pushed to **every connected admin socket instantly**
+(`{type:'sos.alert', sos}` incl. `subject_phone` for call-back, admin-only)
+plus an admin push log entry. Repeat presses within 60s update the same
+active alert (`200, deduped:true`). `GET /api/v1/sos/mine` = my alerts.
+Admin: `GET /api/v1/admin/sos?status=active|acknowledged|resolved`,
+`POST /api/v1/admin/sos/:id/ack`, `POST /api/v1/admin/sos/:id/resolve`.
+
+### 8. Rolling rating (recent trips)
+`rating` is now the average of the captain's **most recent 20** rated trips
+(his current form), everywhere it appears (driver view, ratings endpoint,
+rating response). Summaries also carry `rating_recent`, `rating_recent_count`,
+`rating_window:20`, `rating_all_time`, `rating_count` (all-time count).
+Stored `drivers.rating` is recomputed on each new rating and once at boot.
 
 ## What is NOT real yet (honest stubs)
 
