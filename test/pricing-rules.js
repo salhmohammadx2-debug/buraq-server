@@ -1,5 +1,5 @@
 // Saleh's pricing rules (2026-12-13):
-//  1. Shared microbus/toyota: vehicle TOTAL split among passengers
+//  1. Shared microbus (only — covered Toyota excluded): vehicle TOTAL split among passengers
 //     (total/per_passenger/passenger_count), updating as seats fill/empty;
 //     nobody is charged the whole total once others are seated.
 //  2. Shipping tricycle/quarter-truck: owner-quote flow — customer cargo
@@ -97,9 +97,9 @@ async function main() {
       byKey.microbus.total === 70 && byKey.microbus.per_passenger === 17.5 &&
       byKey.microbus.passenger_count === 4 && byKey.microbus.capacity === 14,
       JSON.stringify(byKey.microbus));
-    check('fares: toyota total 65 split by 4 = 16.25',
-      byKey.toyota.total === 65 && byKey.toyota.per_passenger === 16.25 &&
-      byKey.toyota.capacity === 11);
+    check('fares: toyota excluded — no toyota fare row, shared is microbus only',
+      !byKey.toyota &&
+      fares.fares.filter((f) => f.section === 'shared').map((f) => f.key).join() === 'microbus');
     check('fares: tricycle/quarter owner-quote, no meter fare',
       byKey.tricycle.fare === null && byKey.tricycle.pricing_mode === 'owner_quote' &&
       byKey.tricycle.requires_owner_quote === true &&
@@ -241,14 +241,16 @@ async function main() {
       seatBelow.status === 400 &&
       seatBelow.data.error === 'agreed_price_below_meter_floor');
 
-    const capToyota = await makeCaptain('كابتن تويوتا', 'toyota');
-    const t1r = await makeRider('راكب تويوتا ١');
-    const t2r = await makeRider('راكب تويوتا ٢');
-    await seat(t1r, capToyota.id, 'toyota', 5);
-    const toy2 = await seat(t2r, capToyota.id, 'toyota', 5);
-    check('toyota split: total 95 (20+15*5) / 2 = 47.5, capacity 11',
-      toy2.data.total === 95 && toy2.data.per_passenger === 47.5 &&
-      toy2.data.trip.capacity === 11);
+    const toyReg = await j('POST', '/api/v1/drivers/register',
+      { name: 'كابتن تويوتا', phone: nextPhone(), vehicle_type: 'toyota', tier: 'unverified' });
+    check('toyota registration not selectable (400 bad_vehicle_type)',
+      toyReg.status === 400 && toyReg.data.error === 'bad_vehicle_type');
+    const toySeat = await j('POST', '/api/v1/shared/request', {
+      rider_id: s3r.id, vehicle_type_key: 'toyota',
+      from_lat: QUS.lat, from_lng: QUS.lng, distance_km: 5,
+    }, s3r.h);
+    check('toyota shared seat not selectable (400 bad_vehicle_type)',
+      toySeat.status === 400 && toySeat.data.error === 'bad_vehicle_type');
 
     // Shared via POST /trips joins the same vehicle group on accept.
     const s4r = await makeRider('راكب مشترك ٤');

@@ -135,7 +135,7 @@ CREATE TABLE IF NOT EXISTS trips (
   distance_km REAL, fare REAL,
   agreed_price REAL,
   pricing_mode TEXT NOT NULL DEFAULT 'meter',
-  -- Shared (microbus/toyota): total_fare is the WHOLE vehicle price;
+  -- Shared (microbus; legacy toyota rows keep theirs): total_fare is the WHOLE vehicle price;
   -- fare is one passenger's share (total / passenger_count), refreshed
   -- as seats fill/empty. passenger_count snapshots the split divisor.
   total_fare REAL,
@@ -368,6 +368,7 @@ addColumnIfMissing('places', 'category', "TEXT DEFAULT ''");
 addColumnIfMissing('places', 'region_id', 'TEXT');
 addColumnIfMissing('places', 'is_public', 'INTEGER DEFAULT 0');
 db.exec("UPDATE places SET category = COALESCE(category, ''), is_public = COALESCE(is_public, 0)");
+addColumnIfMissing('vehicle_types', 'active', 'INTEGER NOT NULL DEFAULT 1');
 addColumnIfMissing('vehicle_types', 'pricing_mode', "TEXT NOT NULL DEFAULT 'meter'");
 addColumnIfMissing('vehicle_types', 'conventional_min_egp', 'REAL');
 addColumnIfMissing('vehicle_types', 'conventional_max_egp', 'REAL');

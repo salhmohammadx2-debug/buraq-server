@@ -5,7 +5,7 @@
 // Rules enforced here (never trust the client alone):
 //  - Sequential dispatch: one driver at a time, nearest first, never broadcast.
 //  - Meter floor: ride fares come from vehicle_types (placeholders until
-//    the admin sets them). Saleh's pricing rules: shared microbus/toyota
+//    the admin sets them). Saleh's pricing rules: shared microbus
 //    total split among passengers; shipping tricycle/quarter-truck priced
 //    by the owner quoting on cargo type/weight/distance (customer accepts
 //    or rejects, no fixed meter); orders 20 EGP up to 1500 m, +10 EGP
@@ -31,7 +31,8 @@ import { WebSocketServer } from 'ws';
 import { config } from './config.js';
 import { db, row, all, run, nowIso } from './db.js';
 import { seedIfEmpty, qusRegionId } from './seed.js';
-import { runDemoCleanup } from './migrate.js';
+import { runDemoCleanup, runRetiredVehicleTypes } from './migrate.js';
+import { RETIRED_VEHICLE_TYPE_KEYS } from './seed-data.js';
 import { authenticate, requireRole, ensureAdminToken, issueToken, lookupToken } from './auth.js';
 import { requestOtp, verifyOtp } from './otp.js';
 import { sendPush, notifyTripEvent } from './notify.js';
@@ -42,6 +43,7 @@ import { getAppConfig, appConfigPayload, updateAppConfig, offerTimeoutMs,
 
 seedIfEmpty();
 runDemoCleanup(); // remove old seeded demo drivers/feed from existing DBs (once, exact-match)
+runRetiredVehicleTypes(); // excluded types (covered Toyota) deactivated/offline, records preserved
 const ADMIN_TOKEN = ensureAdminToken();
 const VERSION = '0.3.0-captain-approval';
 
@@ -227,6 +229,21 @@ function locationFresh(d, now = Date.now()) {
   if (!d || d.lat == null || d.lng == null || !d.location_updated_at) return false;
   return now - new Date(d.location_updated_at).getTime() <= config.locationFreshMs;
 }
+// Retired vehicle types (Saleh excluded the covered Toyota, 2026-12-13;
+// shared is microbus only): never active, selectable or dispatchable
+// again, however an old row reached the DB. Existing driver/trip records
+// referencing one stay readable (admin/self/history) — see migrate.js.
+const RETIRED_KEYS = new Set(RETIRED_VEHICLE_TYPE_KEYS);
+const isRetiredVehicleType = (key) => RETIRED_KEYS.has(key);
+const RETIRED_MARKS = RETIRED_VEHICLE_TYPE_KEYS.map(() => '?').join(',');
+// The active vehicle-type row for a key, or null. A retired key is null
+// even if a stale row still says active=1 (defense in depth behind the
+// boot migration that deactivates those rows).
+function activeVehicleTypeRow(key) {
+  if (!key || isRetiredVehicleType(key)) return null;
+  return row('SELECT * FROM vehicle_types WHERE key=? AND active=1 LIMIT 1', key) || null;
+}
+
 // A driver who may be offered work / counted in availability right now:
 // real (never demo), not suspended, online, fresh GPS, in region scope.
 function eligibleDrivers({ vehicleTypeKey = null, regionId = null, forDispatch = false } = {}) {
@@ -234,6 +251,10 @@ function eligibleDrivers({ vehicleTypeKey = null, regionId = null, forDispatch =
   // Captain maintenance: nobody receives offers (availability honestly 0).
   if (cfg.maintenance.captain.enabled) return [];
   let sql = "SELECT * FROM drivers WHERE is_demo=0 AND status='approved' AND online=1 AND lat IS NOT NULL AND lng IS NOT NULL";
+  // Retired-type captains are never counted or offered work, even if a
+  // stale online flag survived (the migration forces them offline too).
+  const params = [...RETIRED_VEHICLE_TYPE_KEYS];
+  sql += ` AND vehicle_type_key NOT IN (${RETIRED_MARKS})`;
   // Dispatch only: a captain already carrying a rider (accepted..boarded)
   // is never offered a second trip. Availability still counts him online
   // (the captain seeing himself present is a settled requirement).
@@ -244,7 +265,6 @@ function eligibleDrivers({ vehicleTypeKey = null, regionId = null, forDispatch =
   }
   // Verified-only dispatch: only badge-verified captains are offered work.
   if (cfg.captain.verified_only_dispatch) sql += ' AND verified=1';
-  const params = [];
   if (vehicleTypeKey) { sql += ' AND vehicle_type_key=?'; params.push(vehicleTypeKey); }
   const scope = regionScopeIds(regionId);
   if (scope) { sql += ` AND region_id IN (${scope.map(() => '?').join(',')})`; params.push(...scope); }
@@ -302,6 +322,7 @@ function publicTrip(t) {
   return out;
 }
 function vehicleTypeFor(regionId, vehicleKey) {
+  if (isRetiredVehicleType(vehicleKey)) return null; // no fares for a retired type
   return row('SELECT * FROM vehicle_types WHERE region_id=? AND key=? AND active=1', regionId, vehicleKey)
     || row('SELECT * FROM vehicle_types WHERE region_id IS NULL AND key=? AND active=1', vehicleKey)
     || null;
@@ -352,15 +373,18 @@ function fareFor(regionId, vehicleKey, distanceKm, agreedPriceRaw = undefined) {
   return { fare: meterFare, vehicleType: vt, pricing_mode: mode, agreed_price: null };
 }
 // ---------- Saleh's pricing rules (2026-12-13) ----------
-// Shared microbus/toyota: total split among passengers. Shipping
+// Shared microbus (only): total split among passengers. Shipping
 // tricycle/quarter-truck: owner quotes on cargo type/weight/distance,
 // customer accepts/rejects, no fixed meter final price. Orders: base
 // (20 EGP) covers the included distance (1500 m); «كل كيلو زياده فوق
 // الكيلو ونص بـ 10», so every extra meter adds 0.01 EGP, nearest pound.
-const SHARED_KEYS = ['microbus', 'toyota'];
+const SHARED_KEYS = ['microbus']; // microbus only — covered Toyota excluded by Saleh
 const SHIPPING_KEYS = ['tricycle', 'quarter-truck'];
 const ORDER_KEYS = ['motorcycle', 'tricycle'];
-const SEAT_CAPACITY = { microbus: 14, toyota: 11 };
+const SEAT_CAPACITY = { microbus: 14 };
+// Read-only legacy capacities: an old shared trip keeps the capacity it
+// ran with when read back from history. Never selectable/dispatchable.
+const LEGACY_SEAT_CAPACITY = { toyota: 11 };
 const SHARED_ACTIVE = ['requested', 'offered', 'accepted', 'en_route', 'arrived', 'boarded'];
 const round2 = (n) => n == null ? null : +Number(n).toFixed(2);
 
@@ -402,7 +426,9 @@ function orderPricingView(distanceKm) {
     formula: 'base_egp + max(0, distance_m - included_distance_m) * extra_per_meter_egp' };
 }
 
-function sharedCapacity(vehicleKey) { return SEAT_CAPACITY[vehicleKey] || 14; }
+function sharedCapacity(vehicleKey) {
+  return SEAT_CAPACITY[vehicleKey] || LEGACY_SEAT_CAPACITY[vehicleKey] || 14;
+}
 function sharedLiveCount(driverId) {
   if (!driverId) return 0;
   return row(`SELECT COUNT(*) AS c FROM trips WHERE kind='shared' AND driver_id=?
@@ -574,6 +600,18 @@ function getTrip(id) { return row('SELECT * FROM trips WHERE id=?', id); }
 // When no eligible driver remains the trip ends honestly as 'no_driver'
 // (the rider may retry-offer, which starts a fresh search cycle).
 function offerNextDriver(trip) {
+  // A trip on a retired vehicle type is never dispatched again (legacy
+  // requested/offered rows are ended by the boot migration; this guards
+  // retry-offer and any row that appears afterwards).
+  if (isRetiredVehicleType(trip.vehicle_type_key)) {
+    run(`UPDATE trips SET status='no_driver', offer_status='vehicle_type_retired',
+           current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`,
+      nowIso(), trip.id);
+    const t = getTrip(trip.id);
+    broadcastTrip(t);
+    notifyTripEvent(t, 'لا يوجد سواق متاح', 'لا يوجد سواق متاح من هذا النوع الآن. حاول مرة أخرى.');
+    return { offered: false, reason: 'vehicle_type_retired' };
+  }
   const offered = JSON.parse(trip.offered_driver_ids || '[]');
   const drivers = eligibleDrivers({ vehicleTypeKey: trip.vehicle_type_key, regionId: trip.region_id, forDispatch: true });
   const ranked = drivers
@@ -712,7 +750,8 @@ route('GET', '/api/v1/regions/:id', (req, params) => {
 // Vehicle types / fares (public read; admin write)
 route('GET', '/api/v1/vehicle-types', (req) => {
   const regionId = req.query.region_id || qusRegionId();
-  const rows = all('SELECT * FROM vehicle_types WHERE (region_id=? OR region_id IS NULL) AND active=1 ORDER BY section, key', regionId);
+  const rows = all(`SELECT * FROM vehicle_types WHERE (region_id=? OR region_id IS NULL) AND active=1
+    AND key NOT IN (${RETIRED_MARKS}) ORDER BY section, key`, regionId, ...RETIRED_VEHICLE_TYPE_KEYS);
   // Region-specific rows win over global defaults.
   const byKey = new Map();
   for (const r of rows) { if (!byKey.has(r.key) || r.region_id) byKey.set(r.key, r); } // region row always wins over global
@@ -748,7 +787,8 @@ route('GET', '/api/v1/fares', (req) => {
       return { status: 400, error: 'passenger_count_invalid' };
     }
   }
-  const rows = all('SELECT * FROM vehicle_types WHERE (region_id=? OR region_id IS NULL) AND active=1', regionId);
+  const rows = all(`SELECT * FROM vehicle_types WHERE (region_id=? OR region_id IS NULL) AND active=1
+    AND key NOT IN (${RETIRED_MARKS})`, regionId, ...RETIRED_VEHICLE_TYPE_KEYS);
   const byKey = new Map();
   for (const r of rows) { if (!byKey.has(r.key) || r.region_id) byKey.set(r.key, r); } // region row always wins over global
   const fares = [...byKey.values()].map((vt) => ({
@@ -770,7 +810,10 @@ route('GET', '/api/v1/fares', (req) => {
 // Drivers (public view never includes phone numbers or documents)
 route('GET', '/api/v1/drivers', (req) => {
   const { region_id, vehicle_type_key, online } = req.query;
-  let sql = "SELECT * FROM drivers WHERE is_demo=0 AND status='approved'", p = [];
+  // Retired-type captains stay readable to admin/themselves, never listed
+  // to riders as available vehicles.
+  let sql = `SELECT * FROM drivers WHERE is_demo=0 AND status='approved'
+    AND vehicle_type_key NOT IN (${RETIRED_MARKS})`, p = [...RETIRED_VEHICLE_TYPE_KEYS];
   const scope = regionScopeIds(region_id || null);
   if (scope) { sql += ` AND region_id IN (${scope.map(() => '?').join(',')})`; p.push(...scope); }
   if (vehicle_type_key) { sql += ' AND vehicle_type_key=?'; p.push(vehicle_type_key); }
@@ -787,8 +830,7 @@ route('POST', '/api/v1/drivers', (req, params, body, auth) => {
   if (!name) return { status: 400, error: 'name_required' };
   const phone = body.phone ? normalizeEgyptianPhone(body.phone) : null;
   if (body.phone && !phone) return { status: 400, error: 'invalid_phone' };
-  if (!body.vehicle_type_key ||
-      !row('SELECT id FROM vehicle_types WHERE key=? AND active=1 LIMIT 1', body.vehicle_type_key)) {
+  if (!activeVehicleTypeRow(body.vehicle_type_key)) {
     return { status: 400, error: 'bad_vehicle_type' };
   }
   if (body.region_id && !row('SELECT id FROM regions WHERE id=?', body.region_id)) {
@@ -846,7 +888,14 @@ function registerDriver(req, params, body) {
   if (!phone) return { status: 400, error: 'invalid_phone' };
   if (!vehicleType) return { status: 400, error: 'vehicle_type_required' };
   if (!['verified', 'unverified'].includes(tier)) return { status: 400, error: 'bad_tier' };
-  if (!row('SELECT id FROM vehicle_types WHERE key=? AND active=1 LIMIT 1', vehicleType)) {
+  // A retired type (covered Toyota) is not selectable for a NEW
+  // application. An existing captain of that type signing in again with
+  // the same phone keeps access to his preserved account (he can then
+  // request a vehicle change); he still can never go online on it.
+  const existingAccount = row(
+    'SELECT * FROM drivers WHERE phone=? AND vehicle_type_key=? AND is_demo=0',
+    phone, vehicleType);
+  if (!activeVehicleTypeRow(vehicleType) && !existingAccount) {
     return { status: 400, error: 'bad_vehicle_type' };
   }
   const documents = body.documents || body.documents_meta || {};
@@ -860,7 +909,7 @@ function registerDriver(req, params, body) {
   if (body.region_id && !row('SELECT id FROM regions WHERE id=?', body.region_id)) {
     return { status: 400, error: 'region_not_found' };
   }
-  const existing = row('SELECT * FROM drivers WHERE phone=? AND vehicle_type_key=? AND is_demo=0', phone, vehicleType);
+  const existing = existingAccount;
   if (existing) {
     // Same application: refresh name/tier/documents. A REJECTED captain who
     // reapplies goes back to 'pending' (reason cleared); a pending captain
@@ -915,6 +964,11 @@ function updateDriverPresence(params, body, auth) {
     const error = d.status === 'pending' ? (d.held ? 'account_held' : 'account_pending')
       : d.status === 'rejected' ? 'account_rejected' : 'driver_suspended';
     return { status: 403, error, reason: d.status_reason || d.reject_reason || '', driver: selfDriver(d) };
+  }
+  if (wantOnline && isRetiredVehicleType(d.vehicle_type_key)) {
+    // Preserved account, retired vehicle: sign-in/status/vehicle-change
+    // stay open, going online (and therefore dispatch) never does.
+    return { status: 403, error: 'vehicle_type_retired', driver: selfDriver(d) };
   }
   if (wantOnline && d.online !== 1) {
     const maint = maintenanceGate('captain', auth);
@@ -982,7 +1036,7 @@ function requestVehicleChange(req, params, body, auth) {
   const tier = body.tier === undefined ? 'unverified' : body.tier;
   if (!toType) return { status: 400, error: 'vehicle_type_required' };
   if (!['verified', 'unverified'].includes(tier)) return { status: 400, error: 'bad_tier' };
-  if (!row('SELECT id FROM vehicle_types WHERE key=? AND active=1 LIMIT 1', toType)) {
+  if (!activeVehicleTypeRow(toType)) {
     return { status: 400, error: 'bad_vehicle_type' };
   }
   if (toType === d.vehicle_type_key) return { status: 400, error: 'same_vehicle_type' };
@@ -1021,14 +1075,15 @@ route('POST', '/drivers/me/vehicle-change', requestVehicleChange);
 // Availability per vehicle type: only real, active, online drivers with a
 // fresh GPS fix (<=5 min). ETA from the nearest such driver at a sensible
 // town speed per type; null when nobody is available or no coords are given.
-const ETA_SPEED_KMH = { 'tuk-tuk': 25, motorcycle: 35, 'private-car': 40, tricycle: 25, 'quarter-truck': 35, microbus: 35, toyota: 40 };
+const ETA_SPEED_KMH = { 'tuk-tuk': 25, motorcycle: 35, 'private-car': 40, tricycle: 25, 'quarter-truck': 35, microbus: 35 };
 function availability(req) {
   const hasCoords = req.query.lat !== undefined || req.query.lng !== undefined;
   if (hasCoords && !validCoords(req.query.lat, req.query.lng)) return { status: 400, error: 'invalid_coordinates' };
   const lat = hasCoords ? Number(req.query.lat) : null;
   const lng = hasCoords ? Number(req.query.lng) : null;
   const regionId = resolveRegionForPoint(req.query.region_id || qusRegionId(), lat, lng);
-  const typeRows = all('SELECT * FROM vehicle_types WHERE (region_id=? OR region_id IS NULL) AND active=1 ORDER BY section, key', regionId);
+  const typeRows = all(`SELECT * FROM vehicle_types WHERE (region_id=? OR region_id IS NULL) AND active=1
+    AND key NOT IN (${RETIRED_MARKS}) ORDER BY section, key`, regionId, ...RETIRED_VEHICLE_TYPE_KEYS);
   const byKey = new Map();
   for (const r of typeRows) { if (!byKey.has(r.key) || r.region_id) byKey.set(r.key, r); }
   const drivers = eligibleDrivers({ regionId });
@@ -1190,9 +1245,7 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
       (body.to_lat != null && !validCoords(body.to_lat, body.to_lng))) {
     return { status: 400, error: 'invalid_coordinates' };
   }
-  const vtRow = body.vehicle_type_key
-    ? row('SELECT * FROM vehicle_types WHERE key=? AND active=1 LIMIT 1', body.vehicle_type_key)
-    : null;
+  const vtRow = activeVehicleTypeRow(body.vehicle_type_key);
   if (!vtRow) return { status: 400, error: 'bad_vehicle_type' };
   // Kind x vehicle section must match (tricycle is never a ride, microbus
   // is shared-only, orders ride motorcycle/tricycle only).
@@ -1414,7 +1467,9 @@ route('POST', '/api/v1/trips/:id/quote', (req, params, body, auth) => {
     return { status: 409, error: 'no_pending_offer_for_driver', trip: publicTrip(trip) };
   }
   const driver = row('SELECT * FROM drivers WHERE id=?', driverId);
-  if (!driver || driver.is_demo || driver.status !== 'approved') {
+  if (!driver || driver.is_demo || driver.status !== 'approved' ||
+      isRetiredVehicleType(driver.vehicle_type_key) ||
+      isRetiredVehicleType(trip.vehicle_type_key)) {
     return { status: 409, error: 'driver_unavailable', trip: publicTrip(trip) };
   }
   return submitShippingQuote(trip, driverId, body, auth);
@@ -1482,6 +1537,12 @@ route('POST', '/api/v1/trips/:id/offer/respond', (req, params, body, auth) => {
     return { status: 409, error: 'no_pending_offer_for_driver', trip: publicTrip(trip) };
   }
   const driver = row('SELECT * FROM drivers WHERE id=?', body.driver_id);
+  if (isRetiredVehicleType(trip.vehicle_type_key) ||
+      (driver && isRetiredVehicleType(driver.vehicle_type_key))) {
+    const next = offerNextDriver(trip); // retired trip ends no_driver; else passes on
+    return { status: 409, error: 'vehicle_type_retired',
+      trip: publicTrip(getTrip(trip.id)), next_offer: next };
+  }
   if (!driver || driver.is_demo || driver.status !== 'approved') {
     run("UPDATE trips SET offer_status='driver_unavailable', updated_at=? WHERE id=?", nowIso(), trip.id);
     const next = offerNextDriver(getTrip(trip.id));
@@ -1625,6 +1686,12 @@ route('POST', '/api/v1/trips/:id/set-destination', (req, params, body, auth) => 
     if (trip.kind === 'order') {
       newFare = orderFareFor(newDistance);
       newAgreed = null;
+    } else if (isRetiredVehicleType(trip.vehicle_type_key)) {
+      // Legacy trip on a retired type: its stored fare/total is the price
+      // of record — there is no active fare row to re-price from, and the
+      // price is never wiped to null by a destination move.
+      newFare = trip.fare; newTotal = trip.total_fare ?? null;
+      newAgreed = trip.agreed_price ?? null;
     } else if (trip.kind === 'shared') {
       const repriced = sharedTotalFor(trip.region_id, trip.vehicle_type_key,
         newDistance, trip.agreed_price ?? undefined);
@@ -1791,7 +1858,7 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
   }
   const regionId = body.region_id || qusRegionId();
   const sharedType = body.vehicle_type_key === undefined ? 'microbus' : body.vehicle_type_key;
-  const sharedVt = row('SELECT * FROM vehicle_types WHERE key=? AND active=1 LIMIT 1', sharedType);
+  const sharedVt = activeVehicleTypeRow(sharedType);
   if (!sharedVt || sharedVt.section !== 'shared') {
     return { status: 400, error: 'bad_vehicle_type' };
   }
@@ -2888,6 +2955,11 @@ function adminVehicleChangeAction(action) {
     }
     const d = row('SELECT * FROM drivers WHERE id=? AND is_demo=0', vc.driver_id);
     if (!d) return { status: 404, error: 'driver_not_found' };
+    if (action === 'approve' && isRetiredVehicleType(vc.to_vehicle_type_key)) {
+      // A pending change INTO a retired type can only be rejected now;
+      // the request row itself is preserved readable in the queue.
+      return { status: 409, error: 'vehicle_type_retired', vehicle_change: vehicleChangeView(vc) };
+    }
     if (action === 'reject') {
       const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
       run(`UPDATE vehicle_change_requests SET status='rejected', reject_reason=?,
@@ -3167,6 +3239,9 @@ route('PUT', '/api/v1/admin/vehicle-types/:id', (req, params, body, auth) => {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
   const vt = row('SELECT * FROM vehicle_types WHERE id=?', params.id);
   if (!vt) return { status: 404, error: 'vehicle_type_not_found' };
+  if (isRetiredVehicleType(vt.key)) {
+    return { status: 409, error: 'vehicle_type_retired', vehicle_type: vehicleTypeView(vt) };
+  }
   const v = validatePricingFields(body || {}, vt);
   if (v.error) return { status: 400, error: v.error };
   if (body.active !== undefined && boolField(body.active) === null) {
@@ -3186,6 +3261,7 @@ route('POST', '/api/v1/admin/vehicle-types', (req, params, body, auth) => {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
   const key = cleanText(body.key, 40);
   if (!key || !/^[a-z0-9][a-z0-9-]*$/.test(key)) return { status: 400, error: 'vehicle_key_invalid' };
+  if (isRetiredVehicleType(key)) return { status: 409, error: 'vehicle_type_retired' };
   const nameAr = cleanText(body.name_ar, 80);
   if (!nameAr) return { status: 400, error: 'name_required' };
   if (!['ride', 'shipping', 'shared'].includes(body.section)) {

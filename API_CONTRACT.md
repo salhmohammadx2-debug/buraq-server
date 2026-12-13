@@ -34,7 +34,7 @@ means changing this one address — no app rebuild.
   the agreed price must lie inside `conventional_min_egp`/
   `conventional_max_egp` for whichever bounds are set).
 - Saleh's pricing rules (2026-12-13) override the above per section:
-  **shared** microbus/toyota — the vehicle TOTAL is split among the
+  **shared** microbus only — the vehicle TOTAL is split among the
   passengers (`total`/`per_passenger`/`passenger_count`, updating as seats
   fill; `trip.fare` is one passenger's share, never the whole total once
   others are seated); **shipping** tricycle/quarter-truck — the vehicle
@@ -54,6 +54,23 @@ means changing this one address — no app rebuild.
   `captain.verified_only_dispatch` on, only badge-verified captains are
   offered work or counted in availability. Captain maintenance stops all
   offers; rider maintenance blocks trip creation (see App-config).
+- Vehicle types (6 seeded): tuk-tuk, motorcycle, private-car (ride);
+  tricycle, quarter-truck (shipping); microbus (shared, capacity 14).
+  The covered Toyota (`toyota`) is EXCLUDED by Saleh's order (2026-12-13)
+  and is a retired key: never seeded, absent from vehicle-types/fares/
+  availability/shared-vehicles/public drivers, and not selectable in
+  registration, trip/shared creation, vehicle-change, or admin writes
+  (new attempts → `400 bad_vehicle_type`; admin type create/update or
+  approving a change into it → `409 vehicle_type_retired`). A boot
+  migration on existing databases deactivates its fare rows, forces its
+  captains offline (going online → `403 vehicle_type_retired`) and ends
+  unaccepted toyota trips as `no_driver` with
+  `offer_status: "vehicle_type_retired"` (retry-offer never re-dispatches
+  them). Nothing is deleted: toyota driver/trip/fare records stay
+  readable to admin, the captain himself (same-phone sign-in still
+  works) and trip history (legacy capacity 11 and stored prices kept;
+  accepted seats keep riding and re-split among those remaining), and a
+  toyota captain can vehicle-change to an active type.
 - No demo data: the seed creates only regions + vehicle types/fares. Drivers
   exist only by captain registration; feed posts only from the admin. A boot
   migration removes the old seeded demo drivers/feed posts from existing
@@ -95,7 +112,7 @@ means changing this one address — no app rebuild.
 `VehicleType = { id, region_id, key, name_ar, section, flag_fall, per_km,
 pricing_mode: "meter"|"conventional"|"owner_quote" (tricycle/quarter-truck),
 fare_rule: "meter_or_conventional"|"owner_quote"|"split_among_passengers",
-capacity (14 microbus / 11 toyota, else null),
+capacity (14 microbus, else null; legacy toyota trips read back 11),
 conventional_min_egp (null|number), conventional_max_egp (null|number),
 fare_source, active }`. `pricing` is the app-config pricing section below.
 
@@ -110,7 +127,7 @@ query value clamped into the admin range for preview (`null` when no
 never clamps — see below.
 Shipping types (tricycle/quarter-truck): `fare: null`,
 `pricing_mode: "owner_quote"`, `requires_owner_quote: true` — never a meter
-price. Shared types (microbus/toyota): `fare` is the vehicle TOTAL, plus
+price. Shared type (microbus only): `fare` is the vehicle TOTAL, plus
 `total`/`total_egp`/`total_fare`, `per_passenger`/`per_passenger_egp`
 (total ÷ `passenger_count` query, defaulting to a full vehicle),
 `passenger_count`, `capacity`, `per_passenger_when_full`, `fare_split`.
@@ -133,7 +150,10 @@ documents?: {…metadata}, region_id?, vehicle_model?, plate? }`
 (`vehicle_type_key` also accepted for `vehicle_type`.)
 - Phone is normalised (Arabic-Indic digits, spaces, `+20`/`0020` accepted)
   and must be an Egyptian mobile `01[0125]xxxxxxxx`, else `400 invalid_phone`.
-  Unknown type → `400 bad_vehicle_type`; bad tier → `400 bad_tier`.
+  Unknown/retired type (e.g. `toyota`) → `400 bad_vehicle_type` for a new
+  application; bad tier → `400 bad_tier`. (An existing toyota captain
+  re-registering with the same phone still signs in to his preserved
+  account — see the retired-type rule above.)
 - New captain → `201 { driver: DriverSelf, token, existing: false }` with
   `driver.status: "pending"` — an APPLICATION awaiting admin approval. The
   captain app stays locked on the waiting screen; online/location/offers
@@ -155,7 +175,9 @@ Going online needs coordinates (in this call or already stored), else
 `400 location_required`. Under captain maintenance (app-config) an
 offline→online transition → `403 { error: "maintenance", message }`
 (admin token exempt; already-online captains may heartbeat, going offline
-is always allowed). Only `approved` captains may go online/publish
+is always allowed). A captain whose vehicle type is retired (`toyota`)
+can never go online → `403 { error: "vehicle_type_retired", driver }`.
+Only `approved` captains may go online/publish
 location: pending → `403 account_pending`, rejected →
 `403 account_rejected`, suspended → `403 driver_suspended`.
 No/wrong token → `403 driver_token_required`.
@@ -180,14 +202,17 @@ Header: captain token; approved captains only. Body:
 `{ vehicle_type, tier: "verified"|"unverified", vehicle_model?, plate?,
 documents?: {…metadata}, photos?: [{name,type,size}] }` (photo/document
 binaries are NOT uploaded yet — metadata only). One pending request at a
-time (`409 vehicle_change_pending`); same type → `400 same_vehicle_type`.
+time (`409 vehicle_change_pending`); same type → `400 same_vehicle_type`;
+changing TO a retired type (`toyota`) → `400 bad_vehicle_type`, while a
+toyota captain changing to an active type is the supported path back.
 → `201 { vehicle_change, driver }`. The captain keeps working with his
 CURRENT vehicle until the admin decides.
 Location updates stamp `location_updated_at`; a fix older than 5 minutes
 makes the driver invisible to availability and dispatch.
 
 ### `GET /api/v1/drivers?region_id=&vehicle_type_key=&online=1`
-→ `{ drivers: [DriverPublic] }` — real, approved drivers only; `online=1`
+→ `{ drivers: [DriverPublic] }` — real, approved drivers only (retired
+`toyota` captains are never listed to riders); `online=1`
 additionally requires a fresh GPS fix.
 
 ### `POST /api/v1/drivers` — admin only
@@ -205,8 +230,9 @@ a markaz id also includes its parent governorate, because a captain's
 region is derived from his GPS on every presence update — registration
 defaults to the pilot markaz and never decides where he works).
 `nearest_eta_min` is from the nearest such driver at a town speed per type
-(tuk-tuk/tricycle 25, motorcycle/quarter-truck/microbus 35, car/toyota
+(tuk-tuk/tricycle 25, motorcycle/quarter-truck/microbus 35, car
 40 km/h), minimum 1; `null` when nobody is available or no `lat/lng` given.
+There is no `toyota` entry (retired type).
 
 ## Auth / registration (OTP STUBBED — no real SMS is sent)
 
@@ -263,7 +289,7 @@ Body:
   +10/km beyond, nearest pound), `trip.pricing_mode: "order_fixed"`,
   response adds `order_pricing`. An `agreed_price` different from the
   formula → `400 { error: "order_price_fixed", order_fare_egp }`.
-- `kind=shared` (microbus/toyota): the priced amount is the vehicle TOTAL
+- `kind=shared` (microbus only; `toyota` → `400 bad_vehicle_type`): the priced amount is the vehicle TOTAL
   (meter total for the distance, or `agreed_price` understood as the total
   and validated as one); `trip.fare` is one passenger's share. Response
   adds `{ total, per_passenger, passenger_count, fare_split }` (also on the
@@ -606,7 +632,7 @@ Exact shape with defaults:
       "description": "الأوردرات: ٢٠ جنيه في حدود كيلو ونص…",
       "included_distance_km": 1.5, "extra_per_meter_egp": 0.01,
       "per_meter_egp": 0.01, "per_km_egp": 10 },
-    "shared": { "description": "الميكروباص والتويوتا: سعر المركبة الكلي بيتوزع على الركاب…" },
+    "shared": { "description": "الميكروباص: سعر المركبة الكلي بيتوزع على الركاب…" },
     "shipping": { "description": "التروسيكل والربع نقل: التسعير لصاحب المركبة…" } }
 }
 ```
@@ -747,6 +773,11 @@ app controls belong in app-config above (validated + audited).
   section, flag_fall, per_km, pricing_mode?, conventional_min_egp?,
   conventional_max_egp?, active? }` → `201 { vehicle_type }`
   (This is how new types like "تمناية" are added later, with their fares.)
+- The retired `toyota` key can never be created or updated/reactivated:
+  both writes → `409 { error: "vehicle_type_retired" }`; its deactivated
+  rows are preserved history only. Likewise approving a pending
+  vehicle-change INTO `toyota` → `409 vehicle_type_retired` (rejecting
+  it still works).
 - Both broadcast `{ type: "fares_updated", vehicle_type, updated_at }` to
   every WebSocket socket.
 

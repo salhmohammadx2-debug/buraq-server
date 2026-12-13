@@ -52,7 +52,11 @@ export const GOV_CENTERS = {
 
 // Vehicle types. Fares are PLACEHOLDERS ONLY (fare_source='placeholder')
 // until Saleh dictates real numbers from the admin app. Never present as final.
-// 7 types: NO tumnaya entry exists yet — it is added from the admin app later.
+// 6 types: NO tumnaya entry exists yet — it is added from the admin app later.
+// The covered Toyota (تويوتا) is EXCLUDED by Saleh's order (2026-12-13):
+// shared is microbus only. It is never seeded again; existing databases
+// keep their toyota rows deactivated (see RETIRED_VEHICLE_TYPE_KEYS and
+// the boot migration in src/migrate.js) so old records stay readable.
 export const VEHICLE_TYPES = [
   { key: 'tuk-tuk', name_ar: 'توك توك', section: 'ride', flag_fall: 10, per_km: 15 },
   { key: 'motorcycle', name_ar: 'موتوسيكل', section: 'ride', flag_fall: 12, per_km: 10 },
@@ -60,8 +64,14 @@ export const VEHICLE_TYPES = [
   { key: 'tricycle', name_ar: 'تروسيكل', section: 'shipping', flag_fall: 12, per_km: 15 },
   { key: 'quarter-truck', name_ar: 'ربع نقل', section: 'shipping', flag_fall: 25, per_km: 15 },
   { key: 'microbus', name_ar: 'ميكروباص', section: 'shared', flag_fall: 25, per_km: 15 },
-  { key: 'toyota', name_ar: 'تويوتا', section: 'shared', flag_fall: 20, per_km: 15 },
 ];
+
+// Vehicle types Saleh removed from service. A retired key is never an
+// active/selectable/dispatchable type again — not via seed, registration,
+// trip/shared creation, or the admin vehicle-type writes — while rows
+// that already reference it (drivers, trips, fare rows) are preserved
+// readable. Enforced in src/server.js + src/migrate.js.
+export const RETIRED_VEHICLE_TYPE_KEYS = ['toyota'];
 
 // LEGACY identifiers only — these demo drivers are NEVER seeded anymore.
 // The list is kept solely so the boot migration (src/migrate.js) can recognise

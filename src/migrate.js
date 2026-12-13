@@ -24,7 +24,7 @@
 // Completed/cancelled trips keep their status. Demo drivers' auth tokens and
 // push tokens are deleted; feed likes on seeded posts are deleted with them.
 import { db, row, all, run, nowIso } from './db.js';
-import { LEGACY_DEMO_DRIVERS, LEGACY_FEED_POSTS } from './seed-data.js';
+import { LEGACY_DEMO_DRIVERS, LEGACY_FEED_POSTS, RETIRED_VEHICLE_TYPE_KEYS } from './seed-data.js';
 
 export function runDemoCleanup() {
   const done = row("SELECT value FROM admin_settings WHERE key='demo_cleanup_v1'");
@@ -110,4 +110,98 @@ export function runDemoCleanup() {
     feedPostsRemoved: demoPosts.length,
     tripsDetached, tokensRemoved, likesRemoved,
   };
+}
+
+// Boot migration: retire vehicle types Saleh excluded (covered Toyota,
+// 2026-12-13 — shared is microbus only). Unlike the demo cleanup this runs
+// on EVERY boot and is idempotent, so a retired type can never quietly
+// come back (old DB, restored backup, manual edit): each boot re-asserts
+// the retirement and only reports when something actually changed.
+//
+// Nothing is deleted. What changes, and only this:
+//  - vehicle_types rows for a retired key are deactivated (active=0), so
+//    they vanish from vehicle-types/fares/availability; the rows (and
+//    their fare history) stay in the DB, readable but not selectable.
+//  - Captains registered with a retired type are forced offline. Their
+//    accounts, status, documents and history are untouched: they can
+//    still sign in, read their status, and request a vehicle change to
+//    an active type; they simply can never go online or be dispatched
+//    on the retired vehicle (also enforced live in src/server.js).
+//  - Trips still awaiting a driver on a retired type (requested/offered)
+//    end honestly as no_driver / offer_status='vehicle_type_retired',
+//    with the pending offer cleared. Trips already accepted or beyond
+//    (passenger with the captain) and completed/cancelled history are
+//    preserved exactly as they are — nobody is stranded mid-ride.
+//  - Remaining active shared seats on a retired vehicle re-split their
+//    stored total among the seats that remain (ended seats no longer
+//    count toward the divisor).
+//  - A stored app-config shared-pricing description that is still the
+//    old built-in default (naming the Toyota) is replaced with the
+//    microbus-only default; an admin-written custom text is left alone.
+const OLD_SHARED_DESCRIPTION = 'الميكروباص والتويوتا: سعر المركبة الكلي بيتوزع على الركاب، ومحدش يدفع السعر كله لوحده؛ نصيب الراكب بيقل كل ما المقاعد تتملى.';
+const NEW_SHARED_DESCRIPTION = 'الميكروباص: سعر المركبة الكلي بيتوزع على الركاب، ومحدش يدفع السعر كله لوحده؛ نصيب الراكب بيقل كل ما المقاعد تتملى.';
+const SHARED_ACTIVE_STATUSES = ['requested', 'offered', 'accepted', 'en_route', 'arrived', 'boarded'];
+
+export function runRetiredVehicleTypes() {
+  const keys = RETIRED_VEHICLE_TYPE_KEYS;
+  if (!keys.length) return { typesDeactivated: 0, driversForcedOffline: 0, tripsEnded: 0 };
+  const marks = keys.map(() => '?').join(',');
+  let typesDeactivated = 0, driversForcedOffline = 0, tripsEnded = 0, seatsResplit = 0;
+  db.exec('BEGIN');
+  try {
+    typesDeactivated = run(
+      `UPDATE vehicle_types SET active=0 WHERE key IN (${marks}) AND active<>0`,
+      ...keys).changes;
+    driversForcedOffline = run(
+      `UPDATE drivers SET online=0, updated_at=? WHERE vehicle_type_key IN (${marks}) AND online<>0`,
+      nowIso(), ...keys).changes;
+    // Shared vehicles whose seat group is about to shrink (for re-split).
+    const affectedVehicles = all(
+      `SELECT DISTINCT driver_id FROM trips
+        WHERE kind='shared' AND vehicle_type_key IN (${marks})
+          AND status IN ('requested','offered') AND driver_id IS NOT NULL`,
+      ...keys).map((r) => r.driver_id);
+    tripsEnded = run(
+      `UPDATE trips SET status='no_driver', offer_status='vehicle_type_retired',
+         current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=?
+       WHERE vehicle_type_key IN (${marks}) AND status IN ('requested','offered')`,
+      nowIso(), ...keys).changes;
+    for (const driverId of affectedVehicles) {
+      const seats = all(
+        `SELECT id, total_fare, fare FROM trips WHERE kind='shared' AND driver_id=?
+           AND status IN (${SHARED_ACTIVE_STATUSES.map(() => '?').join(',')})
+         ORDER BY created_at`,
+        driverId, ...SHARED_ACTIVE_STATUSES);
+      if (!seats.length) continue;
+      for (const seat of seats) {
+        const total = seat.total_fare ?? seat.fare ?? null;
+        const per = total == null ? null : +(total / seats.length).toFixed(2);
+        run('UPDATE trips SET fare=?, passenger_count=?, total_fare=?, updated_at=? WHERE id=?',
+          per, seats.length, total, nowIso(), seat.id);
+        seatsResplit++;
+      }
+    }
+    const pricingRow = row("SELECT value FROM app_config WHERE key='pricing'");
+    if (pricingRow) {
+      try {
+        const pricing = JSON.parse(pricingRow.value);
+        if (pricing && pricing.shared && pricing.shared.description === OLD_SHARED_DESCRIPTION) {
+          pricing.shared.description = NEW_SHARED_DESCRIPTION;
+          run("UPDATE app_config SET value=?, updated_at=? WHERE key='pricing'",
+            JSON.stringify(pricing), nowIso());
+        }
+      } catch { /* corrupt stored config: defaults win, as in app-config.js */ }
+    }
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* already rolled back */ }
+    throw e;
+  }
+  if (typesDeactivated || driversForcedOffline || tripsEnded) {
+    console.log(`[migrate] retired vehicle type(s) ${keys.join(', ')}: deactivated ` +
+      `${typesDeactivated} fare row(s), forced ${driversForcedOffline} captain(s) offline, ` +
+      `ended ${tripsEnded} unaccepted trip(s) as no_driver, re-split ${seatsResplit} shared seat(s). ` +
+      'Existing records preserved readable, none deleted.');
+  }
+  return { typesDeactivated, driversForcedOffline, tripsEnded, seatsResplit };
 }

@@ -53,7 +53,7 @@ export function defaultAppConfig() {
       verified_only_dispatch: false,
     },
     rider: { voice_order_enabled: true },
-    // Saleh's pricing rules (2026-12-13): shared microbus/toyota total is
+    // Saleh's pricing rules (2026-12-13): shared microbus total is
     // split among the passengers; shipping (tricycle/quarter-truck) is
     // priced by the vehicle owner quoting on cargo type/weight/distance,
     // never a fixed meter; orders: 20 EGP up to 1500 m, «كل كيلو زياده
@@ -69,7 +69,7 @@ export function defaultAppConfig() {
         description: 'الأوردرات: ٢٠ جنيه في حدود كيلو ونص (١٥٠٠ متر)، وكل كيلو زيادة فوق الكيلو ونص بـ١٠ جنيه، والتقريب لأقرب جنيه. أمثلة: ١٥٠٠ متر = ٢٠ جنيه، ٢٥٠٠ متر = ٣٠ جنيه، ٣٠٠٠ متر = ٣٥ جنيه، ٣٥٠٠ متر = ٤٠ جنيه.',
       },
       shared: {
-        description: 'الميكروباص والتويوتا: سعر المركبة الكلي بيتوزع على الركاب، ومحدش يدفع السعر كله لوحده؛ نصيب الراكب بيقل كل ما المقاعد تتملى.',
+        description: 'الميكروباص: سعر المركبة الكلي بيتوزع على الركاب، ومحدش يدفع السعر كله لوحده؛ نصيب الراكب بيقل كل ما المقاعد تتملى.',
       },
       shipping: {
         description: 'التروسيكل والربع نقل: التسعير لصاحب المركبة حسب نوع الحمولة ووزنها والمسافة؛ الكابتن يبعت عرضه والعميل يقبل أو يرفض، ومفيش سعر عدّاد ثابت نهائي.',

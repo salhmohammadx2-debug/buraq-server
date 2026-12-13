@@ -69,7 +69,8 @@ async function main() {
     const freshFeed = await j('GET', '/api/v1/feed/posts');
     check('fresh seed has zero feed posts', freshFeed.data.posts.length === 0);
     const freshAvail = await j('GET', `/api/v1/availability?region_id=${qus.id}&lat=25.9157&lng=32.7630`);
-    check('availability lists all 7 types at zero', freshAvail.data.availability.length === 7 &&
+    check('availability lists all 6 types at zero (toyota excluded)', freshAvail.data.availability.length === 6 &&
+      !freshAvail.data.availability.some((a) => a.type === 'toyota') &&
       freshAvail.data.availability.every((a) => a.online_count === 0 && a.nearest_eta_min === null),
       JSON.stringify(freshAvail.data.availability));
 
