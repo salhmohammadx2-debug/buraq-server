@@ -14,8 +14,12 @@
 //    whose GPS location is fresh (<= LOCATION_FRESH_MS, default 5 min —
 //    long enough for the captain app to sit in the background on the same
 //    phone while the rider orders; the captain heartbeats every ~20s).
-//    Each offer expires after OFFER_TIMEOUT_MS (default 30s) and passes to
+//    Each offer expires after the admin-set offer_timeout_seconds
+//    (app-config; OFFER_TIMEOUT_MS env until set, default 30s) and passes to
 //    the next driver; when nobody is left the trip is honestly 'no_driver'.
+//  - App-config (admin remote controls, fixed fields only — src/app-config.js):
+//    maintenance, section toggles, voice order, verified-only dispatch and
+//    the offer timeout are ENFORCED here, never trusted to the client.
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { WebSocketServer } from 'ws';
@@ -28,6 +32,8 @@ import { requestOtp, verifyOtp } from './otp.js';
 import { sendPush, notifyTripEvent } from './notify.js';
 import { fcmConfigured } from './fcm.js';
 import { ticketPriceAutoUpdateStatus, refreshTicketPricesFromSource } from './ticket-price-source.js';
+import { getAppConfig, appConfigPayload, updateAppConfig, offerTimeoutMs,
+  listAdminAudit, MAINTENANCE_DEFAULT_MESSAGE } from './app-config.js';
 
 seedIfEmpty();
 runDemoCleanup(); // remove old seeded demo drivers/feed from existing DBs (once, exact-match)
@@ -166,13 +172,29 @@ function locationFresh(d, now = Date.now()) {
 // A driver who may be offered work / counted in availability right now:
 // real (never demo), not suspended, online, fresh GPS, in region scope.
 function eligibleDrivers({ vehicleTypeKey = null, regionId = null } = {}) {
+  const cfg = getAppConfig();
+  // Captain maintenance: nobody receives offers (availability honestly 0).
+  if (cfg.maintenance.captain.enabled) return [];
   let sql = "SELECT * FROM drivers WHERE is_demo=0 AND status='approved' AND online=1 AND lat IS NOT NULL AND lng IS NOT NULL";
+  // Verified-only dispatch: only badge-verified captains are offered work.
+  if (cfg.captain.verified_only_dispatch) sql += ' AND verified=1';
   const params = [];
   if (vehicleTypeKey) { sql += ' AND vehicle_type_key=?'; params.push(vehicleTypeKey); }
   const scope = regionScopeIds(regionId);
   if (scope) { sql += ` AND region_id IN (${scope.map(() => '?').join(',')})`; params.push(...scope); }
   const now = Date.now();
   return all(sql, ...params).filter((d) => locationFresh(d, now));
+}
+// Maintenance gate (app-config): 403 {error:'maintenance', message} for the
+// named app when the admin turned it on. Admin is never blocked. Returns
+// null when the app is not in maintenance (or the caller is admin).
+function maintenanceGate(app, auth) {
+  if (auth && auth.role === 'admin') return null;
+  const m = getAppConfig().maintenance[app];
+  if (!m || !m.enabled) return null;
+  return { status: 403, error: 'maintenance', app,
+    message: m.message || MAINTENANCE_DEFAULT_MESSAGE,
+    maintenance: { enabled: true, message: m.message || MAINTENANCE_DEFAULT_MESSAGE } };
 }
 function validCoords(lat, lng) {
   return Number.isFinite(Number(lat)) && Number.isFinite(Number(lng)) &&
@@ -296,18 +318,21 @@ function offerNextDriver(trip) {
     .map((d) => ({ d, dist: haversineKm(trip.from_lat, trip.from_lng, d.lat, d.lng) }))
     .sort((a, b) => a.dist - b.dist);
   if (!ranked.length) {
-    run(`UPDATE trips SET status='no_driver', offer_status='none_available',
+    const noDriverReason = getAppConfig().maintenance.captain.enabled
+      ? 'maintenance' : 'none_available';
+    run(`UPDATE trips SET status='no_driver', offer_status=?,
            current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`,
-      nowIso(), trip.id);
+      noDriverReason, nowIso(), trip.id);
     const t = getTrip(trip.id);
     broadcastTrip(t);
     notifyTripEvent(t, 'لا يوجد سواق متاح', 'لا يوجد سواق متاح من هذا النوع الآن. حاول مرة أخرى.');
-    return { offered: false, reason: 'none_available' };
+    return { offered: false, reason: noDriverReason };
   }
   const next = ranked[0].d;
   offered.push(next.id);
   const offeredAt = new Date();
-  const expiresAt = new Date(offeredAt.getTime() + config.offerTimeoutMs);
+  const timeoutMs = offerTimeoutMs();
+  const expiresAt = new Date(offeredAt.getTime() + timeoutMs);
   run(`UPDATE trips SET status='offered', offer_status='pending', current_offer_driver_id=?,
       offered_driver_ids=?, driver_id=NULL, offered_at=?, offer_expires_at=?, updated_at=? WHERE id=?`,
     next.id, JSON.stringify(offered), offeredAt.toISOString(), expiresAt.toISOString(), nowIso(), trip.id);
@@ -315,7 +340,8 @@ function offerNextDriver(trip) {
   broadcastTrip(t);
   emitToTrip(trip.id, { type: 'trip.offered', trip: publicTrip(t), driver: publicDriver(next), distance_km: +ranked[0].dist.toFixed(2) });
   sendPush({ subjectRole: 'driver', subjectId: next.id, tripId: trip.id, title: 'طلب جديد', body: `طلب ${trip.kind} في منطقتك` });
-  return { offered: true, driver: publicDriver(next), offer_expires_at: expiresAt.toISOString() };
+  return { offered: true, driver: publicDriver(next), offer_expires_at: expiresAt.toISOString(),
+    offer_timeout_seconds: Math.round(timeoutMs / 1000) };
 }
 
 // Offer expiry: a driver who does not answer within OFFER_TIMEOUT_MS loses
@@ -363,6 +389,7 @@ const PUBLIC_ROUTES = new Set([
   'GET /api/v1/feed/posts',
   'GET /api/v1/travel-offices',
   'GET /api/v1/ticket-prices',
+  'GET /api/v1/app-config',
   'GET /api/v1/shared/vehicles',
   'POST /api/v1/drivers/register',
   'POST /drivers/register',
@@ -548,6 +575,10 @@ function updateDriverPresence(params, body, auth) {
       : d.status === 'rejected' ? 'account_rejected' : 'driver_suspended';
     return { status: 403, error, reason: d.status_reason || d.reject_reason || '', driver: selfDriver(d) };
   }
+  if (wantOnline && d.online !== 1) {
+    const maint = maintenanceGate('captain', auth);
+    if (maint) return { ...maint, driver: selfDriver(d) };
+  }
   const hasCoords = body.lat !== undefined && body.lng !== undefined && body.lat !== null && body.lng !== null;
   if (hasCoords && !validCoords(body.lat, body.lng)) return { status: 400, error: 'invalid_coordinates' };
   const lat = hasCoords ? Number(body.lat) : d.lat;
@@ -600,6 +631,9 @@ route('GET', '/drivers/me/status', driverMeStatus);
 function requestVehicleChange(req, params, body, auth) {
   const d = driverFromAuth(auth);
   if (!d) return { status: 403, error: 'driver_token_required' };
+  if (!getAppConfig().captain_sections.vehicle_change) {
+    return { status: 403, error: 'section_disabled', section: 'vehicle_change' };
+  }
   if (d.status === 'pending') return { status: 403, error: d.held ? 'account_held' : 'account_pending', reason: d.status_reason || '', driver: selfDriver(d) };
   if (d.status === 'rejected') return { status: 403, error: 'account_rejected', reason: d.reject_reason || '', driver: selfDriver(d) };
   if (d.status === 'suspended') return { status: 403, error: 'driver_suspended', reason: d.status_reason || '', driver: selfDriver(d) };
@@ -746,8 +780,24 @@ function riderOrderGate(body, auth) {
 
 // Trips
 route('POST', '/api/v1/trips', (req, params, body, auth) => {
+  const maint = maintenanceGate('rider', auth);
+  if (maint) return maint;
   const gate = riderOrderGate(body, auth);
   if (gate.error) return gate;
+  const appCfg = getAppConfig();
+  if (body.voice_request &&
+      (!appCfg.rider.voice_order_enabled || !appCfg.rider_sections.voice_order)) {
+    return { status: 403, error: 'voice_order_disabled' };
+  }
+  // Section toggles are enforced, not just hidden in the UI. Voice orders
+  // are governed by the voice flags above, not the rides section.
+  const sectionByKind = { ride: 'rides', shipping: 'shipping',
+    order: 'orders', shared: 'shared' };
+  const section = sectionByKind[body.kind || 'ride'];
+  if (!body.voice_request && section && appCfg.rider_sections[section] === false &&
+      !(auth && auth.role === 'admin')) {
+    return { status: 403, error: 'section_disabled', section };
+  }
   const regionId = resolveRegionForPoint(body.region_id || qusRegionId(),
     body.from_lat, body.from_lng);
   const kind = body.kind || 'ride';
@@ -828,6 +878,8 @@ route('POST', '/api/v1/trips/:id/offer/respond', (req, params, body, auth) => {
       trip: publicTrip(getTrip(trip.id)), next_offer: next };
   }
   if (body.decision === 'accept') {
+    const maint = maintenanceGate('captain', auth);
+    if (maint) return { ...maint, trip: publicTrip(trip) };
     run(`UPDATE trips SET status='accepted', offer_status='accepted', driver_id=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
       body.driver_id, nowIso(), trip.id);
     const t = getTrip(trip.id);
@@ -918,9 +970,18 @@ route('POST', '/api/v1/trips/:id/messages', (req, params, body, auth) => {
   const trip = getTrip(params.id);
   if (!trip) return { status: 404, error: 'trip_not_found' };
   if (!['text', 'voice', 'photo'].includes(body.kind)) return { status: 400, error: 'bad_kind' };
+  // Auth role wins over the body claim (no claiming 'admin' to bypass the
+  // chat toggle); anonymous pilot requests fall back to the body role.
+  const senderRole = ['rider', 'driver', 'admin'].includes(auth.role)
+    ? auth.role : (body.sender_role || 'rider');
+  const chatCfg = getAppConfig();
+  if ((senderRole === 'rider' && !chatCfg.rider_sections.chat) ||
+      (senderRole === 'driver' && !chatCfg.captain_sections.chat)) {
+    return { status: 403, error: 'chat_disabled' };
+  }
   const id = randomUUID();
   run('INSERT INTO trip_messages (id, trip_id, sender_role, sender_id, kind, body, media_meta) VALUES (?,?,?,?,?,?,?)',
-    id, trip.id, body.sender_role || (['rider', 'driver', 'admin'].includes(auth.role) ? auth.role : 'rider'), body.sender_id || auth.subjectId, body.kind, body.body || '', body.media_meta || '');
+    id, trip.id, senderRole, body.sender_id || auth.subjectId, body.kind, body.body || '', body.media_meta || '');
   const m = row('SELECT * FROM trip_messages WHERE id=?', id);
   emitToTrip(trip.id, { type: 'chat.message', trip_id: trip.id, message: m });
   return { status: 201, message: m };
@@ -939,8 +1000,13 @@ route('GET', '/api/v1/shared/vehicles', (req) => {
   return { region_id: regionId, vehicles: out };
 });
 route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
+  const maint = maintenanceGate('rider', auth);
+  if (maint) return maint;
   const gate = riderOrderGate(body, auth);
   if (gate.error) return gate;
+  if (!getAppConfig().rider_sections.shared && !(auth && auth.role === 'admin')) {
+    return { status: 403, error: 'section_disabled', section: 'shared' };
+  }
   const regionId = body.region_id || qusRegionId();
   const sharedType = body.vehicle_type_key || 'microbus';
   // Seat requests do not require an agreed price up front, but one that is
@@ -1807,6 +1873,49 @@ for (const action of ['suspend', 'pending', 'activate', 'delete']) {
   route('POST', `/api/v1/admin/riders/:id/${action}`, adminRiderAction(action));
   route('POST', `/admin/riders/:id/${action}`, adminRiderAction(action));
 }
+// App-config (admin remote controls — fixed safe fields only, see
+// src/app-config.js). Public read: apps need it before/without login
+// (maintenance banner, sections, support contacts, min version), even with
+// REQUIRE_AUTH=true. Writes are admin-token only, partial-merge, validated,
+// audited, and broadcast to every socket as app_config_updated.
+route('GET', '/api/v1/app-config', () => appConfigPayload());
+function adminGetAppConfig(req, params, body, auth) {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  return appConfigPayload();
+}
+route('GET', '/api/v1/admin/app-config', adminGetAppConfig);
+route('GET', '/admin/app-config', adminGetAppConfig);
+function adminPutAppConfig(req, params, body, auth) {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const captainMaintWas = getAppConfig().maintenance.captain.enabled;
+  const result = updateAppConfig(body, auth.subjectId || 'admin');
+  if (result.error) return { status: 400, ...result };
+  // Captain maintenance just turned ON: pending offers end honestly now
+  // (no_driver) instead of hanging until their timeout — nobody may accept.
+  let maintenancePassedOffers = 0;
+  if (!captainMaintWas && result.config.maintenance.captain.enabled) {
+    const pending = all("SELECT * FROM trips WHERE status='offered'");
+    for (const t of pending) {
+      run("UPDATE trips SET offer_status='maintenance', updated_at=? WHERE id=?",
+        nowIso(), t.id);
+      offerNextDriver(getTrip(t.id));
+      maintenancePassedOffers++;
+    }
+  }
+  broadcastAll({ type: 'app_config_updated', config: result.config,
+    updated_at: result.updated_at });
+  return { config: result.config, updated_at: result.updated_at,
+    updated: result.updated, changes: result.changes,
+    maintenance_passed_offers: maintenancePassedOffers };
+}
+route('PUT', '/api/v1/admin/app-config', adminPutAppConfig);
+route('PUT', '/admin/app-config', adminPutAppConfig);
+function adminAuditList(req, params, body, auth) {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  return { audit: listAdminAudit(req.query.limit) };
+}
+route('GET', '/api/v1/admin/audit', adminAuditList);
+route('GET', '/admin/audit', adminAuditList);
 route('GET', '/api/v1/admin/settings', (req, params, body, auth) => {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
   const rows = all('SELECT * FROM admin_settings');
@@ -1994,6 +2103,13 @@ wss.on('connection', (ws, req) => {
       emitToTrip(msg.trip_id, { type: 'trip.location', trip_id: msg.trip_id, lat: msg.lat, lng: msg.lng, driver_id: msg.driver_id || null });
     }
     if (msg.type === 'chat' && msg.trip_id && msg.kind) {
+      const chatCfg = getAppConfig();
+      if ((role === 'rider' && !chatCfg.rider_sections.chat) ||
+          (role === 'driver' && !chatCfg.captain_sections.chat) ||
+          (role === 'captain' && !chatCfg.captain_sections.chat)) {
+        ws.send(JSON.stringify({ type: 'error', error: 'chat_disabled' }));
+        return;
+      }
       const id = randomUUID();
       run('INSERT INTO trip_messages (id, trip_id, sender_role, sender_id, kind, body, media_meta) VALUES (?,?,?,?,?,?,?)',
         id, msg.trip_id, role, subjectId, msg.kind, msg.body || '', msg.media_meta || '');

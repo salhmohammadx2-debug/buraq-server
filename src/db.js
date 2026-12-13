@@ -279,6 +279,24 @@ CREATE TABLE IF NOT EXISTS train_prices (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- App-config: admin's fixed remote controls over rider/captain apps.
+-- One row per top-level section (JSON value), merged over code defaults in
+-- src/app-config.js. No rows = defaults = pre-feature behavior.
+CREATE TABLE IF NOT EXISTS app_config (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Admin audit log: who did what (app-config updates), payload summary, when.
+CREATE TABLE IF NOT EXISTS admin_audit (
+  id TEXT PRIMARY KEY,
+  who TEXT NOT NULL DEFAULT 'admin',
+  action TEXT NOT NULL,
+  payload TEXT NOT NULL DEFAULT '{}',
+  ts TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS notifications_log (
   id TEXT PRIMARY KEY,
   subject_role TEXT NOT NULL,

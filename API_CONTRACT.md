@@ -14,7 +14,7 @@ means changing this one address — no app rebuild.
   `REQUIRE_AUTH=true`, everything requires a valid token EXCEPT the public
   bootstrap routes, which never need one: `GET /health`, `/version`,
   regions/vehicle-types/fares/drivers/availability/places-public/feed/
-  shared-vehicles/travel-offices/ticket-prices reads, and
+  shared-vehicles/travel-offices/ticket-prices/app-config reads, and
   `POST /drivers/register`, `/auth/register`,
   `/auth/otp/request`, `/auth/otp/verify` (a new captain/rider has no token
   until registration issues one). Auth failures are `401
@@ -36,8 +36,13 @@ means changing this one address — no app rebuild.
 - Dispatch rule: sequential, nearest driver first, one driver at a time, never
   broadcast. Only REAL registered drivers who are approved by the admin,
   online, and have a fresh GPS fix (≤5 min) are ever offered work or counted
-  in availability. Each offer expires after 30s (`OFFER_TIMEOUT_MS`) and
-  passes to the next driver; when nobody remains the trip is `no_driver`.
+  in availability. Each offer expires after the admin-set
+  `captain.offer_timeout_seconds` in app-config (default 30s; the
+  `OFFER_TIMEOUT_MS` env applies until the admin sets it) and passes to the
+  next driver; when nobody remains the trip is `no_driver`. With
+  `captain.verified_only_dispatch` on, only badge-verified captains are
+  offered work or counted in availability. Captain maintenance stops all
+  offers; rider maintenance blocks trip creation (see App-config).
 - No demo data: the seed creates only regions + vehicle types/fares. Drivers
   exist only by captain registration; feed posts only from the admin. A boot
   migration removes the old seeded demo drivers/feed posts from existing
@@ -124,7 +129,10 @@ documents?: {…metadata}, region_id?, vehicle_model?, plate? }`
 Header: `Authorization: Bearer <driver token>` (or admin token) — required.
 Body: `{ online?: bool, lat?, lng? }` → `{ driver: DriverSelf }`.
 Going online needs coordinates (in this call or already stored), else
-`400 location_required`. Only `approved` captains may go online/publish
+`400 location_required`. Under captain maintenance (app-config) an
+offline→online transition → `403 { error: "maintenance", message }`
+(admin token exempt; already-online captains may heartbeat, going offline
+is always allowed). Only `approved` captains may go online/publish
 location: pending → `403 account_pending`, rejected →
 `403 account_rejected`, suspended → `403 driver_suspended`.
 No/wrong token → `403 driver_token_required`.
@@ -232,11 +240,22 @@ Body:
     A valid conventional trip's `fare` equals the agreed price.
 - `voice_request=true`: the nearest driver auto-accepts at once; the driver
   determines the destination from the voice recording (see `set-destination`).
+  Blocked with `403 voice_order_disabled` when app-config
+  `rider.voice_order_enabled` or `rider_sections.voice_order` is off.
+- App-config gates (admin exempt): rider maintenance →
+  `403 { error: "maintenance", message }`; a disabled section for the trip
+  kind (`rides|shipping|orders|shared`) → `403 { error: "section_disabled",
+  section }` (voice orders are governed by the voice flags, not `rides`).
+  The same maintenance/section gates apply to `POST /shared/request`;
+  captain maintenance also blocks offer `accept` (`403 maintenance`) and
+  ends pending offers as `no_driver`/`offer_status: "maintenance"`.
 → `201 { trip, offer: { offered, driver?, offer_expires_at? | reason } }` — the
 trip is immediately offered to the nearest eligible real driver of that type
 in the region. If none is eligible (or all reject/time out) the trip status
 is `no_driver` with `offer: { offered: false, reason: "none_available" }`.
-Trip fields include `offered_at` and `offer_expires_at` (30s offer window).
+Trip fields include `offered_at` and `offer_expires_at` (offer window =
+app-config `captain.offer_timeout_seconds`, default 30s; the `offer` object
+carries `offer_timeout_seconds`).
 
 ### `GET /api/v1/trips/:id`
 → `{ trip, driver, offered_driver, confirmations: [] }`
@@ -459,6 +478,85 @@ configured (`FCM_PROJECT_ID` + `FCM_SERVICE_ACCOUNT_JSON` /
 subject has a registered device token — then it is really sent via the
 FCM HTTP v1 API. Otherwise channel is `stub` and nothing was sent.
 
+## App-config (admin remote controls — fixed safe fields only)
+
+The admin's controls over the rider/captain apps. ONLY the fields below
+exist — unknown keys are rejected (`400 unknown_config_key`), there is no
+arbitrary code/command execution. Stored per top-level section in
+`app_config`, merged over these defaults (no rows = defaults = original
+behavior). Every successful admin PUT is audited (`admin_audit`) and
+broadcast to ALL WebSocket sockets as
+`{ type: "app_config_updated", config, updated_at }`.
+
+### `GET /api/v1/app-config` (public — no token, even `REQUIRE_AUTH=true`)
+### `GET /api/v1/admin/app-config` — admin only (alias `/admin/app-config`)
+→ `{ config, updated_at }` (`updated_at: null` until the first admin PUT).
+Exact shape with defaults:
+```json
+{
+  "rider_sections": { "rides": true, "shipping": true, "orders": true,
+    "shared": true, "travel": true, "metro": true, "voice_order": true,
+    "chat": true, "favorites": true },
+  "captain_sections": { "chat": true, "vehicle_change": true, "earnings": true },
+  "announcement": { "rider": { "enabled": false, "text": "" },
+                    "captain": { "enabled": false, "text": "" } },
+  "maintenance": {
+    "rider":   { "enabled": false, "message": "التطبيق في صيانة دلوقتي، حاول تاني بعد شوية." },
+    "captain": { "enabled": false, "message": "التطبيق في صيانة دلوقتي، حاول تاني بعد شوية." } },
+  "support": { "whatsapp_number": "", "website_url": "" },
+  "texts": { "greeting": "أهلاً بيك في بُراق",
+    "about_short": "بُراق — مشاوير محافظة قنا، بداية من مركز قوص. الدفع كاش فقط.",
+    "cash_notice": "الدفع كاش فقط" },
+  "min_version": { "rider": "", "captain": "",
+    "update_message": "في نسخة أحدث من التطبيق، حدّث عشان تكمل." },
+  "captain": { "offer_timeout_seconds": 30, "subscription_amount_egp": null,
+    "verified_only_dispatch": false },
+  "rider": { "voice_order_enabled": true }
+}
+```
+
+### `PUT /api/v1/admin/app-config` — admin only (alias `/admin/app-config`)
+Partial body: only the named fields change (deep merge), e.g.
+`{ "maintenance": { "rider": { "enabled": true } } }` keeps the message.
+→ `{ config, updated_at, updated: [top-level keys], changes:
+{ "path.to.field": { from, to } }, maintenance_passed_offers }`.
+Validation (whole PUT rejected, nothing stored, no audit row):
+booleans must be JSON booleans; texts are trimmed strings with max lengths
+(announcement/maintenance/update_message 500, greeting/cash_notice 200,
+about_short 1000); an enabled announcement needs non-empty text
+(`announcement_text_required`); `support.whatsapp_number` is `""` or a
+mobile number — Egyptian (`010…`, `+20…`, Arabic-Indic digits accepted) or
+international with country code (`+44…`) — stored digits-only international
+(`201012345678`, wa.me-ready), landlines rejected
+(`invalid_whatsapp_number`); `support.website_url` is `""` or an `https://`
+URL (`invalid_website_url`); `min_version.rider|captain` is `""` or dotted
+digits (`1.2.0`, `invalid_version`); `captain.offer_timeout_seconds` is an
+integer 10–120; `captain.subscription_amount_egp` is `null` (unset) or
+0–100000. Empty body → `400 empty_update`.
+
+Server-side enforcement (never trust the client; admin exempt):
+- `maintenance.rider.enabled`: `POST /trips` + `POST /shared/request` →
+  `403 { error: "maintenance", message }`. Existing trips continue.
+- `maintenance.captain.enabled`: go-online blocked (`403 maintenance` +
+  message), no new offers (availability honestly 0, trips end `no_driver`
+  with `offer_status: "maintenance"`), offer `accept` blocked, and turning
+  it on immediately passes pending offers to that honest end.
+- `rider.voice_order_enabled` / `rider_sections.voice_order` off: voice
+  trips → `403 voice_order_disabled`.
+- `rider_sections.rides|shipping|orders|shared` off: that trip kind →
+  `403 section_disabled`. `captain_sections.vehicle_change` off:
+  vehicle-change → `403 section_disabled`. `rider_sections.chat` /
+  `captain_sections.chat` off: trip messages (HTTP + WS) →
+  `403 chat_disabled`. The remaining sections (`travel`, `metro`,
+  `favorites`, `earnings`) are UI-visibility controls.
+- `captain.verified_only_dispatch`: dispatch + availability include only
+  badge-verified (`verified: 1`) captains.
+- `captain.offer_timeout_seconds`: the actual dispatch offer window.
+
+### `GET /api/v1/admin/audit?limit=50` — admin only (alias `/admin/audit`)
+→ `{ audit: [{ id, who: "admin", action: "app_config.update",
+payload: { keys, changes }, ts }] }`, newest first, `limit` 1–200.
+
 ## Admin (remote config — the admin app controls the rider & captain apps)
 
 All endpoints require an admin token.
@@ -529,7 +627,8 @@ endpoints: id `admin`/`owner` or any admin-token subject →
 
 ### `GET /api/v1/admin/settings` → `{ settings: { key: value } }`
 ### `PUT /api/v1/admin/settings`
-Body: `{ key: value, ... }` → `{ updated: [keys] }` (feature flags, texts, buttons).
+Body: `{ key: value, ... }` → `{ updated: [keys] }`. Legacy free-form store;
+app controls belong in app-config above (validated + audited).
 
 ### `GET`/`PUT` regions — see above; admin writes:
 - `PUT /api/v1/admin/regions/:id` — Body `{ is_active?, is_pilot?, name_ar? }` → `{ region }`
@@ -572,6 +671,8 @@ Server → client events:
   `GET /api/v1/ticket-prices`)
 - `{ type: "fares_updated", vehicle_type, updated_at }` (ALL sockets —
   refetch `GET /api/v1/fares`)
+- `{ type: "app_config_updated", config, updated_at }` (ALL sockets — apply
+  `config` immediately or refetch `GET /api/v1/app-config`)
 
 ## Supervisor (server control — separate process, port 3001)
 
