@@ -37,7 +37,7 @@ export function defaultAppConfig() {
       rider: { enabled: false, message: MAINTENANCE_DEFAULT_MESSAGE },
       captain: { enabled: false, message: MAINTENANCE_DEFAULT_MESSAGE },
     },
-    support: { whatsapp_number: '201103036912', website_url: '' }, // Saleh official support WhatsApp 01103036912
+    support: { whatsapp_number: '201103036912', whatsapp_numbers: ['201103036912', '201275919311'], email: 'Salh.mohammadx2@gmail.com', emails: ['Salh.mohammadx2@gmail.com', 'salh.mohammed.x7@gmail.com'], website_url: '' }, // Saleh official support: 01103036912 + 01275919311
     texts: {
       greeting: 'أهلاً بيك في بُراق',
       about_short: 'بُراق — مشاوير محافظة قنا، بداية من مركز قوص. الدفع كاش فقط.',
@@ -82,7 +82,17 @@ function storedSections() {
 }
 
 export function getAppConfig() {
-  return deepMerge(defaultAppConfig(), storedSections());
+  const cfg = deepMerge(defaultAppConfig(), storedSections());
+  // Keep primary/list in sync whichever the admin edited last.
+  const stored = storedSections().support || {};
+  if (Array.isArray(stored.whatsapp_numbers)) {
+    cfg.support.whatsapp_number = stored.whatsapp_numbers[0] || '';
+  } else if (typeof stored.whatsapp_number === 'string') {
+    cfg.support.whatsapp_numbers = stored.whatsapp_number ? [stored.whatsapp_number] : [];
+  }
+  if (Array.isArray(stored.emails)) cfg.support.email = stored.emails[0] || '';
+  else if (typeof stored.email === 'string') cfg.support.emails = stored.email ? [stored.email] : [];
+  return cfg;
 }
 
 export function appConfigUpdatedAt() {
@@ -119,7 +129,7 @@ const SCHEMA = {
     rider: { enabled: 'bool', message: ['text', 500] },
     captain: { enabled: 'bool', message: ['text', 500] },
   },
-  support: { whatsapp_number: 'whatsapp', website_url: 'https_url' },
+  support: { whatsapp_number: 'whatsapp', whatsapp_numbers: 'whatsapp_list', email: 'email', emails: 'email_list', website_url: 'https_url' },
   texts: { greeting: ['text', 200], about_short: ['text', 1000],
     cash_notice: ['text', 200] },
   min_version: { rider: 'version', captain: 'version',
@@ -164,6 +174,34 @@ function validateLeaf(kind, value, path) {
     case 'whatsapp': {
       const n = normalizeWhatsapp(value);
       return n === null ? bad('invalid_whatsapp_number') : { value: n };
+    }
+    case 'whatsapp_list': {
+      if (!Array.isArray(value) || value.length > 4) return bad('invalid_whatsapp_number');
+      const out = [];
+      for (const item of value) {
+        const n = normalizeWhatsapp(item);
+        if (!n) return bad('invalid_whatsapp_number');
+        if (!out.includes(n)) out.push(n);
+      }
+      return { value: out };
+    }
+    case 'email': {
+      if (typeof value !== 'string') return bad('invalid_email');
+      const t = value.trim();
+      if (t === '') return { value: '' };
+      return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(t) && t.length <= 254
+        ? { value: t } : bad('invalid_email');
+    }
+    case 'email_list': {
+      if (!Array.isArray(value) || value.length > 4) return bad('invalid_email');
+      const out = [];
+      for (const item of value) {
+        if (typeof item !== 'string') return bad('invalid_email');
+        const t = item.trim();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(t) || t.length > 254) return bad('invalid_email');
+        if (!out.includes(t)) out.push(t);
+      }
+      return { value: out };
     }
     case 'https_url': {
       if (typeof value !== 'string') return bad('invalid_website_url');
@@ -246,6 +284,24 @@ export function updateAppConfig(body, who = 'admin') {
   if (v.error) return v;
   const before = getAppConfig();
   const after = deepMerge(before, v.value);
+  // Primary WhatsApp and list stay in sync whichever was edited.
+  if (v.value.support) {
+    if (Array.isArray(v.value.support.whatsapp_numbers)) {
+      after.support.whatsapp_number = v.value.support.whatsapp_numbers[0] || '';
+    } else if (typeof v.value.support.whatsapp_number === 'string') {
+      const n = v.value.support.whatsapp_number;
+      after.support.whatsapp_numbers = n
+        ? [n, ...(before.support.whatsapp_numbers || []).filter((x) => x !== n)]
+        : [];
+    }
+    if (Array.isArray(v.value.support.emails)) {
+      after.support.email = v.value.support.emails[0] || '';
+    } else if (typeof v.value.support.email === 'string') {
+      const e = v.value.support.email;
+      after.support.emails = e
+        ? [e, ...(before.support.emails || []).filter((x) => x !== e)] : [];
+    }
+  }
   // An enabled announcement with no text is a broken banner — reject the
   // whole update (nothing is stored) instead of showing an empty strip.
   for (const app of ['rider', 'captain']) {
