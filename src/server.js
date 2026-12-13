@@ -29,6 +29,12 @@
 //    cannot change mid-trip (pending offer / active trip / shared seats),
 //    and dispatch + availability only ever count/offer captains whose
 //    mode matches the trip kind AND whose vehicle fits that mode.
+//  - Suggestions 11/12/14/15 (src/growth.js): peak-time demand alerts with
+//    admin-configurable Qus patterns + live demand; discount coupons
+//    (admin CRUD, first-ride/limits/window rules, fare stays gross and
+//    payable_egp is the cash price); mutual rider<->captain blocks that
+//    dispatch/availability/shared matching always exclude both ways;
+//    admin demand statistics by Cairo hour/day/place/section.
 //  - App-config (admin remote controls, fixed fields only — src/app-config.js):
 //    maintenance, section toggles, voice order, verified-only dispatch and
 //    the offer timeout are ENFORCED here, never trusted to the client.
@@ -50,6 +56,11 @@ import { fcmConfigured } from './fcm.js';
 import { ticketPriceAutoUpdateStatus, fetchMetroFares, METRO_FARE_SOURCE_NAME } from './ticket-price-source.js';
 import { getAppConfig, appConfigPayload, updateAppConfig, offerTimeoutMs,
   listAdminAudit, MAINTENANCE_DEFAULT_MESSAGE } from './app-config.js';
+import { registerGrowthRoutes, isBlockedPair, blockedDriverIdsForRider,
+  validateCoupon, reserveCouponForTrip, refreshTripDiscount,
+  syncCouponForTrip, reactivateCouponForTrip, couponViewForTrip,
+  tripCouponBasisFare, peakAlertsPayload, checkPeakTransitions,
+  ensurePeakSeed } from './growth.js';
 
 seedIfEmpty();
 runDemoCleanup(); // remove old seeded demo drivers/feed from existing DBs (once, exact-match)
@@ -187,7 +198,7 @@ function adminAccountView(a) {
 // in UTC; the apps display them as-is.
 function driverEarnings(driverId) {
   const sum = (where, ...params) => {
-    const r = row(`SELECT COUNT(*) AS trips, COALESCE(SUM(COALESCE(fare, agreed_price, 0)),0) AS total
+    const r = row(`SELECT COUNT(*) AS trips, COALESCE(SUM(COALESCE(payable_egp, fare, agreed_price, 0)),0) AS total
                    FROM trips WHERE driver_id=? AND status='completed' ${where}`, driverId, ...params);
     return { trips: r.trips, total_egp: +Number(r.total).toFixed(2) };
   };
@@ -360,7 +371,7 @@ function activeVehicleTypeRow(key) {
 // a motorcycle captain in 'orders' mode is never offered a passenger ride
 // and never counted in passenger availability (and vice versa).
 function eligibleDrivers({ vehicleTypeKey = null, regionId = null, forDispatch = false,
-    kind = null, workMode = null } = {}) {
+    kind = null, workMode = null, riderId = null } = {}) {
   const cfg = getAppConfig();
   // Captain maintenance: nobody receives offers (availability honestly 0).
   if (cfg.maintenance.captain.enabled) return [];
@@ -380,6 +391,14 @@ function eligibleDrivers({ vehicleTypeKey = null, regionId = null, forDispatch =
   // Verified-only dispatch: only badge-verified captains are offered work.
   if (cfg.captain.verified_only_dispatch) sql += ' AND verified=1';
   if (vehicleTypeKey) { sql += ' AND vehicle_type_key=?'; params.push(vehicleTypeKey); }
+  // Mutual block (suggestion 14): a blocked pair is never matched, in
+  // either direction, whoever created the block.
+  if (riderId) {
+    sql += ` AND NOT EXISTS (SELECT 1 FROM user_blocks WHERE
+      (blocker_role='rider' AND blocker_id=? AND blocked_role='driver' AND blocked_id=drivers.id)
+      OR (blocker_role='driver' AND blocker_id=drivers.id AND blocked_role='rider' AND blocked_id=?))`;
+    params.push(riderId, riderId);
+  }
   const mode = workMode || (kind ? WORK_MODE_BY_KIND[kind] : null);
   if (mode && WORK_MODES.includes(mode)) {
     const vehicles = WORK_MODE_VEHICLES[mode];
@@ -439,6 +458,16 @@ function publicTrip(t) {
       weight_kg: t.weight_kg ?? null, distance_km: t.distance_km ?? null };
   }
   if (t.kind === 'order') out.order_pricing = orderPricingView(t.distance_km);
+  // Coupon (suggestion 12): fare stays GROSS; payable is the cash price.
+  const coupon = couponViewForTrip(t);
+  const grossFare = t.kind === 'shared' ? out.fare : (t.fare ?? null);
+  out.coupon = coupon;
+  out.coupon_code = t.coupon_code || '';
+  out.coupon_status = t.coupon_status || '';
+  out.fare_before_discount_egp = coupon ? coupon.fare_before_discount_egp : grossFare;
+  out.discount_egp = coupon ? coupon.discount_egp : 0;
+  out.payable_egp = coupon ? coupon.payable_egp : grossFare;
+  out.fare_after_discount_egp = out.payable_egp;
   return out;
 }
 function vehicleTypeFor(regionId, vehicleKey) {
@@ -588,6 +617,8 @@ function refreshSharedGroup(driverId) {
     const per = total == null || count === 0 ? null : round2(total / count);
     run('UPDATE trips SET fare=?, passenger_count=?, total_fare=?, updated_at=? WHERE id=?',
       per, count || null, total, nowIso(), seat.id);
+    // A seat's coupon discounts its (just changed) share, capped by it.
+    if (seat.coupon_code) refreshTripDiscount(seat.id);
   }
   for (const seat of seats) broadcastTrip(getTrip(seat.id));
   if (seats.length) {
@@ -727,6 +758,7 @@ function offerNextDriver(trip) {
     run(`UPDATE trips SET status='no_driver', offer_status='vehicle_type_retired',
            current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`,
       nowIso(), trip.id);
+    syncCouponForTrip(getTrip(trip.id));
     const t = getTrip(trip.id);
     broadcastTrip(t);
     notifyTripEvent(t, 'لا يوجد سواق متاح', 'لا يوجد سواق متاح من هذا النوع الآن. حاول مرة أخرى.');
@@ -735,7 +767,8 @@ function offerNextDriver(trip) {
   const offered = JSON.parse(trip.offered_driver_ids || '[]');
   // Mode + vehicle: only captains currently taking this kind of work.
   const drivers = eligibleDrivers({ vehicleTypeKey: trip.vehicle_type_key,
-    regionId: trip.region_id, forDispatch: true, kind: trip.kind });
+    regionId: trip.region_id, forDispatch: true, kind: trip.kind,
+    riderId: trip.rider_id || null });
   const ranked = drivers
     .filter((d) => !offered.includes(d.id))
     .map((d) => ({ d, dist: haversineKm(trip.from_lat, trip.from_lng, d.lat, d.lng) }))
@@ -746,6 +779,7 @@ function offerNextDriver(trip) {
     run(`UPDATE trips SET status='no_driver', offer_status=?,
            current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`,
       noDriverReason, nowIso(), trip.id);
+    syncCouponForTrip(getTrip(trip.id)); // released, never burned
     const t = getTrip(trip.id);
     broadcastTrip(t);
     notifyTripEvent(t, 'لا يوجد سواق متاح', 'لا يوجد سواق متاح من هذا النوع الآن. حاول مرة أخرى.');
@@ -936,7 +970,7 @@ route('GET', '/api/v1/fares', (req) => {
 });
 
 // Drivers (public view never includes phone numbers or documents)
-route('GET', '/api/v1/drivers', (req) => {
+route('GET', '/api/v1/drivers', (req, params, body, auth) => {
   const { region_id, vehicle_type_key, online } = req.query;
   // Optional work-mode filter (?work_mode=orders or ?kind=order): only
   // captains currently taking that kind of work, vehicle-compatible.
@@ -963,6 +997,12 @@ route('GET', '/api/v1/drivers', (req) => {
   let drivers = all(sql, ...p);
   // "Online" honestly means online AND fresh GPS (same rule as dispatch).
   if (online === '1') drivers = drivers.filter((d) => locationFresh(d));
+  // A rider never sees a captain he blocked (or who blocked him) as an
+  // available vehicle — they can never be matched (suggestion 14).
+  if (auth && auth.role === 'rider') {
+    const blocked = blockedDriverIdsForRider(auth.subjectId);
+    if (blocked.size) drivers = drivers.filter((d) => !blocked.has(d.id));
+  }
   return { drivers: drivers.map(publicDriver) };
 });
 route('POST', '/api/v1/drivers', (req, params, body, auth) => {
@@ -1412,7 +1452,7 @@ route('POST', '/drivers/me/vehicle-change', requestVehicleChange);
 // Every entry also carries the full per-mode breakdown (work_modes) and
 // online_total_count (all modes) so apps can render any section honestly.
 const ETA_SPEED_KMH = { 'tuk-tuk': 25, motorcycle: 35, 'private-car': 40, tricycle: 25, 'quarter-truck': 35, microbus: 35 };
-function availability(req) {
+function availability(req, params, body, auth) {
   const hasCoords = req.query.lat !== undefined || req.query.lng !== undefined;
   if (hasCoords && !validCoords(req.query.lat, req.query.lng)) return { status: 400, error: 'invalid_coordinates' };
   if ((req.query.work_mode && !WORK_MODES.includes(req.query.work_mode)) ||
@@ -1428,7 +1468,10 @@ function availability(req) {
     AND key NOT IN (${RETIRED_MARKS}) ORDER BY section, key`, regionId, ...RETIRED_VEHICLE_TYPE_KEYS);
   const byKey = new Map();
   for (const r of typeRows) { if (!byKey.has(r.key) || r.region_id) byKey.set(r.key, r); }
-  const drivers = eligibleDrivers({ regionId });
+  const availRiderId = auth && auth.role === 'rider' ? auth.subjectId
+    : (auth && (auth.role === 'admin' || auth.via === 'permissive-pilot')
+      ? (req.query.rider_id || null) : null);
+  const drivers = eligibleDrivers({ regionId, riderId: availRiderId });
   const sectionMode = { ride: 'passengers', shipping: 'shipping', shared: 'microbus_trips' };
   const availabilityList = [...byKey.values()].map((vt) => {
     const ofType = drivers.filter((d) => d.vehicle_type_key === vt.key);
@@ -1460,9 +1503,13 @@ function availability(req) {
       nearest_distance_km: nearestKm == null ? null : +nearestKm.toFixed(2),
     };
   });
+  const peak = peakAlertsPayload({ regionId,
+    kind: requestedMode ? KIND_BY_WORK_MODE[requestedMode] : null,
+    qusRegionId: qusRegionId() });
   return { region_id: regionId,
     ...(requestedMode ? { work_mode: requestedMode, kind: KIND_BY_WORK_MODE[requestedMode] } : {}),
-    availability: availabilityList };
+    availability: availabilityList,
+    peak_alerts: peak.active_alerts, demand: peak.demand };
 }
 route('GET', '/api/v1/availability', availability);
 route('GET', '/availability', availability);
@@ -2057,6 +2104,19 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
         offer: { offered: t.status === 'offered' } };
     }
   }
+  // Coupon (suggestion 12): validated against the gross fare (shared =
+  // one passenger's starting share; shipping defers min-fare to the
+  // accepted quote). An invalid code fails the order honestly — never
+  // silently dropped, never silently full-price.
+  let couponCheck = null;
+  if (body.coupon_code !== undefined && body.coupon_code !== null &&
+      body.coupon_code !== '') {
+    const basisFare = kind === 'shared' ? (priced.total ?? null) : fare;
+    couponCheck = validateCoupon({ code: body.coupon_code,
+      riderId: gate.riderId, kind, vehicleTypeKey: body.vehicle_type_key,
+      regionId, fare: basisFare });
+    if (couponCheck.error) return couponCheck;
+  }
   const id = randomUUID();
   run(`INSERT INTO trips (id, kind, rider_id, region_id, vehicle_type_key, status, from_name, from_lat, from_lng,
       to_name, to_lat, to_lng, distance_km, fare, agreed_price, pricing_mode,
@@ -2071,6 +2131,10 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
     kind === 'shared' ? 1 : null,
     weightKg, cargoType, cargo, body.voice_request ? 1 : 0);
   let trip = getTrip(id);
+  if (couponCheck) {
+    reserveCouponForTrip(trip, couponCheck.coupon);
+    trip = getTrip(id);
+  }
   // Voice requests: nearest driver auto-accepts at once (driver determines
   // the place) — except shipping, where the owner must quote first and the
   // customer must accept, and shared, where seats fill on one vehicle.
@@ -2086,6 +2150,11 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
   }
   const view = publicTrip(trip);
   return { status: 201, trip: view, offer: offered,
+    coupon: view.coupon, discount_egp: view.discount_egp,
+    payable_egp: view.payable_egp,
+    peak_alerts: peakAlertsPayload({ regionId, kind,
+      vehicleTypeKey: body.vehicle_type_key,
+      qusRegionId: qusRegionId() }).active_alerts,
     ...(kind === 'shared' ? { total: view.total, per_passenger: view.per_passenger,
       passenger_count: view.passenger_count, fare_split: view.fare_split } : {}),
     ...(kind === 'shipping' ? { quote: view.quote, cargo: view.cargo } : {}),
@@ -2205,6 +2274,7 @@ route('POST', '/api/v1/trips/:id/quote/respond', (req, params, body, auth) => {
         driver_id=?, fare=?, agreed_price=?, quote_status='accepted',
         quote_responded_at=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
       trip.quote_driver_id, trip.quote_price, trip.quote_price, ts, ts, trip.id);
+    if (trip.coupon_code) refreshTripDiscount(trip.id);
     const t = getTrip(trip.id);
     const view = publicTrip(t);
     emitToTrip(t.id, { type: 'trip.quote_accepted', trip: view, quote: view.quote });
@@ -2315,8 +2385,10 @@ route('POST', '/api/v1/trips/:id/retry-offer', (req, params, body, auth) => {
   // A retry is a NEW search cycle: previously offered drivers may be offered
   // again (within one cycle they are always excluded).
   run("UPDATE trips SET offered_driver_ids='[]', offer_status='', updated_at=? WHERE id=?", nowIso(), trip.id);
+  const couponRetry = reactivateCouponForTrip(getTrip(trip.id));
   const next = offerNextDriver(getTrip(trip.id));
-  return { trip: publicTrip(getTrip(trip.id)), offer: next };
+  return { trip: publicTrip(getTrip(trip.id)), offer: next,
+    ...(couponRetry ? { coupon_retry: couponRetry } : {}) };
 });
 const PROGRESS_ORDER = ['accepted', 'en_route', 'arrived', 'boarded', 'completed'];
 route('POST', '/api/v1/trips/:id/progress', (req, params, body, auth) => {
@@ -2341,6 +2413,7 @@ route('POST', '/api/v1/trips/:id/progress', (req, params, body, auth) => {
   if (nextIdx < curIdx) return { status: 409, error: 'progress_backwards', trip: publicTrip(trip) };
   if (nextIdx === curIdx) return { trip: publicTrip(trip), idempotent: true };
   run('UPDATE trips SET status=?, updated_at=? WHERE id=?', body.status, nowIso(), trip.id);
+  if (body.status === 'completed') syncCouponForTrip(getTrip(trip.id));
   if (body.status === 'completed' && trip.driver_id) {
     run('UPDATE drivers SET trips_count = trips_count + 1, updated_at=? WHERE id=?', nowIso(), trip.driver_id);
   }
@@ -2363,6 +2436,7 @@ route('POST', '/api/v1/trips/:id/cancel', (req, params, body, auth) => {
   const cancelledBy = auth && auth.role === 'admin' ? 'admin'
     : auth && auth.role === 'driver' ? 'driver' : 'rider';
   run(`UPDATE trips SET status='cancelled', cancelled_by=?, current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`, cancelledBy, nowIso(), trip.id);
+  syncCouponForTrip(getTrip(trip.id)); // hold released, eligibility kept
   const t = getTrip(trip.id);
   notifyTripEvent(t, 'تم إلغاء المشوار', 'ألغيت المشوار بنفسك.');
   broadcastTrip(t);
@@ -2445,6 +2519,7 @@ route('POST', '/api/v1/trips/:id/set-destination', (req, params, body, auth) => 
     invalidateQuote ? 1 : 0,
     new Date(Date.now() + offerTimeoutMs()).toISOString(),
     nowIso(), trip.id);
+  if (trip.coupon_code) refreshTripDiscount(trip.id);
   const t = getTrip(trip.id);
   broadcastTrip(t);
   if (t.kind === 'shared' && t.driver_id) refreshSharedGroup(t.driver_id);
@@ -2520,7 +2595,7 @@ route('POST', '/api/v1/trips/:id/messages', (req, params, body, auth) => {
 
 // Shared trips: demand/count model (vehicle departs when full; the
 // vehicle total is split among the passengers as seats fill).
-route('GET', '/api/v1/shared/vehicles', (req) => {
+route('GET', '/api/v1/shared/vehicles', (req, params, body, auth) => {
   const regionId = req.query.region_id || qusRegionId();
   let distanceKm = null;
   if (req.query.distance_km !== undefined && req.query.distance_km !== '') {
@@ -2530,7 +2605,8 @@ route('GET', '/api/v1/shared/vehicles', (req) => {
     }
   }
   // Only microbus captains actually in microbus_trips mode take seats.
-  const vehicles = eligibleDrivers({ regionId, kind: 'shared' })
+  const vehicles = eligibleDrivers({ regionId, kind: 'shared',
+      riderId: auth && auth.role === 'rider' ? auth.subjectId : null })
     .filter((v) => SHARED_KEYS.includes(v.vehicle_type_key));
   const out = vehicles.map((v) => {
     const booked = sharedLiveCount(v.id);
@@ -2600,7 +2676,10 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
       ? row('SELECT * FROM drivers WHERE id=? AND is_demo=0', body.driver_id) : null;
     if (!sharedDriver || sharedDriver.status !== 'approved' ||
         sharedDriver.vehicle_type_key !== sharedType ||
-        driverWorkMode(sharedDriver) !== 'microbus_trips') {
+        driverWorkMode(sharedDriver) !== 'microbus_trips' ||
+        isBlockedPair(gate.riderId, sharedDriver.id)) {
+      // Blocked pair answers exactly like any unavailable captain —
+      // neither side learns from this who blocked whom.
       return { status: 400, error: 'driver_not_available' };
     }
     // One seat per rider per vehicle; a full vehicle refuses honestly.
@@ -2642,6 +2721,14 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
       conventional_max_egp: priced.conventional_max_egp ?? null,
       meter_fare: priced.meter_fare ?? undefined };
   }
+  let sharedCouponCheck = null;
+  if (body.coupon_code !== undefined && body.coupon_code !== null &&
+      body.coupon_code !== '') {
+    sharedCouponCheck = validateCoupon({ code: body.coupon_code,
+      riderId: gate.riderId, kind: 'shared', vehicleTypeKey: sharedType,
+      regionId, fare: priced.total ?? null });
+    if (sharedCouponCheck.error) return sharedCouponCheck;
+  }
   const id = randomUUID();
   run(`INSERT INTO trips (id, kind, rider_id, region_id, vehicle_type_key, status,
       from_name, from_lat, from_lng, to_name, to_lat, to_lng, distance_km,
@@ -2655,10 +2742,16 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
     sharedDriver ? sharedDriver.id : null,
     priced.total, priced.agreed_price ?? null, priced.pricing_mode || 'meter',
     priced.total, 1);
-  // Joining the vehicle re-splits the total for everyone already seated.
+  if (sharedCouponCheck) {
+    reserveCouponForTrip(getTrip(id), sharedCouponCheck.coupon);
+  }
+  // Joining the vehicle re-splits the total for everyone already seated
+  // (and re-caps this seat's coupon discount to its new share).
   if (sharedDriver) refreshSharedGroup(sharedDriver.id);
   const view = publicTrip(getTrip(id));
-  return { status: 201, trip: view, total: view.total,
+  return { status: 201, trip: view, coupon: view.coupon,
+    discount_egp: view.discount_egp, payable_egp: view.payable_egp,
+    total: view.total,
     per_passenger: view.per_passenger, passenger_count: view.passenger_count,
     fare_split: view.fare_split };
 });
@@ -4135,6 +4228,11 @@ route('POST', '/api/v1/admin/vehicle-types', (req, params, body, auth) => {
   return { status: 201, vehicle_type: created };
 });
 
+// Suggestions 11/12/14/15 routes (peak alerts, coupons, blocks, stats).
+registerGrowthRoutes(route, { adminOnly, cleanText, cleanLongText, parseMoney,
+  boolField, broadcastAll, emitToAdmins, getTrip, offerNextDriver,
+  refreshSharedGroup, qusRegionId });
+
 // ---------- HTTP server ----------
 const server = createServer(async (req, res) => {
   try {
@@ -4294,6 +4392,13 @@ wss.on('connection', (ws, req) => {
 // Offer-timeout sweeper (persisted timestamps => restart-safe).
 sweepExpiredOffers();
 setInterval(sweepExpiredOffers, config.offerSweepMs).unref();
+
+// Peak-alert transitions (suggestion 11): one WS broadcast when an alert
+// window opens and one when the peak starts; primed silently at boot.
+ensurePeakSeed(qusRegionId());
+checkPeakTransitions(broadcastAll, qusRegionId());
+setInterval(() => checkPeakTransitions(broadcastAll, qusRegionId()),
+  60 * 1000).unref();
 
 // Metro fare daily check (admin approval before publish). First check
 // shortly after boot only if the last one is >24h old / never ran.

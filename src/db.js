@@ -251,6 +251,15 @@ CREATE TABLE IF NOT EXISTS trips (
   offer_expires_at TEXT,
   voice_request INTEGER NOT NULL DEFAULT 0,
   cancelled_by TEXT DEFAULT '',
+  -- Discount coupon snapshot on the trip (suggestion 12): fare stays the
+  -- GROSS price (meter floor intact); discount_egp/payable_egp are what
+  -- the rider actually pays in cash. coupon_status: '' (none) |
+  -- reserved | redeemed | released.
+  coupon_id TEXT,
+  coupon_code TEXT NOT NULL DEFAULT '',
+  coupon_status TEXT NOT NULL DEFAULT '',
+  discount_egp REAL,
+  payable_egp REAL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -716,6 +725,92 @@ db.exec(`CREATE INDEX IF NOT EXISTS idx_auth_tokens_subject ON auth_tokens(role,
     console.log(`[migrate] hashed ${legacy.length} legacy plaintext auth token(s); 30-day grace expiry applied`);
   }
 }
+
+// ---------- suggestions 11/12/14/15 migrations (idempotent) ----------
+// Tables live here (CREATE IF NOT EXISTS) so fresh and existing phone DBs
+// both get them on boot, after every table rebuild above.
+db.exec(`
+CREATE TABLE IF NOT EXISTS coupons (
+  id TEXT PRIMARY KEY,
+  code TEXT NOT NULL UNIQUE,
+  title_ar TEXT NOT NULL DEFAULT '',
+  description_ar TEXT NOT NULL DEFAULT '',
+  discount_type TEXT NOT NULL DEFAULT 'percent' CHECK (discount_type IN ('percent','fixed')),
+  discount_value REAL NOT NULL,
+  max_discount_egp REAL,
+  min_fare_egp REAL,
+  starts_at TEXT,
+  ends_at TEXT,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  usage_limit_total INTEGER,
+  usage_limit_per_rider INTEGER NOT NULL DEFAULT 1,
+  first_ride_only INTEGER NOT NULL DEFAULT 0,
+  kinds TEXT NOT NULL DEFAULT '["ride","order"]',
+  vehicle_type_keys TEXT NOT NULL DEFAULT '[]',
+  region_id TEXT REFERENCES regions(id),
+  source TEXT NOT NULL DEFAULT 'admin',
+  deleted_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS coupon_redemptions (
+  id TEXT PRIMARY KEY,
+  coupon_id TEXT NOT NULL REFERENCES coupons(id),
+  code TEXT NOT NULL,
+  rider_id TEXT NOT NULL,
+  trip_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'reserved' CHECK (status IN ('reserved','redeemed','released')),
+  discount_type TEXT NOT NULL,
+  discount_value REAL NOT NULL,
+  max_discount_egp REAL,
+  min_fare_egp REAL,
+  fare_egp REAL,
+  discount_egp REAL,
+  payable_egp REAL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  redeemed_at TEXT,
+  released_at TEXT,
+  release_reason TEXT NOT NULL DEFAULT '',
+  UNIQUE(trip_id)
+);
+CREATE TABLE IF NOT EXISTS user_blocks (
+  id TEXT PRIMARY KEY,
+  blocker_role TEXT NOT NULL CHECK (blocker_role IN ('rider','driver')),
+  blocker_id TEXT NOT NULL,
+  blocked_role TEXT NOT NULL CHECK (blocked_role IN ('rider','driver')),
+  blocked_id TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(blocker_role, blocker_id, blocked_role, blocked_id)
+);
+CREATE TABLE IF NOT EXISTS peak_patterns (
+  id TEXT PRIMARY KEY,
+  name_ar TEXT NOT NULL,
+  message_ar TEXT NOT NULL DEFAULT '',
+  region_id TEXT REFERENCES regions(id),
+  kind TEXT CHECK (kind IS NULL OR kind IN ('ride','shipping','order','shared')),
+  vehicle_type_key TEXT,
+  days_of_week TEXT NOT NULL DEFAULT '[0,1,2,3,4,5,6]',
+  start_time TEXT NOT NULL,
+  end_time TEXT NOT NULL,
+  lead_minutes INTEGER NOT NULL DEFAULT 45,
+  level TEXT NOT NULL DEFAULT 'high' CHECK (level IN ('info','high')),
+  is_active INTEGER NOT NULL DEFAULT 1,
+  source TEXT NOT NULL DEFAULT 'admin',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);`);
+addColumnIfMissing('trips', 'coupon_id', 'TEXT');
+addColumnIfMissing('trips', 'coupon_code', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('trips', 'coupon_status', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('trips', 'discount_egp', 'REAL');
+addColumnIfMissing('trips', 'payable_egp', 'REAL');
+db.exec(`CREATE INDEX IF NOT EXISTS idx_coupon_redemptions_coupon ON coupon_redemptions(coupon_id, status);
+         CREATE INDEX IF NOT EXISTS idx_coupon_redemptions_rider ON coupon_redemptions(rider_id, status);
+         CREATE INDEX IF NOT EXISTS idx_user_blocks_pair ON user_blocks(blocker_role, blocker_id, blocked_role, blocked_id);
+         CREATE INDEX IF NOT EXISTS idx_user_blocks_blocked ON user_blocks(blocked_role, blocked_id);
+         CREATE INDEX IF NOT EXISTS idx_trips_created ON trips(created_at);
+         CREATE INDEX IF NOT EXISTS idx_trips_region_kind_created ON trips(region_id, kind, created_at);`);
 
 export function row(sql, ...params) { return db.prepare(sql).get(...params); }
 export function all(sql, ...params) { return db.prepare(sql).all(...params); }

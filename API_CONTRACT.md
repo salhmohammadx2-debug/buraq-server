@@ -917,6 +917,121 @@ app controls belong in app-config above (validated + audited).
 - Both broadcast `{ type: "fares_updated", vehicle_type, updated_at }` to
   every WebSocket socket.
 
+## Suggestions 11/12/14/15 — peak alerts, coupons, mutual blocks, statistics
+
+(Suggestions 9, 10, 13 are excluded by Saleh and not implemented.)
+
+### 11 — Peak-time demand alerts
+
+- `GET /api/v1/peak-alerts?region_id=&kind=&vehicle_type_key=` — rider/captain/
+  admin token. → `{ timezone: "Africa/Cairo", now_cairo, region_id,
+  active_alerts: [pattern + state + demand], upcoming_alerts: [next 24h],
+  demand }`. Pattern: `{ id, name_ar, message_ar, region_id, kind,
+  vehicle_type_key, days_of_week: [0=Sunday..6], start_time, end_time`
+  (Cairo `HH:MM`, `end<=start` crosses midnight), `lead_minutes, level:
+  info|high, is_active, source, state: { phase: alerting|in_peak|upcoming,
+  starts_in_minutes, ends_in_minutes } }`.
+- `demand` is REAL live data (never invented): `{ trips_last_15m,
+  trips_last_60m, waiting_trips, active_trips, online_captains,
+  demand_per_captain, demand_level: quiet|low|moderate|high|very_high|
+  no_captains, by_kind_last_60m }`. The same `peak_alerts` (active) +
+  `demand` ride along on `GET /api/v1/availability`, and trip creation
+  returns `peak_alerts`.
+- Four Qus default patterns are seeded ONCE (`source: "default_qus"`:
+  morning school/work Sun–Thu 06:45–09:00, midday 12:00–14:30, evening
+  17:00–20:30, Friday prayer 11:30–13:30). They are editable starting
+  patterns, not measured demand; deleting all of them sticks (no reseed).
+- Admin CRUD: `GET/POST /api/v1/admin/peak-patterns`,
+  `PATCH/DELETE /api/v1/admin/peak-patterns/:id` (same fields; `kind` /
+  `vehicle_type_key` / `region_id` null = all). Writes are audited and
+  broadcast as WS `peak_patterns_updated`. When an alert window opens and
+  again when the peak starts, the server broadcasts WS `peak_alert`
+  `{ phase: alerting|in_peak, alert: pattern + state + demand }` once each.
+
+### 12 — Discount coupons
+
+- Admin CRUD: `GET/POST /api/v1/admin/coupons` (`?include_deleted=1`),
+  `GET/PATCH/DELETE /api/v1/admin/coupons/:id` (`:id` may be the code),
+  `GET /api/v1/admin/coupons/:id/redemptions`. Fields: `code` (3–32 chars,
+  normalised upper-case, Arabic digits accepted), `title_ar`,
+  `description_ar`, `discount_type: percent|fixed`, `discount_value`
+  (percent ≤ 100), `max_discount_egp` (percent cap), `min_fare_egp`,
+  `starts_at`/`ends_at` (ISO or Cairo date), `is_active`,
+  `usage_limit_total` (null = unlimited), `usage_limit_per_rider`
+  (default 1), `first_ride_only`, `kinds` (default `["ride","order"]`),
+  `vehicle_type_keys` ([] = all), `region_id` (null = all). Admin view adds
+  `state: active|inactive|not_started|expired|deleted` + used/redeemed/
+  reserved/released counts + `discount_total_egp`. DELETE is soft (history
+  kept, code stops validating); a used code cannot be renamed
+  (`409 coupon_code_locked`). Writes audited + WS `coupons_updated`.
+- Rider: `POST /api/v1/coupons/validate { code, kind?, vehicle_type_key?,
+  region_id?, fare_egp? }` previews without consuming →
+  `{ valid, coupon, discount_egp, payable_egp, pending_fare }` or
+  `{ valid: false, error }`. `GET /api/v1/coupons/available?kind=&
+  vehicle_type_key=&region_id=` lists codes this rider can use right now
+  (window/limits/first-ride already filtered).
+- Applying: pass `coupon_code` on `POST /api/v1/trips` (any kind) or
+  `POST /api/v1/shared/request`. An invalid code fails the order with a
+  specific 400 (`coupon_not_found|coupon_inactive|coupon_not_started|
+  coupon_expired|coupon_kind_not_eligible|coupon_vehicle_not_eligible|
+  coupon_region_not_eligible|coupon_min_fare_not_met|
+  coupon_usage_exhausted|coupon_per_rider_limit|coupon_first_ride_only|
+  coupon_requires_rider`) — never silently dropped. Rules are snapshotted
+  at reservation; later admin edits don't change a held trip's terms.
+- Fare application: `trip.fare` stays the GROSS price (meter floor
+  intact). Every trip view carries `coupon { code, status:
+  reserved|redeemed|released, discount_type/value, max/min, pending_fare,
+  below_min_fare }`, `fare_before_discount_egp`, `discount_egp`,
+  `payable_egp` (= `fare_after_discount_egp`, the cash the rider pays;
+  captain earnings count payable). Shared seats discount ONE passenger's
+  share and re-cap as seats fill/leave. Shipping reserves with
+  `pending_fare` and discounts the accepted owner quote (min-fare checked
+  then). Lifecycle: reserved at creation → redeemed on completion →
+  released on cancel/`no_driver` (a release never burns limits or
+  first-ride eligibility); `retry-offer` re-holds the same code if still
+  valid, else proceeds full-price and says so in `coupon_retry`.
+  `first_ride_only` = the rider has no completed trip yet.
+
+### 14 — Mutual block rider ↔ captain
+
+- `POST /api/v1/blocks { driver_id }` (rider token) or `{ rider_id }`
+  (captain token), optional `reason` → `201 { created, block,
+  passed_offers, cancelled_shared_seats }` (re-block is idempotent 200).
+  `GET /api/v1/blocks` → my blocks (names only, never phones) +
+  `blocked_by_others_count` (who blocked me is not revealed).
+  `DELETE /api/v1/blocks/:id` and `POST /api/v1/blocks/unblock
+  { driver_id|rider_id }` remove my block.
+- Admin: `GET /api/v1/admin/blocks` (both names), `POST
+  /api/v1/admin/blocks { blocker_role, blocker_id, blocked_id, reason? }`,
+  `DELETE /api/v1/admin/blocks/:id`.
+- Enforcement (both directions, whoever blocked): sequential dispatch
+  never offers the pair, rider-token `availability`/`drivers`/
+  `shared/vehicles` exclude the captain, and a shared seat request to a
+  blocked captain answers the generic `400 driver_not_available` (neither
+  side learns who blocked whom). Blocking passes a pending offer to the
+  next captain immediately and cancels a not-yet-accepted shared seat;
+  an already accepted/boarded trip is left to finish or be cancelled
+  normally. Unblocking restores matching at once.
+
+### 15 — Admin statistics
+
+- `GET /api/v1/admin/statistics?from=&to=&region_id=&kind=&
+  vehicle_type_key=&top_limit=` — admin only. `from`/`to` are Cairo dates
+  (`YYYY-MM-DD`, default last 30 Cairo days incl. today) or ISO instants;
+  max range 366 days. → `{ timezone, range, filters, totals { trips,
+  completed, cancelled, no_driver, active, completion/cancellation/
+  no_driver rates, gross_fare_egp, discount_egp, payable_egp,
+  avg_completed_fare_egp, avg_distance_km, unique_riders/drivers },
+  demand_by_hour[24] (Cairo hour), peak_hours[5], demand_by_day_of_week[7],
+  demand_by_date[], by_section/by_kind[] (ride=مشاوير, order=أوردرات,
+  shipping=شحن, shared=رحلات مشتركة), by_vehicle_type[], by_region[],
+  by_status[], top_pickup_places[], top_destination_places[], top_routes[]
+  (each bucket carries trips/completed/cancelled/no_driver/active +
+  gross/discount/payable + rates), coupons { redeemed/reserved/released/
+  discount_total_egp/active_coupons }, blocks { total, created_in_range },
+  current_demand }`. Revenue counts completed trips only, at payable.
+
+
 ## WebSocket — `GET /ws?role=&subject_id=` (upgrade)
 
 Client → server messages:
