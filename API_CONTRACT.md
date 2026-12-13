@@ -206,16 +206,51 @@ Body: `{ rider_id?, region_id?, vehicle_type_key?, driver_id?, from_name, from_l
 
 ## Places & favorites
 
+Two kinds share the `places` table: private user places (`is_public: 0`,
+owned by a rider/driver) and admin-curated public landmarks
+(`is_public: 1`, `owner_id: "admin"`) shown on every rider/captain map.
+Landmarks are never seeded or invented — one exists only when the admin
+adds it with real coordinates (e.g. from the admin app's «أماكن ومعالم»).
+
 ### `GET /api/v1/places?owner_id=` → `{ places: [Place] }`
-`Place = { id, owner_id, name_ar, lat, lng, is_favorite, sync_status }`
+The owner's private places only (public landmarks are never returned here).
+`Place = { id, owner_id, name_ar, lat, lng, is_favorite, sync_status, category, region_id, is_public, created_at }`
 
 ### `POST /api/v1/places`
-Body: `{ owner_id, name_ar, lat, lng, is_favorite? }` → `201 { place }`
+Body: `{ owner_id, name_ar, lat, lng, is_favorite?, category?, region_id? }` → `201 { place }`.
+`is_public` is forced to `0` — only the admin landmark route can publish.
 
 ### `DELETE /api/v1/places/:id` → `{ deleted: true }`
+Deletes a private user place only; it can never delete a public landmark.
 
 ### `POST /api/v1/places/:id/favorite`
 Body: `{ is_favorite: true|false }` (the search-star toggle) → `{ place }`
+
+### `GET /api/v1/places/public?min_lat=&max_lat=&min_lng=&max_lng=&limit=`
+The public landmark layer for rider/captain/admin maps (no token needed).
+The bbox is optional, but all four bounds must come together as numbers
+with `min < max`, otherwise `400 { error: "bbox_incomplete" | "bbox_invalid" }`.
+`limit` defaults to 500, max 1000.
+→ `{ places: [PublicPlace] }` where
+`PublicPlace = { id, name_ar, lat, lng, category, region_id, is_public: 1, created_at }`
+(only `is_public = 1` rows; private user places never appear here).
+
+### `POST /api/v1/admin/places` — admin only
+Body: `{ name_ar, lat, lng, category?, region_id? }` → `201 { place: PublicPlace }`.
+Validates: non-empty name (≤120 chars), finite coordinates inside
+Egypt-ish bounds (lat 21.5–32.0, lng 24.0–37.0), known `region_id` if given.
+Errors: `403 admin_only`, `400 name_ar_required | coords_out_of_range | region_not_found`.
+
+### `PATCH /api/v1/admin/places/:id` — admin only
+Partial body `{ name_ar?, lat?, lng?, category?, region_id? }` (coordinates
+move as a pair) → `{ place: PublicPlace }`. `404 place_not_found` for an
+unknown id or a private user place id (user places are never touched here).
+
+### `DELETE /api/v1/admin/places/:id` — admin only
+→ `{ deleted: true }`. Only a public admin landmark can be deleted this
+way; a user place id is `404 place_not_found` and is left untouched.
+Landmark create/patch/delete also emit `{ type: "places.public_changed", ... }`
+to admin WebSocket sockets.
 
 ## Complaints (private) & feed (likes only — NO comments)
 

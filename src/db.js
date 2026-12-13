@@ -133,6 +133,11 @@ CREATE TABLE IF NOT EXISTS places (
   lat REAL NOT NULL, lng REAL NOT NULL,
   is_favorite INTEGER NOT NULL DEFAULT 0,
   sync_status TEXT NOT NULL DEFAULT 'synced',
+  -- Public landmarks (admin-curated, shown to every rider/captain) share this
+  -- table: is_public=1 + owner_id='admin'. User places stay is_public=0.
+  category TEXT DEFAULT '',
+  region_id TEXT,
+  is_public INTEGER DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -221,6 +226,10 @@ addColumnIfMissing('drivers', 'location_updated_at', 'TEXT');
 // SQLite forbids non-constant defaults in ADD COLUMN: add plain, then backfill.
 addColumnIfMissing('drivers', 'updated_at', 'TEXT');
 db.exec("UPDATE drivers SET updated_at = COALESCE(updated_at, created_at, datetime('now'))");
+addColumnIfMissing('places', 'category', "TEXT DEFAULT ''");
+addColumnIfMissing('places', 'region_id', 'TEXT');
+addColumnIfMissing('places', 'is_public', 'INTEGER DEFAULT 0');
+db.exec("UPDATE places SET category = COALESCE(category, ''), is_public = COALESCE(is_public, 0)");
 addColumnIfMissing('trips', 'offered_at', 'TEXT');
 addColumnIfMissing('trips', 'offer_expires_at', 'TEXT');
 

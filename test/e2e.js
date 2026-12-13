@@ -295,6 +295,59 @@ async function main() {
     const unfav = await j('POST', `/api/v1/places/${place.data.place.id}/favorite`, { is_favorite: false });
     check('star again removes favorite', unfav.data.place.is_favorite === 0);
 
+    // Public landmarks (admin-curated): CRUD + bbox + auth + validation.
+    const pubEmpty = await j('GET', '/api/v1/places/public');
+    check('public landmarks start empty (none invented/seeded)',
+      pubEmpty.status === 200 && Array.isArray(pubEmpty.data.places) && pubEmpty.data.places.length === 0,
+      JSON.stringify(pubEmpty.data));
+    const lmNoAuth = await j('POST', '/api/v1/admin/places', { name_ar: 'معلم اختبار', lat: 25.9157, lng: 32.7630 });
+    check('landmark create without admin token refused', lmNoAuth.status === 403 && lmNoAuth.data.error === 'admin_only');
+    const lmBadName = await j('POST', '/api/v1/admin/places', { name_ar: '  ', lat: 25.9157, lng: 32.7630 }, adminH);
+    check('landmark empty name rejected', lmBadName.status === 400);
+    const lmBadCoords = await j('POST', '/api/v1/admin/places', { name_ar: 'بعيد', lat: 48.85, lng: 2.35 }, adminH);
+    check('landmark coords outside Egypt rejected', lmBadCoords.status === 400 && lmBadCoords.data.error === 'coords_out_of_range');
+    const lmBadRegion = await j('POST', '/api/v1/admin/places',
+      { name_ar: 'معلم', lat: 25.9157, lng: 32.7630, region_id: 'no-such-region' }, adminH);
+    check('landmark unknown region rejected', lmBadRegion.status === 400 && lmBadRegion.data.error === 'region_not_found');
+    const lm = await j('POST', '/api/v1/admin/places',
+      { name_ar: 'معلم اختبار قوص', lat: 25.9157, lng: 32.7630, category: 'ميدان', region_id: qus.id }, adminH);
+    check('admin creates public landmark', lm.status === 201 && lm.data.place.is_public === 1 &&
+      lm.data.place.category === 'ميدان' && lm.data.place.region_id === qus.id, JSON.stringify(lm.data));
+    const lmId = lm.data.place.id;
+    const pubAll = await j('GET', '/api/v1/places/public');
+    check('public list returns the landmark', pubAll.data.places.some((x) => x.id === lmId && x.is_public === 1));
+    const pubIn = await j('GET', '/api/v1/places/public?min_lat=25.9&max_lat=25.93&min_lng=32.74&max_lng=32.78');
+    check('public bbox containing landmark returns it', pubIn.data.places.some((x) => x.id === lmId));
+    const pubOut = await j('GET', '/api/v1/places/public?min_lat=30.0&max_lat=30.1&min_lng=31.2&max_lng=31.3');
+    check('public bbox elsewhere excludes it', pubOut.status === 200 && !pubOut.data.places.some((x) => x.id === lmId));
+    const pubBadBbox = await j('GET', '/api/v1/places/public?min_lat=25.93&max_lat=25.9&min_lng=32.74&max_lng=32.78');
+    check('public bbox reversed order rejected', pubBadBbox.status === 400);
+    const pubPartialBbox = await j('GET', '/api/v1/places/public?min_lat=25.9');
+    check('public bbox partial rejected', pubPartialBbox.status === 400);
+    check('user place never leaks into public list', !pubAll.data.places.some((x) => x.id === place.data.place.id));
+    const lmPatchNoAuth = await j('PATCH', `/api/v1/admin/places/${lmId}`, { name_ar: 'اسم جديد' });
+    check('landmark patch without admin token refused', lmPatchNoAuth.status === 403);
+    const lmPatch = await j('PATCH', `/api/v1/admin/places/${lmId}`,
+      { name_ar: 'معلم اختبار معدّل', category: 'محطة', lat: 25.9162, lng: 32.7636 }, adminH);
+    check('admin patches landmark name/category/location', lmPatch.status === 200 &&
+      lmPatch.data.place.name_ar === 'معلم اختبار معدّل' && lmPatch.data.place.category === 'محطة' &&
+      Math.abs(lmPatch.data.place.lat - 25.9162) < 1e-9, JSON.stringify(lmPatch.data));
+    const lmPatch404 = await j('PATCH', '/api/v1/admin/places/no-such-id', { name_ar: 'x' }, adminH);
+    check('landmark patch unknown id 404', lmPatch404.status === 404);
+    const lmPatchUser = await j('PATCH', `/api/v1/admin/places/${place.data.place.id}`, { name_ar: 'سرقة' }, adminH);
+    check('admin patch cannot touch a user place', lmPatchUser.status === 404);
+    const lmDelUser = await j('DELETE', `/api/v1/admin/places/${place.data.place.id}`, undefined, adminH);
+    check('admin delete cannot delete a user place', lmDelUser.status === 404);
+    const userPlacesAfter = await j('GET', `/api/v1/places?owner_id=${riderId}`);
+    check('user place unaffected by landmark routes',
+      userPlacesAfter.data.places.some((x) => x.id === place.data.place.id && x.name_ar === 'بيت الحاج'));
+    const lmDelNoAuth = await j('DELETE', `/api/v1/admin/places/${lmId}`);
+    check('landmark delete without admin token refused', lmDelNoAuth.status === 403);
+    const lmDel = await j('DELETE', `/api/v1/admin/places/${lmId}`, undefined, adminH);
+    check('admin deletes landmark', lmDel.status === 200 && lmDel.data.deleted === true);
+    const pubAfterDel = await j('GET', '/api/v1/places/public');
+    check('deleted landmark gone from public list', !pubAfterDel.data.places.some((x) => x.id === lmId));
+
     // Private complaint + feed (admin-published only, likes, NO comments)
     const comp = await j('POST', '/api/v1/complaints', { rider_id: riderId, rider_phone: '01000000001', type: 'lost_item', description: 'شنطة ضاعت في توك توك' });
     check('private complaint returns confirmation number', comp.status === 201 && /^BRQ-\d{6}$/.test(comp.data.confirmation_number));

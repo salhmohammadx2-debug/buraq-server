@@ -615,28 +615,147 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
   return { status: 201, trip: publicTrip(getTrip(id)) };
 });
 
-// Places + favorites
+// Places + favorites. Two kinds share the table:
+//  - user places (owner_id = rider/driver id, is_public=0): private, unchanged.
+//  - public landmarks (owner_id='admin', is_public=1): admin-curated named
+//    places shown on every rider/captain map. Never seeded/invented here —
+//    a landmark exists only when the admin adds it with real coordinates.
+function publicPlace(pl) {
+  if (!pl) return null;
+  return { id: pl.id, name_ar: pl.name_ar, lat: pl.lat, lng: pl.lng,
+    category: pl.category || '', region_id: pl.region_id ?? null,
+    is_public: 1, created_at: pl.created_at };
+}
+function parseCoord(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && v.trim() !== '') { const n = Number(v); return Number.isFinite(n) ? n : null; }
+  return null;
+}
+// Egypt-ish bounds (generous): a landmark outside Egypt is a data-entry error.
+function validEgyptCoords(lat, lng) {
+  return lat !== null && lng !== null && lat >= 21.5 && lat <= 32.0 && lng >= 24.0 && lng <= 37.0;
+}
+function validateLandmarkFields(body, { partial = false } = {}) {
+  const out = {};
+  if (!partial || body.name_ar !== undefined) {
+    const name = typeof body.name_ar === 'string' ? body.name_ar.trim() : '';
+    if (!name || name.length > 120) return { error: 'name_ar_required' };
+    out.name_ar = name;
+  }
+  if (!partial || body.lat !== undefined || body.lng !== undefined) {
+    // Coordinates move as a pair: a partial move must still land in Egypt.
+    if (body.lat === undefined || body.lng === undefined) {
+      if (!partial) return { error: 'coords_required' };
+      // partial with only one axis is rejected below via null check
+    }
+    const lat = parseCoord(body.lat), lng = parseCoord(body.lng);
+    if (!validEgyptCoords(lat, lng)) return { error: 'coords_out_of_range' };
+    out.lat = lat; out.lng = lng;
+  }
+  if (body.category !== undefined) {
+    if (typeof body.category !== 'string' || body.category.trim().length > 60) return { error: 'category_invalid' };
+    out.category = body.category.trim();
+  }
+  if (body.region_id !== undefined) {
+    if (body.region_id === null || body.region_id === '') out.region_id = null;
+    else if (typeof body.region_id !== 'string' || !row('SELECT id FROM regions WHERE id=?', body.region_id)) {
+      return { error: 'region_not_found' };
+    } else out.region_id = body.region_id;
+  }
+  return { fields: out };
+}
+
 route('GET', '/api/v1/places', (req) => {
   const { owner_id } = req.query;
   if (!owner_id) return { status: 400, error: 'owner_id_required' };
-  return { places: all('SELECT * FROM places WHERE owner_id=? ORDER BY created_at DESC', owner_id) };
+  return { places: all('SELECT * FROM places WHERE owner_id=? AND COALESCE(is_public,0)=0 ORDER BY created_at DESC', owner_id) };
 });
 route('POST', '/api/v1/places', (req, params, body) => {
   if (!body.owner_id || !body.name_ar || body.lat === undefined || body.lng === undefined) {
     return { status: 400, error: 'owner_id_name_and_coords_required' };
   }
   const id = randomUUID();
-  run('INSERT INTO places (id, owner_id, name_ar, lat, lng, is_favorite) VALUES (?,?,?,?,?,?)',
-    id, body.owner_id, body.name_ar, body.lat, body.lng, body.is_favorite ? 1 : 0);
+  // is_public is forced 0: only the admin landmark route can publish a place.
+  run('INSERT INTO places (id, owner_id, name_ar, lat, lng, is_favorite, category, region_id, is_public) VALUES (?,?,?,?,?,?,?,?,0)',
+    id, body.owner_id, body.name_ar, body.lat, body.lng, body.is_favorite ? 1 : 0,
+    typeof body.category === 'string' ? body.category : '', body.region_id || null);
   return { status: 201, place: row('SELECT * FROM places WHERE id=?', id) };
 });
 route('DELETE', '/api/v1/places/:id', (req, params) => {
-  run('DELETE FROM places WHERE id=?', params.id);
+  // User route can never delete a public landmark.
+  run('DELETE FROM places WHERE id=? AND COALESCE(is_public,0)=0', params.id);
   return { deleted: true };
 });
 route('POST', '/api/v1/places/:id/favorite', (req, params, body) => {
-  run('UPDATE places SET is_favorite=? WHERE id=?', body.is_favorite ? 1 : 0, params.id);
+  run('UPDATE places SET is_favorite=? WHERE id=? AND COALESCE(is_public,0)=0', body.is_favorite ? 1 : 0, params.id);
   return { place: row('SELECT * FROM places WHERE id=?', params.id) };
+});
+
+// Public landmarks layer (rider/captain/admin maps). Optional bbox filter:
+// all four bounds together, numbers, min<max — anything else is a 400.
+route('GET', '/api/v1/places/public', (req) => {
+  const keys = ['min_lat', 'max_lat', 'min_lng', 'max_lng'];
+  const present = keys.filter((k) => req.query[k] !== undefined);
+  let sql = 'SELECT * FROM places WHERE is_public=1';
+  const params = [];
+  if (present.length) {
+    if (present.length !== 4) return { status: 400, error: 'bbox_incomplete' };
+    const [minLat, maxLat, minLng, maxLng] = keys.map((k) => parseCoord(req.query[k]));
+    if ([minLat, maxLat, minLng, maxLng].some((v) => v === null) ||
+        minLat >= maxLat || minLng >= maxLng ||
+        Math.abs(minLat) > 90 || Math.abs(maxLat) > 90 || Math.abs(minLng) > 180 || Math.abs(maxLng) > 180) {
+      return { status: 400, error: 'bbox_invalid' };
+    }
+    sql += ' AND lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?';
+    params.push(minLat, maxLat, minLng, maxLng);
+  }
+  let limit = 500;
+  if (req.query.limit !== undefined) {
+    const n = Number(req.query.limit);
+    if (!Number.isInteger(n) || n < 1) return { status: 400, error: 'limit_invalid' };
+    limit = Math.min(n, 1000);
+  }
+  sql += ' ORDER BY name_ar LIMIT ?';
+  params.push(limit);
+  return { places: all(sql, ...params).map(publicPlace) };
+});
+
+// Admin landmark CRUD (admin token always required).
+route('POST', '/api/v1/admin/places', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const v = validateLandmarkFields(body || {});
+  if (v.error) return { status: 400, error: v.error };
+  const f = v.fields;
+  const id = randomUUID();
+  run(`INSERT INTO places (id, owner_id, name_ar, lat, lng, is_favorite, category, region_id, is_public)
+       VALUES (?,?,?,?,?,0,?,?,1)`,
+    id, 'admin', f.name_ar, f.lat, f.lng, f.category || '', f.region_id ?? null);
+  const place = publicPlace(row('SELECT * FROM places WHERE id=?', id));
+  emitToAdmins({ type: 'places.public_changed', place });
+  return { status: 201, place };
+});
+route('PATCH', '/api/v1/admin/places/:id', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const existing = row("SELECT * FROM places WHERE id=? AND is_public=1 AND owner_id='admin'", params.id);
+  if (!existing) return { status: 404, error: 'place_not_found' };
+  const v = validateLandmarkFields(body || {}, { partial: true });
+  if (v.error) return { status: 400, error: v.error };
+  const f = { name_ar: existing.name_ar, lat: existing.lat, lng: existing.lng,
+    category: existing.category || '', region_id: existing.region_id ?? null, ...v.fields };
+  run('UPDATE places SET name_ar=?, lat=?, lng=?, category=?, region_id=? WHERE id=?',
+    f.name_ar, f.lat, f.lng, f.category, f.region_id, existing.id);
+  const place = publicPlace(row('SELECT * FROM places WHERE id=?', existing.id));
+  emitToAdmins({ type: 'places.public_changed', place });
+  return { place };
+});
+route('DELETE', '/api/v1/admin/places/:id', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  // Only a public admin landmark: a user place id here is a 404, never deleted.
+  const existing = row("SELECT id FROM places WHERE id=? AND is_public=1 AND owner_id='admin'", params.id);
+  if (!existing) return { status: 404, error: 'place_not_found' };
+  run('DELETE FROM places WHERE id=?', existing.id);
+  emitToAdmins({ type: 'places.public_changed', deleted_id: existing.id });
+  return { deleted: true };
 });
 
 // Complaints (private — admin only to list) + feed (likes only, NO comments)
@@ -801,7 +920,7 @@ route('POST', '/api/v1/admin/vehicle-types', (req, params, body, auth) => {
 const server = createServer(async (req, res) => {
   try {
     if (req.method === 'OPTIONS') {
-      res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'authorization, content-type', 'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS' });
+      res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'authorization, content-type', 'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS' });
       return res.end();
     }
     const url = new URL(req.url, 'http://x');
@@ -812,7 +931,7 @@ const server = createServer(async (req, res) => {
     if (auth.via === 'permissive-pilot' && req.method !== 'GET') {
       console.log(`[auth] permissive pilot request: ${req.method} ${url.pathname} (no token)`);
     }
-    const body = ['POST', 'PUT', 'DELETE'].includes(req.method) ? await readBody(req) : {};
+    const body = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) ? await readBody(req) : {};
     const result = await found.handler({ ...req, query: Object.fromEntries(url.searchParams) }, found.params, body, auth);
     if (result && typeof result.status === 'number' && result.error) return send(res, result.status, result);
     if (result && result.status && (result.status === 201 || result.status === 404 || result.status === 400 || result.status === 403 || result.status === 409)) {
