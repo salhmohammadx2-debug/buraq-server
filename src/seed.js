@@ -47,6 +47,27 @@ export function seedIfEmpty() {
 
 
 
+  // Metro fare tiers: copied EXACTLY from the rider app's existing data
+  // (burq.html METRO_FARES = [[9,10],[16,12],[23,15],[39,20]] and its tier
+  // labels). Seeded once when empty; afterwards the admin owns them.
+  // Train prices and travel offices are seeded EMPTY — never invented.
+  if (!row('SELECT COUNT(*) AS c FROM metro_fares').c) {
+    const tiers = [
+      ['metro-1-9', 'حتى ٩ محطات', 1, 9, 10, 1],
+      ['metro-10-16', 'من ١٠ إلى ١٦ محطة', 10, 16, 12, 2],
+      ['metro-17-23', 'من ١٧ إلى ٢٣ محطة', 17, 23, 15, 3],
+      ['metro-24-39', 'من ٢٤ إلى ٣٩ محطة', 24, 39, 20, 4],
+    ];
+    for (const [id, label, from, to, price, sort] of tiers) {
+      run(`INSERT INTO metro_fares (id, label, stations_from, stations_to, price_egp, sort, source)
+           VALUES (?,?,?,?,?,?, 'إدارة بُراق')`, id, label, from, to, price, sort);
+    }
+  }
+  if (!row("SELECT * FROM admin_settings WHERE key='ticket_prices_updated_at'")) {
+    run("INSERT INTO admin_settings (key, value) VALUES ('ticket_prices_updated_at', ?)",
+      new Date().toISOString());
+  }
+
   if (!row("SELECT * FROM admin_settings WHERE key='fares_source'")) {
     run("INSERT INTO admin_settings (key, value) VALUES ('fares_source','placeholder — real fares are set by the admin app later')");
     run("INSERT INTO admin_settings (key, value) VALUES ('payments','cash_only')");

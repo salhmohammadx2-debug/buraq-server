@@ -27,6 +27,7 @@ import { authenticate, requireRole, ensureAdminToken, issueToken } from './auth.
 import { requestOtp, verifyOtp } from './otp.js';
 import { sendPush, notifyTripEvent } from './notify.js';
 import { fcmConfigured } from './fcm.js';
+import { ticketPriceAutoUpdateStatus, refreshTicketPricesFromSource } from './ticket-price-source.js';
 
 seedIfEmpty();
 runDemoCleanup(); // remove old seeded demo drivers/feed from existing DBs (once, exact-match)
@@ -86,6 +87,37 @@ function normalizeEgyptianPhone(raw) {
   else if (v.startsWith('0020')) v = '0' + v.slice(4);
   else if (/^20\d{10}$/.test(v)) v = '0' + v.slice(2);
   return /^01[0125]\d{8}$/.test(v) ? v : null;
+}
+// Travel-office phone: Egyptian mobile (as above) OR landline (0 + area +
+// number, 9-11 digits total) OR a 5-digit hotline. Arabic-Indic digits and
+// +20/0020 prefixes are normalised; anything else is rejected, never stored.
+function normalizeOfficePhone(raw) {
+  const mobile = normalizeEgyptianPhone(raw);
+  if (mobile) return mobile;
+  if (raw === undefined || raw === null) return null;
+  let v = String(raw).replace(/[٠-٩]/g, (c) => '٠١٢٣٤٥٦٧٨٩'.indexOf(c))
+    .replace(/[۰-۹]/g, (c) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(c))
+    .replace(/[\s\-()]/g, '');
+  if (v.startsWith('+20')) v = '0' + v.slice(3);
+  else if (v.startsWith('0020')) v = '0' + v.slice(4);
+  else if (/^20\d{8,10}$/.test(v)) v = '0' + v.slice(2);
+  if (/^0\d{8,10}$/.test(v)) return v; // landline
+  if (/^\d{5}$/.test(v)) return v; // hotline
+  return null;
+}
+// Money from JSON: finite number (Arabic-Indic digit strings accepted).
+function parseMoney(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const str = String(v).replace(/[٠-٩]/g, (c) => '٠١٢٣٤٥٦٧٨٩'.indexOf(c))
+    .replace(/[۰-۹]/g, (c) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(c)).trim();
+  const n = Number(str);
+  return Number.isFinite(n) ? n : NaN;
+}
+function cleanText(v, max) {
+  if (v === undefined || v === null) return '';
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  return t.length > max ? null : t;
 }
 // Region scope: a governorate matches itself plus all its markazes; a
 // markaz matches itself PLUS its parent governorate. The parent matters:
@@ -150,17 +182,84 @@ function publicTrip(t) {
   if (!t) return null;
   return { ...t, offered_driver_ids: JSON.parse(t.offered_driver_ids || '[]') };
 }
-function fareFor(regionId, vehicleKey, distanceKm) {
-  const vt = row('SELECT * FROM vehicle_types WHERE region_id=? AND key=? AND active=1', regionId, vehicleKey)
-    || row('SELECT * FROM vehicle_types WHERE region_id IS NULL AND key=? AND active=1', vehicleKey);
-  if (!vt) return { fare: null, vehicleType: null };
-  const fare = distanceKm == null ? null : +(vt.flag_fall + vt.per_km * distanceKm).toFixed(2);
-  return { fare, vehicleType: vt };
+function vehicleTypeFor(regionId, vehicleKey) {
+  return row('SELECT * FROM vehicle_types WHERE region_id=? AND key=? AND active=1', regionId, vehicleKey)
+    || row('SELECT * FROM vehicle_types WHERE region_id IS NULL AND key=? AND active=1', vehicleKey)
+    || null;
+}
+// Fare by pricing mode:
+//  - meter (default): fare = flag_fall + per_km*distance, a FLOOR. An
+//    agreed_price above the floor is accepted (higher by agreement is the
+//    standing rule); below the floor it is rejected.
+//  - conventional (عرفي): NO per-km floor. The quoted fare is the agreed
+//    price, which must lie inside [conventional_min_egp,
+//    conventional_max_egp] for whichever bounds the admin set; outside is
+//    rejected (agreed_price_out_of_range), never silently clamped on a
+//    real trip. With bounds set and no agreed price yet, trip creation
+//    must ask for one (agreed_price_required); with no bounds and no
+//    agreed price the fare stays null (pure agreement, like shipping).
+function fareFor(regionId, vehicleKey, distanceKm, agreedPriceRaw = undefined) {
+  const vt = vehicleTypeFor(regionId, vehicleKey);
+  if (!vt) return { fare: null, vehicleType: null, pricing_mode: 'meter', agreed_price: null };
+  const mode = vt.pricing_mode === 'conventional' ? 'conventional' : 'meter';
+  const agreed = agreedPriceRaw === undefined || agreedPriceRaw === null || agreedPriceRaw === ''
+    ? null : parseMoney(agreedPriceRaw);
+  if (agreed !== null && (!Number.isFinite(agreed) || agreed < 0)) {
+    return { error: 'invalid_agreed_price', vehicleType: vt, pricing_mode: mode };
+  }
+  if (mode === 'conventional') {
+    const min = vt.conventional_min_egp ?? null;
+    const max = vt.conventional_max_egp ?? null;
+    if (agreed === null) {
+      if (min !== null || max !== null) {
+        return { error: 'agreed_price_required', vehicleType: vt, pricing_mode: mode,
+          conventional_min_egp: min, conventional_max_egp: max };
+      }
+      return { fare: null, vehicleType: vt, pricing_mode: mode, agreed_price: null };
+    }
+    if ((min !== null && agreed < min) || (max !== null && agreed > max)) {
+      return { error: 'agreed_price_out_of_range', vehicleType: vt, pricing_mode: mode,
+        conventional_min_egp: min, conventional_max_egp: max };
+    }
+    return { fare: +agreed.toFixed(2), vehicleType: vt, pricing_mode: mode, agreed_price: +agreed.toFixed(2) };
+  }
+  const meterFare = distanceKm == null ? null : +(vt.flag_fall + vt.per_km * distanceKm).toFixed(2);
+  if (agreed !== null) {
+    if (meterFare !== null && agreed < meterFare) {
+      return { error: 'agreed_price_below_meter_floor', vehicleType: vt, pricing_mode: mode, meter_fare: meterFare };
+    }
+    return { fare: +agreed.toFixed(2), vehicleType: vt, pricing_mode: mode, agreed_price: +agreed.toFixed(2) };
+  }
+  return { fare: meterFare, vehicleType: vt, pricing_mode: mode, agreed_price: null };
+}
+// Quote for the public fares list: conventional mode shows the admin range
+// and, when the client passes ?agreed_price=, the clamped quote preview.
+// (Trip creation itself rejects out-of-range instead of clamping.)
+function quoteFor(vt, distanceKm, agreedPriceRaw) {
+  const mode = vt.pricing_mode === 'conventional' ? 'conventional' : 'meter';
+  if (mode === 'meter') {
+    return { fare: distanceKm == null ? null : +(vt.flag_fall + vt.per_km * distanceKm).toFixed(2),
+      pricing_mode: mode };
+  }
+  const min = vt.conventional_min_egp ?? null;
+  const max = vt.conventional_max_egp ?? null;
+  const agreed = agreedPriceRaw === undefined || agreedPriceRaw === '' ? null : parseMoney(agreedPriceRaw);
+  let quoted = null;
+  if (agreed !== null && Number.isFinite(agreed)) {
+    quoted = agreed;
+    if (min !== null) quoted = Math.max(min, quoted);
+    if (max !== null) quoted = Math.min(max, quoted);
+    quoted = +quoted.toFixed(2);
+  }
+  return { fare: quoted, quoted_price: quoted, pricing_mode: mode,
+    conventional_min_egp: min, conventional_max_egp: max,
+    requires_agreed_price: true };
 }
 
 // ---------- WebSocket hub ----------
 const tripRooms = new Map(); // tripId -> Set<ws>
 const adminSockets = new Set();
+const allSockets = new Set(); // every connected app (rider/captain/admin)
 function emitToTrip(tripId, event) {
   const room = tripRooms.get(tripId);
   if (!room) return;
@@ -170,6 +269,12 @@ function emitToTrip(tripId, event) {
 function emitToAdmins(event) {
   const msg = JSON.stringify(event);
   for (const ws of adminSockets) { if (ws.readyState === 1) ws.send(msg); }
+}
+// Sync broadcast: offices/prices/fares changed — every app refreshes in
+// seconds instead of waiting for its next poll.
+function broadcastAll(event) {
+  const msg = JSON.stringify({ ...event, updated_at: event.updated_at || nowIso() });
+  for (const ws of allSockets) { if (ws.readyState === 1) ws.send(msg); }
 }
 function broadcastTrip(trip) {
   const t = publicTrip(getTrip(trip.id));
@@ -256,6 +361,8 @@ const PUBLIC_ROUTES = new Set([
   'GET /availability',
   'GET /api/v1/places/public',
   'GET /api/v1/feed/posts',
+  'GET /api/v1/travel-offices',
+  'GET /api/v1/ticket-prices',
   'GET /api/v1/shared/vehicles',
   'POST /api/v1/drivers/register',
   'POST /drivers/register',
@@ -308,7 +415,10 @@ route('GET', '/api/v1/vehicle-types', (req) => {
   // Region-specific rows win over global defaults.
   const byKey = new Map();
   for (const r of rows) { if (!byKey.has(r.key) || r.region_id) byKey.set(r.key, r); } // region row always wins over global
-  return { region_id: regionId, vehicle_types: [...byKey.values()] };
+  return { region_id: regionId, vehicle_types: [...byKey.values()].map((vt) => ({
+    ...vt, pricing_mode: vt.pricing_mode === 'conventional' ? 'conventional' : 'meter',
+    conventional_min_egp: vt.conventional_min_egp ?? null,
+    conventional_max_egp: vt.conventional_max_egp ?? null })) };
 });
 route('GET', '/api/v1/fares', (req) => {
   const regionId = req.query.region_id || qusRegionId();
@@ -318,7 +428,10 @@ route('GET', '/api/v1/fares', (req) => {
   for (const r of rows) { if (!byKey.has(r.key) || r.region_id) byKey.set(r.key, r); } // region row always wins over global
   const fares = [...byKey.values()].map((vt) => ({
     ...vt,
-    fare: distanceKm == null ? null : +(vt.flag_fall + vt.per_km * distanceKm).toFixed(2),
+    pricing_mode: vt.pricing_mode === 'conventional' ? 'conventional' : 'meter',
+    conventional_min_egp: vt.conventional_min_egp ?? null,
+    conventional_max_egp: vt.conventional_max_egp ?? null,
+    ...quoteFor(vt, distanceKm, req.query.agreed_price),
     note: vt.fare_source === 'placeholder' ? 'PLACEHOLDER fare — set by the admin app later' : undefined,
   }));
   return { region_id: regionId, distance_km: distanceKm, fares };
@@ -642,14 +755,27 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
   if (body.from_lat === undefined || body.from_lng === undefined) return { status: 400, error: 'from_location_required' };
   const distanceKm = body.distance_km != null ? Number(body.distance_km)
     : (body.to_lat != null ? +haversineKm(body.from_lat, body.from_lng, body.to_lat, body.to_lng).toFixed(2) : null);
-  const { fare } = kind === 'shipping' ? { fare: null } : fareFor(regionId, body.vehicle_type_key, distanceKm);
+  // Shipping stays pure agreement (fare null) unless an agreed price is
+  // given; every other kind prices by the type's pricing_mode.
+  const priced = kind === 'shipping' && (body.agreed_price === undefined || body.agreed_price === null)
+    ? { fare: null, pricing_mode: (vehicleTypeFor(regionId, body.vehicle_type_key)?.pricing_mode) || 'meter', agreed_price: null }
+    : fareFor(regionId, body.vehicle_type_key, distanceKm, body.agreed_price);
+  if (priced.error) {
+    return { status: 400, error: priced.error,
+      pricing_mode: priced.pricing_mode,
+      conventional_min_egp: priced.conventional_min_egp ?? null,
+      conventional_max_egp: priced.conventional_max_egp ?? null,
+      meter_fare: priced.meter_fare ?? undefined };
+  }
+  const { fare } = priced;
   const id = randomUUID();
   run(`INSERT INTO trips (id, kind, rider_id, region_id, vehicle_type_key, status, from_name, from_lat, from_lng,
-      to_name, to_lat, to_lng, distance_km, fare, weight_kg, cargo_description, voice_request)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      to_name, to_lat, to_lng, distance_km, fare, agreed_price, pricing_mode, weight_kg, cargo_description, voice_request)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     id, kind, gate.riderId, regionId, body.vehicle_type_key, 'requested',
     body.from_name || '', body.from_lat, body.from_lng, body.to_name || '', body.to_lat ?? null, body.to_lng ?? null,
-    distanceKm, fare, body.weight_kg ?? null, body.cargo_description || '', body.voice_request ? 1 : 0);
+    distanceKm, fare, priced.agreed_price ?? null, priced.pricing_mode || 'meter',
+    body.weight_kg ?? null, body.cargo_description || '', body.voice_request ? 1 : 0);
   let trip = getTrip(id);
   // Voice requests: nearest driver auto-accepts at once (driver determines the place).
   // Normal requests: sequential offer to the nearest driver, one at a time.
@@ -816,10 +942,26 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
   const gate = riderOrderGate(body, auth);
   if (gate.error) return gate;
   const regionId = body.region_id || qusRegionId();
+  const sharedType = body.vehicle_type_key || 'microbus';
+  // Seat requests do not require an agreed price up front, but one that is
+  // sent must respect the type's conventional range / meter floor.
+  let sharedFare = null, sharedAgreed = null, sharedMode = 'meter';
+  if (body.agreed_price !== undefined && body.agreed_price !== null) {
+    const priced = fareFor(regionId, sharedType, body.distance_km != null ? Number(body.distance_km) : null, body.agreed_price);
+    if (priced.error) {
+      return { status: 400, error: priced.error, pricing_mode: priced.pricing_mode,
+        conventional_min_egp: priced.conventional_min_egp ?? null,
+        conventional_max_egp: priced.conventional_max_egp ?? null };
+    }
+    sharedFare = priced.fare; sharedAgreed = priced.agreed_price; sharedMode = priced.pricing_mode;
+  } else {
+    sharedMode = vehicleTypeFor(regionId, sharedType)?.pricing_mode || 'meter';
+  }
   const id = randomUUID();
-  run(`INSERT INTO trips (id, kind, rider_id, region_id, vehicle_type_key, status, from_name, from_lat, from_lng, driver_id)
-      VALUES (?,?,?,?,?,?,?,?,?,?)`, id, 'shared', gate.riderId, regionId,
-    body.vehicle_type_key || 'microbus', 'requested', body.from_name || '', body.from_lat, body.from_lng, body.driver_id || null);
+  run(`INSERT INTO trips (id, kind, rider_id, region_id, vehicle_type_key, status, from_name, from_lat, from_lng, driver_id, fare, agreed_price, pricing_mode)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, 'shared', gate.riderId, regionId,
+    sharedType, 'requested', body.from_name || '', body.from_lat, body.from_lng, body.driver_id || null,
+    sharedFare, sharedAgreed, sharedMode);
   return { status: 201, trip: publicTrip(getTrip(id)) };
 });
 
@@ -964,6 +1106,324 @@ route('DELETE', '/api/v1/admin/places/:id', (req, params, body, auth) => {
   run('DELETE FROM places WHERE id=?', existing.id);
   emitToAdmins({ type: 'places.public_changed', deleted_id: existing.id });
   return { deleted: true };
+});
+
+// ---------- Travel offices (مكاتب سفر) + ticket prices (مترو/قطارات) ----------
+// Offices exist ONLY when the admin adds a real one (zero seeded, no invented
+// numbers). Metro tiers were seeded once from the rider app's documented
+// values; train prices start empty. Admin edits broadcast sync events so
+// rider/captain/admin apps refresh in seconds.
+function officeView(o) {
+  if (!o) return null;
+  let phones = [];
+  try { phones = JSON.parse(o.phones || '[]'); } catch { phones = []; }
+  return { id: o.id, name: o.name, city: o.city || '', region_id: o.region_id ?? null,
+    phones, address: o.address || '', notes: o.notes || '',
+    is_active: o.is_active ? 1 : 0, created_at: o.created_at, updated_at: o.updated_at };
+}
+function validateOfficeFields(body, existing = null) {
+  const base = existing ? officeView(existing)
+    : { name: '', city: '', region_id: null, phones: [], address: '', notes: '', is_active: 1 };
+  const out = { ...base };
+  if (body.name !== undefined || !existing) {
+    const name = cleanText(body.name, 120);
+    if (!name) return { error: 'name_required' };
+    out.name = name;
+  }
+  if (body.city !== undefined) {
+    const city = cleanText(body.city, 80);
+    if (city === null) return { error: 'city_invalid' };
+    out.city = city;
+  }
+  if (body.region_id !== undefined) {
+    if (body.region_id === null || body.region_id === '') out.region_id = null;
+    else if (typeof body.region_id !== 'string' || !row('SELECT id FROM regions WHERE id=?', body.region_id)) {
+      return { error: 'region_not_found' };
+    } else out.region_id = body.region_id;
+  }
+  if (body.phones !== undefined || body.phone !== undefined) {
+    const raw = body.phones !== undefined ? body.phones : [body.phone];
+    if (!Array.isArray(raw)) return { error: 'phones_must_be_array' };
+    if (raw.length > 10) return { error: 'too_many_phones' };
+    const phones = [];
+    for (const entry of raw) {
+      if (entry === null || entry === undefined || String(entry).trim() === '') continue;
+      const normalized = normalizeOfficePhone(entry);
+      if (!normalized) return { error: 'invalid_phone', phone: String(entry) };
+      if (!phones.includes(normalized)) phones.push(normalized);
+    }
+    out.phones = phones;
+  }
+  if (body.address !== undefined) {
+    const address = cleanText(body.address, 300);
+    if (address === null) return { error: 'address_invalid' };
+    out.address = address;
+  }
+  if (body.notes !== undefined) {
+    const notes = cleanText(body.notes, 500);
+    if (notes === null) return { error: 'notes_invalid' };
+    out.notes = notes;
+  }
+  if (body.is_active !== undefined) out.is_active = body.is_active ? 1 : 0;
+  if (!out.phones.length && !out.address) return { error: 'phone_or_address_required' };
+  return { fields: out };
+}
+route('GET', '/api/v1/travel-offices', (req) => {
+  let sql = 'SELECT * FROM travel_offices WHERE is_active=1';
+  const params = [];
+  if (req.query.city) { sql += ' AND city LIKE ?'; params.push(`%${req.query.city}%`); }
+  if (req.query.region_id) { sql += ' AND region_id=?'; params.push(req.query.region_id); }
+  sql += ' ORDER BY city, name';
+  return { travel_offices: all(sql, ...params).map(officeView) };
+});
+route('GET', '/api/v1/admin/travel-offices', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  return { travel_offices: all('SELECT * FROM travel_offices ORDER BY city, name').map(officeView) };
+});
+route('GET', '/api/v1/admin/travel-offices/:id', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const office = officeView(row('SELECT * FROM travel_offices WHERE id=?', params.id));
+  if (!office) return { status: 404, error: 'travel_office_not_found' };
+  return { travel_office: office, office };
+});
+route('POST', '/api/v1/admin/travel-offices', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const v = validateOfficeFields(body || {});
+  if (v.error) return { status: 400, ...v };
+  const f = v.fields;
+  const id = randomUUID();
+  const ts = nowIso();
+  run(`INSERT INTO travel_offices (id, name, city, region_id, phones, address, notes, is_active, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`,
+    id, f.name, f.city, f.region_id, JSON.stringify(f.phones), f.address, f.notes, f.is_active, ts, ts);
+  const office = officeView(row('SELECT * FROM travel_offices WHERE id=?', id));
+  broadcastAll({ type: 'travel_offices_updated', office });
+  return { status: 201, travel_office: office, office };
+});
+route('PATCH', '/api/v1/admin/travel-offices/:id', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const existing = row('SELECT * FROM travel_offices WHERE id=?', params.id);
+  if (!existing) return { status: 404, error: 'travel_office_not_found' };
+  const v = validateOfficeFields(body || {}, existing);
+  if (v.error) return { status: 400, ...v };
+  const f = v.fields;
+  run(`UPDATE travel_offices SET name=?, city=?, region_id=?, phones=?, address=?, notes=?, is_active=?, updated_at=?
+       WHERE id=?`,
+    f.name, f.city, f.region_id, JSON.stringify(f.phones), f.address, f.notes, f.is_active, nowIso(), existing.id);
+  const office = officeView(row('SELECT * FROM travel_offices WHERE id=?', existing.id));
+  broadcastAll({ type: 'travel_offices_updated', office });
+  return { travel_office: office, office };
+});
+route('DELETE', '/api/v1/admin/travel-offices/:id', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const existing = row('SELECT id FROM travel_offices WHERE id=?', params.id);
+  if (!existing) return { status: 404, error: 'travel_office_not_found' };
+  run('DELETE FROM travel_offices WHERE id=?', existing.id);
+  broadcastAll({ type: 'travel_offices_updated', deleted_id: existing.id });
+  return { deleted: true, id: existing.id };
+});
+
+// Ticket prices: public read, admin manual edit is the update path (see
+// src/ticket-price-source.js for the auto-update research verdict).
+function ticketPricesUpdatedAt() {
+  return row("SELECT value FROM admin_settings WHERE key='ticket_prices_updated_at'")?.value || null;
+}
+function touchTicketPrices() {
+  let ts = nowIso();
+  const prev = ticketPricesUpdatedAt();
+  if (prev && ts <= prev) ts = new Date(new Date(prev).getTime() + 1).toISOString();
+  run(`INSERT INTO admin_settings (key, value, updated_at) VALUES ('ticket_prices_updated_at', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`, ts, ts);
+  return ts;
+}
+function metroView(m) {
+  return { id: m.id, label: m.label, stations_from: m.stations_from, stations_to: m.stations_to,
+    price_egp: m.price_egp, sort: m.sort, source: m.source || 'إدارة بُراق',
+    created_at: m.created_at, updated_at: m.updated_at };
+}
+function trainView(t) {
+  return { id: t.id, route_from: t.route_from, route_to: t.route_to,
+    train_class: t.train_class || '', price_egp: t.price_egp, notes: t.notes || '',
+    source: t.source || 'إدارة بُراق', created_at: t.created_at, updated_at: t.updated_at };
+}
+function ticketPricesPayload() {
+  return {
+    metro: all('SELECT * FROM metro_fares ORDER BY sort, stations_from').map(metroView),
+    trains: all('SELECT * FROM train_prices ORDER BY route_from, route_to, train_class').map(trainView),
+    updated_at: ticketPricesUpdatedAt(),
+    source: 'إدارة بُراق',
+    auto_update: ticketPriceAutoUpdateStatus(),
+  };
+}
+function broadcastTicketPrices() {
+  const payload = ticketPricesPayload();
+  broadcastAll({ type: 'ticket_prices_updated', updated_at: payload.updated_at });
+  return payload;
+}
+route('GET', '/api/v1/ticket-prices', () => ticketPricesPayload());
+route('GET', '/api/v1/admin/ticket-prices', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  return ticketPricesPayload();
+});
+route('GET', '/api/v1/admin/ticket-prices/auto-update', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  return { auto_update: ticketPriceAutoUpdateStatus() };
+});
+route('POST', '/api/v1/admin/ticket-prices/auto-update/refresh', async (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const result = await refreshTicketPricesFromSource();
+  return { status: 503, error: 'ticket_price_source_not_connected', ...result };
+});
+function validateMetroFields(body, existing = null) {
+  const out = existing ? { ...metroView(existing) }
+    : { label: '', stations_from: null, stations_to: null, price_egp: null, sort: 0 };
+  if (body.label !== undefined || !existing) {
+    const label = cleanText(body.label, 80);
+    if (!label) return { error: 'label_required' };
+    out.label = label;
+  }
+  for (const key of ['stations_from', 'stations_to']) {
+    if (body[key] !== undefined || !existing) {
+      const n = parseMoney(body[key]);
+      if (!Number.isInteger(n) || n < 1 || n > 200) return { error: `${key}_invalid` };
+      out[key] = n;
+    }
+  }
+  if (out.stations_from > out.stations_to) return { error: 'stations_range_invalid' };
+  if (body.price_egp !== undefined || !existing) {
+    const price = parseMoney(body.price_egp);
+    if (!Number.isFinite(price) || price <= 0 || price > 100000) return { error: 'price_egp_invalid' };
+    out.price_egp = +price.toFixed(2);
+  }
+  if (body.sort !== undefined) {
+    const sort = parseMoney(body.sort);
+    if (!Number.isInteger(sort)) return { error: 'sort_invalid' };
+    out.sort = sort;
+  }
+  return { fields: out };
+}
+function validateTrainFields(body, existing = null) {
+  const out = existing ? { ...trainView(existing) }
+    : { route_from: '', route_to: '', train_class: '', price_egp: null, notes: '' };
+  for (const key of ['route_from', 'route_to']) {
+    if (body[key] !== undefined || !existing) {
+      const v = cleanText(body[key], 80);
+      if (!v) return { error: `${key}_required` };
+      out[key] = v;
+    }
+  }
+  if (body.train_class !== undefined) {
+    const v = cleanText(body.train_class, 80);
+    if (v === null) return { error: 'train_class_invalid' };
+    out.train_class = v;
+  }
+  if (body.notes !== undefined) {
+    const v = cleanText(body.notes, 500);
+    if (v === null) return { error: 'notes_invalid' };
+    out.notes = v;
+  }
+  if (body.price_egp !== undefined || !existing) {
+    const price = parseMoney(body.price_egp);
+    if (!Number.isFinite(price) || price <= 0 || price > 100000) return { error: 'price_egp_invalid' };
+    out.price_egp = +price.toFixed(2);
+  }
+  return { fields: out };
+}
+// Replace all metro tiers in one admin save.
+route('PUT', '/api/v1/admin/ticket-prices/metro', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const list = body.metro || body.tiers;
+  if (!Array.isArray(list) || !list.length || list.length > 50) return { status: 400, error: 'metro_tiers_required' };
+  const validated = [];
+  for (const item of list) {
+    const v = validateMetroFields(item || {});
+    if (v.error) return { status: 400, error: v.error };
+    validated.push({ id: typeof item.id === 'string' && item.id ? item.id : randomUUID(), ...v.fields });
+  }
+  const ts = nowIso();
+  run('DELETE FROM metro_fares');
+  validated.forEach((f, i) => {
+    run(`INSERT INTO metro_fares (id, label, stations_from, stations_to, price_egp, sort, source, created_at, updated_at)
+         VALUES (?,?,?,?,?,?, 'إدارة بُراق', ?, ?)`,
+      f.id, f.label, f.stations_from, f.stations_to, f.price_egp,
+      f.sort || i + 1, ts, ts);
+  });
+  touchTicketPrices();
+  return broadcastTicketPrices();
+});
+route('POST', '/api/v1/admin/ticket-prices/metro', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const v = validateMetroFields(body || {});
+  if (v.error) return { status: 400, error: v.error };
+  const f = v.fields;
+  const id = randomUUID();
+  const ts = nowIso();
+  run(`INSERT INTO metro_fares (id, label, stations_from, stations_to, price_egp, sort, source, created_at, updated_at)
+       VALUES (?,?,?,?,?,?, 'إدارة بُراق', ?, ?)`,
+    id, f.label, f.stations_from, f.stations_to, f.price_egp, f.sort, ts, ts);
+  touchTicketPrices();
+  const payload = broadcastTicketPrices();
+  return { status: 201, metro_fare: metroView(row('SELECT * FROM metro_fares WHERE id=?', id)), ...payload };
+});
+route('PATCH', '/api/v1/admin/ticket-prices/metro/:id', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const existing = row('SELECT * FROM metro_fares WHERE id=?', params.id);
+  if (!existing) return { status: 404, error: 'metro_fare_not_found' };
+  const v = validateMetroFields(body || {}, existing);
+  if (v.error) return { status: 400, error: v.error };
+  const f = v.fields;
+  run(`UPDATE metro_fares SET label=?, stations_from=?, stations_to=?, price_egp=?, sort=?,
+       source='إدارة بُراق', updated_at=? WHERE id=?`,
+    f.label, f.stations_from, f.stations_to, f.price_egp, f.sort, nowIso(), existing.id);
+  touchTicketPrices();
+  const payload = broadcastTicketPrices();
+  return { metro_fare: metroView(row('SELECT * FROM metro_fares WHERE id=?', existing.id)), ...payload };
+});
+route('DELETE', '/api/v1/admin/ticket-prices/metro/:id', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const existing = row('SELECT id FROM metro_fares WHERE id=?', params.id);
+  if (!existing) return { status: 404, error: 'metro_fare_not_found' };
+  run('DELETE FROM metro_fares WHERE id=?', existing.id);
+  touchTicketPrices();
+  const payload = broadcastTicketPrices();
+  return { deleted: true, id: existing.id, ...payload };
+});
+route('POST', '/api/v1/admin/ticket-prices/trains', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const v = validateTrainFields(body || {});
+  if (v.error) return { status: 400, error: v.error };
+  const f = v.fields;
+  const id = randomUUID();
+  const ts = nowIso();
+  run(`INSERT INTO train_prices (id, route_from, route_to, train_class, price_egp, notes, source, created_at, updated_at)
+       VALUES (?,?,?,?,?,?, 'إدارة بُراق', ?, ?)`,
+    id, f.route_from, f.route_to, f.train_class, f.price_egp, f.notes, ts, ts);
+  touchTicketPrices();
+  const payload = broadcastTicketPrices();
+  return { status: 201, train_price: trainView(row('SELECT * FROM train_prices WHERE id=?', id)), ...payload };
+});
+route('PATCH', '/api/v1/admin/ticket-prices/trains/:id', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const existing = row('SELECT * FROM train_prices WHERE id=?', params.id);
+  if (!existing) return { status: 404, error: 'train_price_not_found' };
+  const v = validateTrainFields(body || {}, existing);
+  if (v.error) return { status: 400, error: v.error };
+  const f = v.fields;
+  run(`UPDATE train_prices SET route_from=?, route_to=?, train_class=?, price_egp=?, notes=?,
+       source='إدارة بُراق', updated_at=? WHERE id=?`,
+    f.route_from, f.route_to, f.train_class, f.price_egp, f.notes, nowIso(), existing.id);
+  touchTicketPrices();
+  const payload = broadcastTicketPrices();
+  return { train_price: trainView(row('SELECT * FROM train_prices WHERE id=?', existing.id)), ...payload };
+});
+route('DELETE', '/api/v1/admin/ticket-prices/trains/:id', (req, params, body, auth) => {
+  if (!requireRole(auth, 'admin')) return { status: 403, error: 'admin_only' };
+  const existing = row('SELECT id FROM train_prices WHERE id=?', params.id);
+  if (!existing) return { status: 404, error: 'train_price_not_found' };
+  run('DELETE FROM train_prices WHERE id=?', existing.id);
+  touchTicketPrices();
+  const payload = broadcastTicketPrices();
+  return { deleted: true, id: existing.id, ...payload };
 });
 
 // Complaints (private — admin only to list) + feed (likes only, NO comments)
@@ -1393,21 +1853,80 @@ route('POST', '/api/v1/admin/regions', (req, params, body, auth) => {
     body.is_active ? 1 : 0, body.is_pilot ? 1 : 0);
   return { status: 201, region: row('SELECT * FROM regions WHERE id=?', id) };
 });
+// Pricing fields shared by vehicle-type create/update. Explicit null clears
+// a conventional bound; omitted fields keep their current values on update.
+function validatePricingFields(body, existing = null) {
+  const out = {
+    flag_fall: existing ? existing.flag_fall : 0,
+    per_km: existing ? existing.per_km : 0,
+    pricing_mode: existing && existing.pricing_mode === 'conventional' ? 'conventional' : 'meter',
+    conventional_min_egp: existing ? (existing.conventional_min_egp ?? null) : null,
+    conventional_max_egp: existing ? (existing.conventional_max_egp ?? null) : null,
+  };
+  for (const key of ['flag_fall', 'per_km']) {
+    if (body[key] !== undefined) {
+      const n = parseMoney(body[key]);
+      if (!Number.isFinite(n) || n < 0 || n > 100000) return { error: `${key}_invalid` };
+      out[key] = +n.toFixed(2);
+    }
+  }
+  if (body.pricing_mode !== undefined) {
+    if (!['meter', 'conventional'].includes(body.pricing_mode)) return { error: 'pricing_mode_invalid' };
+    out.pricing_mode = body.pricing_mode;
+  }
+  for (const key of ['conventional_min_egp', 'conventional_max_egp']) {
+    if (body[key] !== undefined) {
+      if (body[key] === null || body[key] === '') out[key] = null;
+      else {
+        const n = parseMoney(body[key]);
+        if (!Number.isFinite(n) || n < 0 || n > 1000000) return { error: `${key}_invalid` };
+        out[key] = +n.toFixed(2);
+      }
+    }
+  }
+  if (out.conventional_min_egp !== null && out.conventional_max_egp !== null &&
+      out.conventional_min_egp > out.conventional_max_egp) {
+    return { error: 'conventional_range_invalid' };
+  }
+  return { fields: out };
+}
+function vehicleTypeView(vt) {
+  if (!vt) return null;
+  return { ...vt,
+    pricing_mode: vt.pricing_mode === 'conventional' ? 'conventional' : 'meter',
+    conventional_min_egp: vt.conventional_min_egp ?? null,
+    conventional_max_egp: vt.conventional_max_egp ?? null };
+}
 route('PUT', '/api/v1/admin/vehicle-types/:id', (req, params, body, auth) => {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
   const vt = row('SELECT * FROM vehicle_types WHERE id=?', params.id);
   if (!vt) return { status: 404, error: 'vehicle_type_not_found' };
-  run(`UPDATE vehicle_types SET flag_fall=COALESCE(?, flag_fall), per_km=COALESCE(?, per_km),
+  const v = validatePricingFields(body || {}, vt);
+  if (v.error) return { status: 400, error: v.error };
+  const f = v.fields;
+  run(`UPDATE vehicle_types SET flag_fall=?, per_km=?, pricing_mode=?,
+      conventional_min_egp=?, conventional_max_egp=?,
       active=COALESCE(?, active), fare_source='admin' WHERE id=?`,
-    body.flag_fall ?? null, body.per_km ?? null, body.active === undefined ? null : (body.active ? 1 : 0), vt.id);
-  return { vehicle_type: row('SELECT * FROM vehicle_types WHERE id=?', vt.id) };
+    f.flag_fall, f.per_km, f.pricing_mode, f.conventional_min_egp, f.conventional_max_egp,
+    body.active === undefined ? null : (body.active ? 1 : 0), vt.id);
+  const updated = vehicleTypeView(row('SELECT * FROM vehicle_types WHERE id=?', vt.id));
+  broadcastAll({ type: 'fares_updated', vehicle_type: updated });
+  return { vehicle_type: updated };
 });
 route('POST', '/api/v1/admin/vehicle-types', (req, params, body, auth) => {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const v = validatePricingFields(body || {});
+  if (v.error) return { status: 400, error: v.error };
+  const f = v.fields;
   const id = randomUUID();
-  run('INSERT INTO vehicle_types (id, region_id, key, name_ar, section, flag_fall, per_km, fare_source, active) VALUES (?,?,?,?,?,?,?,?,?)',
-    id, body.region_id || null, body.key, body.name_ar, body.section, body.flag_fall || 0, body.per_km || 0, 'admin', body.active === false ? 0 : 1);
-  return { status: 201, vehicle_type: row('SELECT * FROM vehicle_types WHERE id=?', id) };
+  run(`INSERT INTO vehicle_types (id, region_id, key, name_ar, section, flag_fall, per_km,
+       pricing_mode, conventional_min_egp, conventional_max_egp, fare_source, active)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    id, body.region_id || null, body.key, body.name_ar, body.section, f.flag_fall, f.per_km,
+    f.pricing_mode, f.conventional_min_egp, f.conventional_max_egp, 'admin', body.active === false ? 0 : 1);
+  const created = vehicleTypeView(row('SELECT * FROM vehicle_types WHERE id=?', id));
+  broadcastAll({ type: 'fares_updated', vehicle_type: created });
+  return { status: 201, vehicle_type: created };
 });
 
 // ---------- HTTP server ----------
@@ -1452,6 +1971,7 @@ wss.on('connection', (ws, req) => {
   const subjectId = url.searchParams.get('subject_id') || 'anon';
   ws._role = role; ws._subject = subjectId; ws._trips = new Set();
   if (role === 'admin') adminSockets.add(ws);
+  allSockets.add(ws);
   ws.on('message', (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
@@ -1484,6 +2004,7 @@ wss.on('connection', (ws, req) => {
   ws.on('close', () => {
     for (const tid of ws._trips) tripRooms.get(tid)?.delete(ws);
     adminSockets.delete(ws);
+    allSockets.delete(ws);
   });
   ws.send(JSON.stringify({ type: 'connected', role, version: VERSION }));
 });

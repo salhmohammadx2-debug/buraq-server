@@ -32,6 +32,12 @@ CREATE TABLE IF NOT EXISTS vehicle_types (
   section TEXT NOT NULL CHECK (section IN ('ride','shipping','shared')),
   flag_fall REAL NOT NULL DEFAULT 0,
   per_km REAL NOT NULL DEFAULT 0,
+  -- Pricing mode per vehicle type (region row overrides global, as fares do):
+  -- 'meter' = flag_fall + per_km*distance floor (default, backward compat);
+  -- 'conventional' (عرفي/بالاتفاق) = agreed price inside [min,max] when set.
+  pricing_mode TEXT NOT NULL DEFAULT 'meter' CHECK (pricing_mode IN ('meter','conventional')),
+  conventional_min_egp REAL,
+  conventional_max_egp REAL,
   fare_source TEXT NOT NULL DEFAULT 'placeholder',
   active INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -127,6 +133,8 @@ CREATE TABLE IF NOT EXISTS trips (
   from_name TEXT DEFAULT '', from_lat REAL, from_lng REAL,
   to_name TEXT DEFAULT '', to_lat REAL, to_lng REAL,
   distance_km REAL, fare REAL,
+  agreed_price REAL,
+  pricing_mode TEXT NOT NULL DEFAULT 'meter',
   weight_kg REAL,
   cargo_description TEXT DEFAULT '',
   driver_id TEXT REFERENCES drivers(id),
@@ -228,6 +236,49 @@ CREATE TABLE IF NOT EXISTS push_tokens (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Travel/bus offices (مكاتب سفر): admin-curated ONLY. Seeded with ZERO rows;
+-- a phone number exists here only when the admin entered a real one.
+CREATE TABLE IF NOT EXISTS travel_offices (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  city TEXT NOT NULL DEFAULT '',
+  region_id TEXT REFERENCES regions(id),
+  phones TEXT NOT NULL DEFAULT '[]',
+  address TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Metro fare tiers: seeded once from the rider app's existing documented
+-- tiers (see src/seed.js), then owned by the admin. source stays honest.
+CREATE TABLE IF NOT EXISTS metro_fares (
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  stations_from INTEGER NOT NULL,
+  stations_to INTEGER NOT NULL,
+  price_egp REAL NOT NULL,
+  sort INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'إدارة بُراق',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Train prices: seeded EMPTY (no invented train prices); admin adds real
+-- documented route/class prices only.
+CREATE TABLE IF NOT EXISTS train_prices (
+  id TEXT PRIMARY KEY,
+  route_from TEXT NOT NULL,
+  route_to TEXT NOT NULL,
+  train_class TEXT NOT NULL DEFAULT '',
+  price_egp REAL NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'إدارة بُراق',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS notifications_log (
   id TEXT PRIMARY KEY,
   subject_role TEXT NOT NULL,
@@ -272,6 +323,12 @@ addColumnIfMissing('places', 'category', "TEXT DEFAULT ''");
 addColumnIfMissing('places', 'region_id', 'TEXT');
 addColumnIfMissing('places', 'is_public', 'INTEGER DEFAULT 0');
 db.exec("UPDATE places SET category = COALESCE(category, ''), is_public = COALESCE(is_public, 0)");
+addColumnIfMissing('vehicle_types', 'pricing_mode', "TEXT NOT NULL DEFAULT 'meter'");
+addColumnIfMissing('vehicle_types', 'conventional_min_egp', 'REAL');
+addColumnIfMissing('vehicle_types', 'conventional_max_egp', 'REAL');
+db.exec("UPDATE vehicle_types SET pricing_mode='meter' WHERE pricing_mode IS NULL OR pricing_mode NOT IN ('meter','conventional')");
+addColumnIfMissing('trips', 'agreed_price', 'REAL');
+addColumnIfMissing('trips', 'pricing_mode', "TEXT NOT NULL DEFAULT 'meter'");
 addColumnIfMissing('trips', 'offered_at', 'TEXT');
 addColumnIfMissing('trips', 'offer_expires_at', 'TEXT');
 
@@ -357,6 +414,8 @@ db.exec("UPDATE drivers SET online=0 WHERE status IN ('pending','rejected','susp
         from_name TEXT DEFAULT '', from_lat REAL, from_lng REAL,
         to_name TEXT DEFAULT '', to_lat REAL, to_lng REAL,
         distance_km REAL, fare REAL,
+        agreed_price REAL,
+        pricing_mode TEXT NOT NULL DEFAULT 'meter',
         weight_kg REAL,
         cargo_description TEXT DEFAULT '',
         driver_id TEXT REFERENCES drivers(id),

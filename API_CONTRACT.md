@@ -14,7 +14,8 @@ means changing this one address — no app rebuild.
   `REQUIRE_AUTH=true`, everything requires a valid token EXCEPT the public
   bootstrap routes, which never need one: `GET /health`, `/version`,
   regions/vehicle-types/fares/drivers/availability/places-public/feed/
-  shared-vehicles reads, and `POST /drivers/register`, `/auth/register`,
+  shared-vehicles/travel-offices/ticket-prices reads, and
+  `POST /drivers/register`, `/auth/register`,
   `/auth/otp/request`, `/auth/otp/verify` (a new captain/rider has no token
   until registration issues one). Auth failures are `401
   {"error":"unauthorized"}`. When `ALLOW_DEV_OTP=false` and no SMS provider
@@ -26,7 +27,12 @@ means changing this one address — no app rebuild.
   to riders. Chat is in-app only. No WhatsApp with drivers.
 - Money rule: cash only. There is no wallet and no electronic payment endpoint.
 - Fares: `fare_source: "placeholder"` until the admin app sets real numbers.
-  The meter is a floor: `fare = flag_fall + per_km × distance_km`.
+  Per vehicle type (region row overrides global) the admin picks
+  `pricing_mode`: `"meter"` (default; the meter is a floor:
+  `fare = flag_fall + per_km × distance_km`, higher by agreement allowed,
+  below the floor rejected) or `"conventional"` (عرفي: no per-km floor;
+  the agreed price must lie inside `conventional_min_egp`/
+  `conventional_max_egp` for whichever bounds are set).
 - Dispatch rule: sequential, nearest driver first, one driver at a time, never
   broadcast. Only REAL registered drivers who are approved by the admin,
   online, and have a fresh GPS fix (≤5 min) are ever offered work or counted
@@ -70,10 +76,18 @@ means changing this one address — no app rebuild.
 
 ### `GET /api/v1/vehicle-types?region_id=`
 → `{ region_id, vehicle_types: [VehicleType] }` — region rows override global defaults.
-`VehicleType = { id, region_id, key, name_ar, section, flag_fall, per_km, fare_source, active }`
+`VehicleType = { id, region_id, key, name_ar, section, flag_fall, per_km,
+pricing_mode: "meter"|"conventional", conventional_min_egp (null|number),
+conventional_max_egp (null|number), fare_source, active }`
 
-### `GET /api/v1/fares?region_id=&distance_km=`
-→ `{ region_id, distance_km, fares: [VehicleType & { fare }] }` — `fare` is `null` when no distance is given.
+### `GET /api/v1/fares?region_id=&distance_km=&agreed_price=`
+→ `{ region_id, distance_km, fares: [VehicleType & { fare, pricing_mode, … }] }`.
+Meter mode: `fare = flag_fall + per_km × distance_km` (`null` with no
+distance). Conventional mode: `fare`/`quoted_price` is the `agreed_price`
+query value clamped into the admin range for preview (`null` when no
+`agreed_price` is passed), plus `requires_agreed_price: true` and the
+`conventional_min_egp`/`conventional_max_egp` bounds. Trip creation itself
+never clamps — see below.
 
 ## Drivers (real registered captains only)
 
@@ -200,9 +214,22 @@ Body:
 ```
 { rider_id?, region_id?, kind, vehicle_type_key,
   from_name, from_lat, from_lng, to_name?, to_lat?, to_lng?,
-  distance_km?, weight_kg?, cargo_description?, voice_request? }
+  distance_km?, agreed_price?, weight_kg?, cargo_description?, voice_request? }
 ```
-- `kind=shipping`: fare is `null` (price by agreement).
+- `kind=shipping`: fare is `null` (price by agreement) unless `agreed_price`
+  is sent, in which case it is validated like below and stored.
+- Pricing by the vehicle type's `pricing_mode` (snapshotted on the trip as
+  `trip.pricing_mode`, with `trip.agreed_price` and `trip.fare`):
+  - `meter`: `fare` is the meter floor; `agreed_price` above it is accepted
+    as the fare, below it → `400 { error: "agreed_price_below_meter_floor",
+    meter_fare }`.
+  - `conventional`: no per-km floor. With admin bounds set, `agreed_price`
+    is required (`400 agreed_price_required`) and must lie inside
+    `[conventional_min_egp, conventional_max_egp]` — outside →
+    `400 { error: "agreed_price_out_of_range", conventional_min_egp,
+    conventional_max_egp }` (rejected, never silently clamped). With no
+    bounds and no `agreed_price`, `fare` stays `null` (pure agreement).
+    A valid conventional trip's `fare` equals the agreed price.
 - `voice_request=true`: the nearest driver auto-accepts at once; the driver
   determines the destination from the voice recording (see `set-destination`).
 → `201 { trip, offer: { offered, driver?, offer_expires_at? | reason } }` — the
@@ -261,8 +288,10 @@ Body: `{ sender_role?, sender_id?, kind: "text" | "voice" | "photo", body?, medi
 → `{ region_id, vehicles: [{ driver, capacity, requested, seats_left, departs_when_full: true }] }`
 
 ### `POST /api/v1/shared/request`
-Body: `{ rider_id?, region_id?, vehicle_type_key?, driver_id?, from_name, from_lat, from_lng }`
+Body: `{ rider_id?, region_id?, vehicle_type_key?, driver_id?, from_name, from_lat, from_lng, agreed_price? }`
 → `201 { trip }` (a seat request; the server counts seats, not the driver).
+An `agreed_price` sent here is validated against the type's pricing mode
+(same errors as `POST /trips`) but is not required up front.
 
 ## Places & favorites
 
@@ -311,6 +340,87 @@ unknown id or a private user place id (user places are never touched here).
 way; a user place id is `404 place_not_found` and is left untouched.
 Landmark create/patch/delete also emit `{ type: "places.public_changed", ... }`
 to admin WebSocket sockets.
+
+## Travel offices (مكاتب سفر — admin-curated, zero seeded)
+
+An office exists only when the admin adds a real one; no phone number is
+ever seeded or invented. `TravelOffice = { id, name, city, region_id
+(null|region id), phones: [string], address, notes, is_active (0|1),
+created_at, updated_at }`. Phones are normalised (Arabic-Indic digits,
+spaces/dashes, `+20`/`0020`): Egyptian mobile `01[0125]xxxxxxxx`, landline
+`0…` (9–11 digits), or a 5-digit hotline; anything else is rejected.
+
+### `GET /api/v1/travel-offices?city=&region_id=` (public)
+Active offices only (`city` is a substring match), ordered by city/name.
+→ `{ travel_offices: [TravelOffice] }`
+
+### `GET /api/v1/admin/travel-offices` — admin only
+All offices including inactive. → `{ travel_offices: [TravelOffice] }`
+`GET /api/v1/admin/travel-offices/:id` → `{ travel_office, office }` or
+`404 travel_office_not_found`.
+
+### `POST /api/v1/admin/travel-offices` — admin only
+Body: `{ name, city?, region_id?, phones?: [string] (or phone), address?,
+notes?, is_active? }` → `201 { travel_office, office }` (same object).
+Validation: `name` required (`400 name_required`); at least one valid
+phone OR an address (`400 phone_or_address_required`); bad phone →
+`400 invalid_phone`; unknown `region_id` → `400 region_not_found`.
+
+### `PATCH /api/v1/admin/travel-offices/:id` — admin only
+Partial body (same fields) → `{ travel_office, office }`;
+`404 travel_office_not_found`. Deactivate with `{ is_active: false }`
+(hidden from the public list, kept for the admin).
+
+### `DELETE /api/v1/admin/travel-offices/:id` — admin only
+→ `{ deleted: true, id }`; unknown id → `404 travel_office_not_found`.
+Create/patch/delete broadcast `{ type: "travel_offices_updated", office? |
+deleted_id?, updated_at }` to every WebSocket socket.
+
+## Ticket prices (مترو + قطارات — admin-owned, honest source)
+
+Metro tiers were seeded once from the rider app's existing documented
+values (حتى ٩ محطات ١٠ج، ١٠–١٦ بـ١٢، ١٧–٢٣ بـ١٥، ٢٤–٣٩ بـ٢٠) with source
+«إدارة بُراق»; train prices start EMPTY (never invented) until the admin
+adds documented route/class prices. `MetroFare = { id, label,
+stations_from, stations_to, price_egp, sort, source, created_at,
+updated_at }`; `TrainPrice = { id, route_from, route_to, train_class,
+price_egp, notes, source, created_at, updated_at }`.
+
+### `GET /api/v1/ticket-prices` (public)
+→ `{ metro: [MetroFare], trains: [TrainPrice], updated_at, source:
+"إدارة بُراق", auto_update: { connected: false, configured, reason,
+manual_admin_edit: true, research_sources: [urls] } }`.
+`updated_at` changes on every admin edit below.
+
+### Admin edits (admin token; each broadcasts `ticket_prices_updated`)
+- `GET /api/v1/admin/ticket-prices` → same payload as public.
+- `PUT /api/v1/admin/ticket-prices/metro` — Body `{ metro: [{ id?, label,
+  stations_from, stations_to, price_egp, sort? }] }` replaces all tiers.
+- `POST /api/v1/admin/ticket-prices/metro` → `201 { metro_fare, …payload }`
+- `PATCH /api/v1/admin/ticket-prices/metro/:id` (partial) →
+  `{ metro_fare, …payload }`; `404 metro_fare_not_found`.
+- `DELETE /api/v1/admin/ticket-prices/metro/:id` → `{ deleted, id, …payload }`
+- `POST /api/v1/admin/ticket-prices/trains` — Body `{ route_from, route_to,
+  train_class?, price_egp, notes? }` → `201 { train_price, …payload }`
+- `PATCH /api/v1/admin/ticket-prices/trains/:id` (partial) →
+  `{ train_price, …payload }`; `404 train_price_not_found`.
+- `DELETE /api/v1/admin/ticket-prices/trains/:id` → `{ deleted, id, …payload }`
+Validation: price must be `0 < price_egp ≤ 100000`
+(`400 price_egp_invalid`); metro stations are integers 1–200 with
+`stations_from ≤ stations_to`; labels/routes required.
+
+### Auto-update: NOT connected (researched, honest stub)
+There is no stable machine-readable official feed for Egypt metro fares or
+ENR train prices: Cairo Metro publishes human HTML pages
+(https://cairometro.gov.eg/en/bookings/3), fare changes arrive as press
+releases (https://sis.gov.eg/en/media-center/news/railway-metro-ticket-prices-to-change-starting-friday/),
+and ENR prices live only inside its per-route booking flow. Scraping
+fragile HTML would risk publishing wrong fares, so auto-update is a
+config-gated stub (`src/ticket-price-source.js`, like FCM):
+`GET /api/v1/admin/ticket-prices/auto-update` → `{ auto_update }` with
+`connected: false`; `POST …/auto-update/refresh` →
+`503 { error: "ticket_price_source_not_connected", updated: false, … }`
+and never changes prices. Manual admin edit above is the update path.
 
 ## Complaints (private) & feed (likes only — NO comments)
 
@@ -426,9 +536,19 @@ Body: `{ key: value, ... }` → `{ updated: [keys] }` (feature flags, texts, but
 - `POST /api/v1/admin/regions` — Body `{ id?, kind, parent_id?, name_ar, lat?, lng?, is_active?, is_pilot? }` → `201 { region }`
 
 ### Vehicle types — admin writes:
-- `PUT /api/v1/admin/vehicle-types/:id` — Body `{ flag_fall?, per_km?, active? }` → `{ vehicle_type }` (sets `fare_source: "admin"`)
-- `POST /api/v1/admin/vehicle-types` — Body `{ region_id?, key, name_ar, section, flag_fall, per_km, active? }` → `201 { vehicle_type }`
+- `PUT /api/v1/admin/vehicle-types/:id` — Body `{ flag_fall?, per_km?,
+  pricing_mode?: "meter"|"conventional", conventional_min_egp?: number|null,
+  conventional_max_egp?: number|null, active? }` → `{ vehicle_type }`
+  (sets `fare_source: "admin"`; explicit `null` clears a conventional bound;
+  `400 pricing_mode_invalid | conventional_range_invalid` on bad input).
+  Because vehicle types are region-scoped, setting the mode on a region row
+  overrides the global default for that region only.
+- `POST /api/v1/admin/vehicle-types` — Body `{ region_id?, key, name_ar,
+  section, flag_fall, per_km, pricing_mode?, conventional_min_egp?,
+  conventional_max_egp?, active? }` → `201 { vehicle_type }`
   (This is how new types like "تمناية" are added later, with their fares.)
+- Both broadcast `{ type: "fares_updated", vehicle_type, updated_at }` to
+  every WebSocket socket.
 
 ## WebSocket — `GET /ws?role=&subject_id=` (upgrade)
 
@@ -446,6 +566,12 @@ Server → client events:
 - `{ type: "trip.confirmation", trip_id, confirmation }`
 - `{ type: "driver.location", driver }` (admin sockets)
 - `{ type: "admin.settings_changed", keys }` (admin sockets)
+- `{ type: "travel_offices_updated", office? | deleted_id?, updated_at }`
+  (ALL sockets — refetch `GET /api/v1/travel-offices`)
+- `{ type: "ticket_prices_updated", updated_at }` (ALL sockets — refetch
+  `GET /api/v1/ticket-prices`)
+- `{ type: "fares_updated", vehicle_type, updated_at }` (ALL sockets —
+  refetch `GET /api/v1/fares`)
 
 ## Supervisor (server control — separate process, port 3001)
 
@@ -504,3 +630,8 @@ max 5 rapid retries, then it stays down and `status` reports
   badge is an admin decision. Documents are metadata only (no file upload).
 - **Payments**: none. Cash only, by design.
 - **Fares**: placeholders until the admin app sets them.
+- **Ticket-price auto-update**: not connected — no stable official
+  machine-readable source exists (see Ticket prices above); the admin
+  edits metro/train prices manually and apps sync via WebSocket.
+- **Travel offices / train prices**: empty until the admin adds real,
+  documented entries. Nothing is seeded or invented.
