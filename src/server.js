@@ -10,7 +10,7 @@
 //  - A trip ends only by rider cancel (or completion); closing the app never ends it.
 //  - Drivers exist only by real captain registration. No seeded/demo drivers,
 //    no seeded feed posts (old seeded rows are removed by src/migrate.js).
-//  - Dispatch offers only to real, active (not suspended), online drivers
+//  - Dispatch offers only to real, APPROVED (admin-reviewed), online drivers
 //    whose GPS location is fresh (<= LOCATION_FRESH_MS, default 2 min).
 //    Each offer expires after OFFER_TIMEOUT_MS (default 30s) and passes to
 //    the next driver; when nobody is left the trip is honestly 'no_driver'.
@@ -28,7 +28,7 @@ import { sendPush, notifyTripEvent } from './notify.js';
 seedIfEmpty();
 runDemoCleanup(); // remove old seeded demo drivers/feed from existing DBs (once, exact-match)
 const ADMIN_TOKEN = ensureAdminToken();
-const VERSION = '0.2.0-real-drivers';
+const VERSION = '0.3.0-captain-approval';
 
 // ---------- helpers ----------
 function send(res, status, obj) {
@@ -55,7 +55,7 @@ function haversineKm(aLat, aLng, bLat, bLng) {
 function publicDriver(d) {
   if (!d) return null;
   // Rider-facing view: phone and documents NEVER leave the server toward riders.
-  const { phone, documents_meta, is_demo, ...rest } = d;
+  const { phone, documents_meta, is_demo, reject_reason, ...rest } = d;
   return { ...rest, verified: d.verified ? 1 : 0, online: d.online ? 1 : 0 };
 }
 function selfDriver(d) {
@@ -99,7 +99,7 @@ function locationFresh(d, now = Date.now()) {
 // A driver who may be offered work / counted in availability right now:
 // real (never demo), not suspended, online, fresh GPS, in region scope.
 function eligibleDrivers({ vehicleTypeKey = null, regionId = null } = {}) {
-  let sql = "SELECT * FROM drivers WHERE is_demo=0 AND status='active' AND online=1 AND lat IS NOT NULL AND lng IS NOT NULL";
+  let sql = "SELECT * FROM drivers WHERE is_demo=0 AND status='approved' AND online=1 AND lat IS NOT NULL AND lng IS NOT NULL";
   const params = [];
   if (vehicleTypeKey) { sql += ' AND vehicle_type_key=?'; params.push(vehicleTypeKey); }
   const scope = regionScopeIds(regionId);
@@ -292,7 +292,7 @@ route('GET', '/api/v1/fares', (req) => {
 // Drivers (public view never includes phone numbers or documents)
 route('GET', '/api/v1/drivers', (req) => {
   const { region_id, vehicle_type_key, online } = req.query;
-  let sql = "SELECT * FROM drivers WHERE is_demo=0 AND status='active'", p = [];
+  let sql = "SELECT * FROM drivers WHERE is_demo=0 AND status='approved'", p = [];
   const scope = regionScopeIds(region_id || null);
   if (scope) { sql += ` AND region_id IN (${scope.map(() => '?').join(',')})`; p.push(...scope); }
   if (vehicle_type_key) { sql += ' AND vehicle_type_key=?'; p.push(vehicle_type_key); }
@@ -314,16 +314,19 @@ route('POST', '/api/v1/drivers', (req, params, body, auth) => {
     body.vehicle_type_key, body.vehicle_model || '', body.plate || '', body.region_id || qusRegionId(),
     body.lat ?? null, body.lng ?? null, body.online ? 1 : 0, 0,
     body.tier === 'verified' ? 'verified' : 'unverified',
-    body.status === 'suspended' ? 'suspended' : 'active',
+    body.status === 'suspended' ? 'suspended' : 'approved', // admin-created = approved
     JSON.stringify(body.documents || body.documents_meta || {}),
     body.lat != null && body.lng != null ? nowIso() : null);
   return { status: 201, driver: adminDriver(row('SELECT * FROM drivers WHERE id=?', id)) };
 });
 
-// Captain registration (real driver). Duplicate phone+vehicle type is a
-// re-login of the same driver, never a second row. The verified BADGE
-// (verified=1) is granted only by admin approval, whatever tier was chosen;
-// a registered captain may go online and receive offers immediately.
+// Captain registration (real driver) = an APPLICATION pending admin
+// approval (Saleh's order): the captain app stays locked on the waiting
+// screen until the admin approves in «طلبات الكباتن»; rejection locks it
+// with the reason and he may reapply. Duplicate phone+vehicle type is the
+// same application (re-login / reapply), never a second row. The verified
+// BADGE (verified=1) is separate from approval to work and is granted only
+// by the admin verify action, whatever tier was chosen.
 function registerDriver(req, params, body) {
   const name = String(body.name || '').trim();
   const phone = normalizeEgyptianPhone(body.phone);
@@ -346,24 +349,31 @@ function registerDriver(req, params, body) {
   }
   const existing = row('SELECT * FROM drivers WHERE phone=? AND vehicle_type_key=? AND is_demo=0', phone, vehicleType);
   if (existing) {
-    // Re-login: refresh name/tier/documents, keep badge/status/trips as-is.
-    // Tier may be upgraded (unverified -> verified documents submitted);
-    // it is never silently downgraded, and the badge still needs the admin.
+    // Same application: refresh name/tier/documents. A REJECTED captain who
+    // reapplies goes back to 'pending' (reason cleared); a pending captain
+    // stays pending; approved/suspended keep their status and badge. Tier
+    // may be upgraded; never silently downgraded; badge still needs admin.
     const newTier = existing.tier === 'verified' || tier === 'verified' ? 'verified' : 'unverified';
-    run('UPDATE drivers SET name=?, tier=?, documents_meta=?, vehicle_model=?, plate=?, region_id=?, updated_at=? WHERE id=?',
+    const reapplying = existing.status === 'rejected';
+    run(`UPDATE drivers SET name=?, tier=?, documents_meta=?, vehicle_model=?, plate=?, region_id=?,
+           status=?, reject_reason=?, online=CASE WHEN ? THEN 0 ELSE online END, updated_at=? WHERE id=?`,
       name, newTier,
       JSON.stringify({ ...JSON.parse(existing.documents_meta || '{}'), ...documents }),
       body.vehicle_model ?? existing.vehicle_model, body.plate ?? existing.plate,
-      body.region_id || existing.region_id, nowIso(), existing.id);
+      body.region_id || existing.region_id,
+      reapplying ? 'pending' : existing.status,
+      reapplying ? '' : (existing.reject_reason || ''),
+      reapplying ? 1 : 0, nowIso(), existing.id);
     const driver = row('SELECT * FROM drivers WHERE id=?', existing.id);
-    return { status: 200, driver: selfDriver(driver), token: issueToken('driver', driver.id), existing: true };
+    return { status: 200, driver: selfDriver(driver), token: issueToken('driver', driver.id),
+      existing: true, reapplied: reapplying };
   }
   const id = randomUUID();
   run(`INSERT INTO drivers (id, name, phone, verified, rating, trips_count, vehicle_type_key, vehicle_model, plate,
        region_id, lat, lng, online, is_demo, tier, status, documents_meta)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     id, name, phone, 0, 5.0, 0, vehicleType, body.vehicle_model || '', body.plate || '',
-    regionId, null, null, 0, 0, tier, 'active', JSON.stringify(documents));
+    regionId, null, null, 0, 0, tier, 'pending', JSON.stringify(documents));
   const driver = row('SELECT * FROM drivers WHERE id=?', id);
   return { status: 201, driver: selfDriver(driver), token: issueToken('driver', driver.id), existing: false };
 }
@@ -381,7 +391,12 @@ function updateDriverPresence(params, body, auth) {
   if (!d) return { status: 404, error: 'driver_not_found' };
   if (!authorizeDriverSelf(auth, d.id)) return { status: 403, error: 'driver_token_required' };
   const wantOnline = body.online === undefined ? d.online === 1 : !!body.online;
-  if (wantOnline && d.status === 'suspended') return { status: 403, error: 'driver_suspended' };
+  const hasCoordsEarly = body.lat !== undefined && body.lng !== undefined && body.lat !== null && body.lng !== null;
+  if (d.status !== 'approved' && (wantOnline || hasCoordsEarly)) {
+    const error = d.status === 'pending' ? 'account_pending'
+      : d.status === 'rejected' ? 'account_rejected' : 'driver_suspended';
+    return { status: 403, error, driver: selfDriver(d) };
+  }
   const hasCoords = body.lat !== undefined && body.lng !== undefined && body.lat !== null && body.lng !== null;
   if (hasCoords && !validCoords(body.lat, body.lng)) return { status: 400, error: 'invalid_coordinates' };
   const lat = hasCoords ? Number(body.lat) : d.lat;
@@ -397,6 +412,74 @@ function updateDriverPresence(params, body, auth) {
 route('PUT', '/api/v1/drivers/:id/location', (req, params, body, auth) => updateDriverPresence(params, body, auth));
 route('POST', '/api/v1/drivers/:id/online', (req, params, body, auth) => updateDriverPresence(params, body, auth));
 route('POST', '/drivers/:id/online', (req, params, body, auth) => updateDriverPresence(params, body, auth));
+
+// Captain application status + vehicle-change request (captain token).
+function driverFromAuth(auth) {
+  if (!auth || auth.role !== 'driver') return null;
+  return row('SELECT * FROM drivers WHERE id=? AND is_demo=0', auth.subjectId);
+}
+function vehicleChangeView(v) {
+  if (!v) return null;
+  let documents = {};
+  try { documents = JSON.parse(v.documents_meta || '{}'); } catch { documents = {}; }
+  const { documents_meta, ...rest } = v;
+  return { ...rest, documents };
+}
+function pendingVehicleChange(driverId) {
+  return row("SELECT * FROM vehicle_change_requests WHERE driver_id=? AND status='pending' ORDER BY rowid DESC LIMIT 1", driverId);
+}
+function latestVehicleChange(driverId) {
+  return row('SELECT * FROM vehicle_change_requests WHERE driver_id=? ORDER BY rowid DESC LIMIT 1', driverId);
+}
+function driverMeStatus(req, params, body, auth) {
+  const d = driverFromAuth(auth);
+  if (!d) return { status: 403, error: 'driver_token_required' };
+  return { driver: selfDriver(d), status: d.status, reject_reason: d.reject_reason || '',
+    vehicle_change: vehicleChangeView(pendingVehicleChange(d.id) || latestVehicleChange(d.id)) };
+}
+route('GET', '/api/v1/drivers/me/status', driverMeStatus);
+route('GET', '/drivers/me/status', driverMeStatus);
+
+function requestVehicleChange(req, params, body, auth) {
+  const d = driverFromAuth(auth);
+  if (!d) return { status: 403, error: 'driver_token_required' };
+  if (d.status === 'pending') return { status: 403, error: 'account_pending', driver: selfDriver(d) };
+  if (d.status === 'rejected') return { status: 403, error: 'account_rejected', driver: selfDriver(d) };
+  if (d.status === 'suspended') return { status: 403, error: 'driver_suspended', driver: selfDriver(d) };
+  const toType = body.vehicle_type || body.to_vehicle_type_key || body.vehicle_type_key;
+  const tier = body.tier === undefined ? 'unverified' : body.tier;
+  if (!toType) return { status: 400, error: 'vehicle_type_required' };
+  if (!['verified', 'unverified'].includes(tier)) return { status: 400, error: 'bad_tier' };
+  if (!row('SELECT id FROM vehicle_types WHERE key=? AND active=1 LIMIT 1', toType)) {
+    return { status: 400, error: 'bad_vehicle_type' };
+  }
+  if (toType === d.vehicle_type_key) return { status: 400, error: 'same_vehicle_type' };
+  const documents = body.documents || body.documents_meta || {};
+  if (typeof documents !== 'object' || Array.isArray(documents)) {
+    return { status: 400, error: 'documents_must_be_object' };
+  }
+  const photos = body.photos === undefined ? [] : body.photos;
+  if (!Array.isArray(photos)) return { status: 400, error: 'photos_must_be_array' };
+  if (pendingVehicleChange(d.id)) {
+    return { status: 409, error: 'vehicle_change_pending',
+      vehicle_change: vehicleChangeView(pendingVehicleChange(d.id)) };
+  }
+  const id = randomUUID();
+  run(`INSERT INTO vehicle_change_requests
+       (id, driver_id, from_vehicle_type_key, to_vehicle_type_key, tier, vehicle_model, plate, documents_meta, status)
+       VALUES (?,?,?,?,?,?,?,?, 'pending')`,
+    id, d.id, d.vehicle_type_key, toType, tier,
+    String(body.vehicle_model || ''), String(body.plate || ''),
+    JSON.stringify({ ...documents, photos }));
+  const vc = row('SELECT * FROM vehicle_change_requests WHERE id=?', id);
+  emitToAdmins({ type: 'vehicle_change.requested', vehicle_change: vehicleChangeView(vc), driver_id: d.id });
+  sendPush({ subjectRole: 'admin', subjectId: 'admin', title: 'طلب تغيير مركبة',
+    body: `${d.name} طلب تغيير مركبته إلى ${toType}` });
+  // Captain keeps working with his CURRENT vehicle until admin decides.
+  return { status: 201, vehicle_change: vehicleChangeView(vc), driver: selfDriver(d) };
+}
+route('POST', '/api/v1/drivers/me/vehicle-change', requestVehicleChange);
+route('POST', '/drivers/me/vehicle-change', requestVehicleChange);
 
 // Availability per vehicle type: only real, active, online drivers with a
 // fresh GPS fix (<=2 min). ETA from the nearest such driver at a sensible
@@ -523,7 +606,7 @@ route('POST', '/api/v1/trips/:id/offer/respond', (req, params, body, auth) => {
     return { status: 409, error: 'no_pending_offer_for_driver', trip: publicTrip(trip) };
   }
   const driver = row('SELECT * FROM drivers WHERE id=?', body.driver_id);
-  if (!driver || driver.is_demo || driver.status === 'suspended') {
+  if (!driver || driver.is_demo || driver.status !== 'approved') {
     run("UPDATE trips SET offer_status='driver_unavailable', updated_at=? WHERE id=?", nowIso(), trip.id);
     const next = offerNextDriver(getTrip(trip.id));
     return { status: 409, error: 'driver_suspended', trip: publicTrip(getTrip(trip.id)), next_offer: next };
@@ -880,16 +963,92 @@ function adminDriverAction(action) {
         run("UPDATE trips SET offer_status='driver_suspended', updated_at=? WHERE id=?", nowIso(), t.id);
         offerNextDriver(getTrip(t.id));
       }
+    } else if (action === 'approve') {
+      if (d.status !== 'pending') return { status: 409, error: 'not_pending', driver: adminDriver(d) };
+      run("UPDATE drivers SET status='approved', reject_reason='', updated_at=? WHERE id=?", nowIso(), d.id);
+      emitToAdmins({ type: 'driver.approved', driver_id: d.id });
+    } else if (action === 'reject') {
+      if (d.status !== 'pending') return { status: 409, error: 'not_pending', driver: adminDriver(d) };
+      const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
+      run("UPDATE drivers SET status='rejected', reject_reason=?, online=0, updated_at=? WHERE id=?",
+        reason, nowIso(), d.id);
+      emitToAdmins({ type: 'driver.rejected', driver_id: d.id });
     } else if (action === 'activate') {
-      run("UPDATE drivers SET status='active', updated_at=? WHERE id=?", nowIso(), d.id);
+      run("UPDATE drivers SET status='approved', reject_reason='', updated_at=? WHERE id=?", nowIso(), d.id);
     }
     return { driver: adminDriver(row('SELECT * FROM drivers WHERE id=?', d.id)) };
   };
 }
-for (const action of ['verify', 'suspend', 'activate']) {
+for (const action of ['verify', 'suspend', 'activate', 'approve', 'reject']) {
   route('POST', `/api/v1/admin/drivers/:id/${action}`, adminDriverAction(action));
   route('POST', `/admin/drivers/:id/${action}`, adminDriverAction(action));
 }
+// Admin applications queue «طلبات الكباتن»: pending captain applications +
+// pending vehicle-change requests, each reviewed per person.
+function adminApplications(req, params, body, auth) {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const applications = all(
+    "SELECT * FROM drivers WHERE is_demo=0 AND status='pending' ORDER BY created_at").map(adminDriver);
+  const vehicleChanges = all(
+    `SELECT v.*, d.name AS driver_name, d.phone AS driver_phone, d.tier AS driver_tier,
+            d.verified AS driver_verified, d.vehicle_type_key AS driver_current_vehicle_type_key
+       FROM vehicle_change_requests v JOIN drivers d ON d.id = v.driver_id
+      WHERE v.status='pending' ORDER BY v.created_at`).map(vehicleChangeView);
+  return { applications, vehicle_changes: vehicleChanges,
+    counts: { applications: applications.length, vehicle_changes: vehicleChanges.length,
+      total: applications.length + vehicleChanges.length } };
+}
+route('GET', '/api/v1/admin/applications', adminApplications);
+route('GET', '/admin/applications', adminApplications);
+
+function adminVehicleChangeAction(action) {
+  return (req, params, body, auth) => {
+    if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+    const vc = row('SELECT * FROM vehicle_change_requests WHERE id=?', params.id);
+    if (!vc) return { status: 404, error: 'vehicle_change_not_found' };
+    if (vc.status !== 'pending') {
+      return { status: 409, error: 'not_pending', vehicle_change: vehicleChangeView(vc) };
+    }
+    const d = row('SELECT * FROM drivers WHERE id=? AND is_demo=0', vc.driver_id);
+    if (!d) return { status: 404, error: 'driver_not_found' };
+    if (action === 'reject') {
+      const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
+      run(`UPDATE vehicle_change_requests SET status='rejected', reject_reason=?,
+             reviewed_at=?, updated_at=? WHERE id=?`, reason, nowIso(), nowIso(), vc.id);
+      emitToAdmins({ type: 'vehicle_change.rejected', vehicle_change_id: vc.id, driver_id: d.id });
+      return { vehicle_change: vehicleChangeView(row('SELECT * FROM vehicle_change_requests WHERE id=?', vc.id)),
+        driver: adminDriver(d) };
+    }
+    // Approve: another account of the same phone may already hold the target
+    // type (one account per vehicle) — that is a conflict, never a merge.
+    const conflict = row(
+      'SELECT id FROM drivers WHERE phone=? AND vehicle_type_key=? AND is_demo=0 AND id<>?',
+      d.phone, vc.to_vehicle_type_key, d.id);
+    if (conflict) return { status: 409, error: 'vehicle_change_conflict', vehicle_change: vehicleChangeView(vc) };
+    let vcDocs = {};
+    try { vcDocs = JSON.parse(vc.documents_meta || '{}'); } catch { vcDocs = {}; }
+    let oldDocs = {};
+    try { oldDocs = JSON.parse(d.documents_meta || '{}'); } catch { oldDocs = {}; }
+    // Badge: unverified tier never carries it; verified tier gets it only
+    // when the admin explicitly grants it in this review (body.verified).
+    const verified = vc.tier === 'verified' && body.verified === true ? 1 : 0;
+    run(`UPDATE drivers SET vehicle_type_key=?, tier=?, verified=?,
+           vehicle_model=?, plate=?, documents_meta=?, updated_at=? WHERE id=?`,
+      vc.to_vehicle_type_key, vc.tier, verified,
+      vc.vehicle_model || d.vehicle_model, vc.plate || d.plate,
+      JSON.stringify({ ...oldDocs, vehicle_change: vcDocs }), nowIso(), d.id);
+    run(`UPDATE vehicle_change_requests SET status='approved', reject_reason='',
+           reviewed_at=?, updated_at=? WHERE id=?`, nowIso(), nowIso(), vc.id);
+    emitToAdmins({ type: 'vehicle_change.approved', vehicle_change_id: vc.id, driver_id: d.id });
+    return { vehicle_change: vehicleChangeView(row('SELECT * FROM vehicle_change_requests WHERE id=?', vc.id)),
+      driver: adminDriver(row('SELECT * FROM drivers WHERE id=?', d.id)) };
+  };
+}
+for (const action of ['approve', 'reject']) {
+  route('POST', `/api/v1/admin/vehicle-changes/:id/${action}`, adminVehicleChangeAction(action));
+  route('POST', `/admin/vehicle-changes/:id/${action}`, adminVehicleChangeAction(action));
+}
+
 function adminListRiders(req, params, body, auth) {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
   const riders = all('SELECT * FROM riders ORDER BY created_at').map((r) => ({
@@ -1005,7 +1164,7 @@ wss.on('connection', (ws, req) => {
       // Driver live location: stored on the driver row, broadcast to the trip room.
       if (msg.driver_id && validCoords(msg.lat, msg.lng) && (role !== 'driver' || subjectId === msg.driver_id)) {
         run(`UPDATE drivers SET lat=?, lng=?, location_updated_at=?, updated_at=?
-             WHERE id=? AND is_demo=0 AND status='active'`,
+             WHERE id=? AND is_demo=0 AND status='approved'`,
           Number(msg.lat), Number(msg.lng), nowIso(), nowIso(), msg.driver_id);
       }
       emitToTrip(msg.trip_id, { type: 'trip.location', trip_id: msg.trip_id, lat: msg.lat, lng: msg.lng, driver_id: msg.driver_id || null });

@@ -28,7 +28,7 @@ means changing this one address — no app rebuild.
 - Fares: `fare_source: "placeholder"` until the admin app sets real numbers.
   The meter is a floor: `fare = flag_fall + per_km × distance_km`.
 - Dispatch rule: sequential, nearest driver first, one driver at a time, never
-  broadcast. Only REAL registered drivers who are active (not suspended),
+  broadcast. Only REAL registered drivers who are approved by the admin,
   online, and have a fresh GPS fix (≤2 min) are ever offered work or counted
   in availability. Each offer expires after 30s (`OFFER_TIMEOUT_MS`) and
   passes to the next driver; when nobody remains the trip is `no_driver`.
@@ -79,7 +79,7 @@ means changing this one address — no app rebuild.
 
 `DriverPublic` (rider-facing) = `{ id, name, verified (0|1 badge), rating,
 trips_count, vehicle_type_key, vehicle_model, plate, region_id, lat, lng,
-online (0|1), tier ("verified"|"unverified"), status ("active"|"suspended"),
+online (0|1), tier ("verified"|"unverified"), status ("pending"|"approved"|"rejected"|"suspended"),
 location_updated_at, created_at, updated_at }` — NO phone, NO documents, ever.
 The captain's own view (`DriverSelf`, registration/online responses) adds his
 own `phone` and `documents` (metadata object). The admin view adds
@@ -92,25 +92,46 @@ documents?: {…metadata}, region_id?, vehicle_model?, plate? }`
 - Phone is normalised (Arabic-Indic digits, spaces, `+20`/`0020` accepted)
   and must be an Egyptian mobile `01[0125]xxxxxxxx`, else `400 invalid_phone`.
   Unknown type → `400 bad_vehicle_type`; bad tier → `400 bad_tier`.
-- New captain → `201 { driver: DriverSelf, token, existing: false }`.
-  `verified` badge starts `0` whatever the tier — only admin approval grants
-  it. The captain may go online and receive offers immediately.
-- Same phone + same vehicle type again → re-login, NO duplicate row:
-  `200 { driver, token, existing: true }` (name/documents refreshed, tier
-  only ever upgraded, badge/status/trips preserved).
+- New captain → `201 { driver: DriverSelf, token, existing: false }` with
+  `driver.status: "pending"` — an APPLICATION awaiting admin approval. The
+  captain app stays locked on the waiting screen; online/location/offers
+  are blocked (`403 account_pending`) until the admin approves. The
+  `verified` badge is separate from approval to work and starts `0`
+  whatever the tier — only the admin verify action grants it.
+- Same phone + same vehicle type again → same application, NO duplicate row:
+  `200 { driver, token, existing: true }`. A `rejected` captain reapplying
+  returns to `pending` (`reapplied: true`, reason cleared); pending stays
+  pending; approved/suspended keep status/badge/trips.
+- Legacy captains registered before approval existed are grandfathered to
+  `approved` by migration.
 
 ### `POST /api/v1/drivers/:id/online` (alias `POST /drivers/:id/online`)
 ### `PUT /api/v1/drivers/:id/location`
 Header: `Authorization: Bearer <driver token>` (or admin token) — required.
 Body: `{ online?: bool, lat?, lng? }` → `{ driver: DriverSelf }`.
 Going online needs coordinates (in this call or already stored), else
-`400 location_required`. Suspended driver going online →
-`403 driver_suspended`. No/wrong token → `403 driver_token_required`.
+`400 location_required`. Only `approved` captains may go online/publish
+location: pending → `403 account_pending`, rejected →
+`403 account_rejected`, suspended → `403 driver_suspended`.
+No/wrong token → `403 driver_token_required`.
+
+### `GET /api/v1/drivers/me/status` (alias `GET /drivers/me/status`)
+Header: captain token. → `{ driver: DriverSelf, status, reject_reason,
+vehicle_change }` — the locked waiting/rejected screens poll this.
+
+### `POST /api/v1/drivers/me/vehicle-change` (alias `POST /drivers/me/vehicle-change`)
+Header: captain token; approved captains only. Body:
+`{ vehicle_type, tier: "verified"|"unverified", vehicle_model?, plate?,
+documents?: {…metadata}, photos?: [{name,type,size}] }` (photo/document
+binaries are NOT uploaded yet — metadata only). One pending request at a
+time (`409 vehicle_change_pending`); same type → `400 same_vehicle_type`.
+→ `201 { vehicle_change, driver }`. The captain keeps working with his
+CURRENT vehicle until the admin decides.
 Location updates stamp `location_updated_at`; a fix older than 2 minutes
 makes the driver invisible to availability and dispatch.
 
 ### `GET /api/v1/drivers?region_id=&vehicle_type_key=&online=1`
-→ `{ drivers: [DriverPublic] }` — real, active drivers only; `online=1`
+→ `{ drivers: [DriverPublic] }` — real, approved drivers only; `online=1`
 additionally requires a fresh GPS fix.
 
 ### `POST /api/v1/drivers` — admin only
@@ -122,7 +143,7 @@ Body: `{ name, phone?, verified?, rating?, vehicle_type_key, vehicle_model?, pla
 ### `GET /api/v1/availability?region_id=&lat=&lng=` (alias `GET /availability`)
 → `{ region_id, availability: [{ type, vehicle_type_key, name_ar, section,
 online_count, nearest_eta_min, nearest_distance_km }] }` — one entry per
-active vehicle type. `online_count` counts only real, active, online drivers
+active vehicle type. `online_count` counts only real, approved, online drivers
 with GPS ≤2 min old in the region (a governorate id includes its markazes).
 `nearest_eta_min` is from the nearest such driver at a town speed per type
 (tuk-tuk/tricycle 25, motorcycle/quarter-truck/microbus 35, car/toyota
@@ -302,7 +323,25 @@ Grants the verified badge (`verified: 1`, tier `verified`). Body
 `status: "suspended"`, forced offline, cannot go online or receive offers;
 a pending offer passes to the next driver. → `{ driver }`
 ### `POST /api/v1/admin/drivers/:id/activate` (alias `/admin/drivers/:id/activate`)
-`status: "active"` (stays offline until the captain goes online). → `{ driver }`
+`status: "approved"` (stays offline until the captain goes online). → `{ driver }`
+### `GET /api/v1/admin/applications` (alias `GET /admin/applications`)
+→ `{ applications: [DriverAdmin pending], vehicle_changes: [...pending with
+driver_name/driver_phone/documents metadata], counts: {applications,
+vehicle_changes, total} }` — the «طلبات الكباتن» review queue.
+### `POST /api/v1/admin/drivers/:id/approve` (alias `/admin/drivers/:id/approve`)
+Pending application → `status: "approved"` (app opens; badge unchanged).
+Not pending → `409 not_pending`. → `{ driver }`
+### `POST /api/v1/admin/drivers/:id/reject` (alias `/admin/drivers/:id/reject`)
+Body `{ reason? }`. Pending application → `status: "rejected"` +
+`reject_reason`, forced offline; captain may reapply. → `{ driver }`
+### `POST /api/v1/admin/vehicle-changes/:id/approve` (alias `/admin/vehicle-changes/:id/approve`)
+Body `{ verified?: bool }`. Switches the captain's `vehicle_type_key`/`tier`
+to the request; badge granted only for verified tier + `verified: true`
+(unverified tier clears it). Same-phone conflict on target type →
+`409 vehicle_change_conflict`. → `{ vehicle_change, driver }`
+### `POST /api/v1/admin/vehicle-changes/:id/reject` (alias `/admin/vehicle-changes/:id/reject`)
+Body `{ reason? }`. Captain keeps current vehicle; reason shown to him.
+→ `{ vehicle_change, driver }`
 ### `GET /api/v1/admin/riders` (alias `GET /admin/riders`)
 → `{ riders: [{ id, name, phone, phone_verified, created_at, trips_count }] }`
 

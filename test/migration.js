@@ -44,6 +44,9 @@ function buildOldDb() {
       trips_count INTEGER NOT NULL DEFAULT 0, vehicle_type_key TEXT NOT NULL,
       vehicle_model TEXT DEFAULT '', plate TEXT DEFAULT '', region_id TEXT REFERENCES regions(id),
       lat REAL, lng REAL, online INTEGER NOT NULL DEFAULT 0, is_demo INTEGER NOT NULL DEFAULT 1,
+      tier TEXT NOT NULL DEFAULT 'unverified',
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended')),
+      documents_meta TEXT NOT NULL DEFAULT '{}', location_updated_at TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')));
     CREATE TABLE riders (id TEXT PRIMARY KEY, name TEXT NOT NULL, phone TEXT NOT NULL UNIQUE,
       phone_verified INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')));
@@ -92,6 +95,7 @@ function buildOldDb() {
   // tuple (different plate): conservative matching must keep it.
   insDriver.run('admin-made-1', 'سواق أضافته الإدارة', null, 0, 5, 0, 'tuk-tuk', 'توك توك',
     'ق ن أ 9999', 'markaz:qena:1', null, null, 0, 1);
+  db.prepare("UPDATE drivers SET status='suspended' WHERE id='admin-made-1'").run();
   db.prepare("INSERT INTO riders (id,name,phone) VALUES ('rider-1','راكب حقيقي','01000000002')").run();
   db.prepare("INSERT INTO auth_tokens (token,role,subject_id) VALUES ('demo-token','driver','demo-0')").run();
   db.prepare("INSERT INTO auth_tokens (token,role,subject_id) VALUES ('real-token','driver','real-1')").run();
@@ -143,9 +147,11 @@ async function main() {
     check('only real + non-seed drivers remain', drivers.length === 2 &&
       drivers.some((d) => d.id === 'real-1') && drivers.some((d) => d.id === 'admin-made-1'),
       JSON.stringify(drivers));
-    check('new driver columns migrated with defaults',
+    check('legacy active captain grandfathered to approved, suspended kept',
       drivers.find((d) => d.id === 'real-1').tier === 'unverified' &&
-      drivers.find((d) => d.id === 'real-1').status === 'active');
+      drivers.find((d) => d.id === 'real-1').status === 'approved' &&
+      drivers.find((d) => d.id === 'admin-made-1').status === 'suspended',
+      JSON.stringify(drivers));
     const posts = readDb('SELECT id FROM feed_posts');
     check('only the real feed post remains', posts.length === 1 && posts[0].id === 'real-post');
     const likes = readDb('SELECT post_id FROM feed_likes');

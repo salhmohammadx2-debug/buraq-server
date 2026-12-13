@@ -116,9 +116,9 @@ async function main() {
       name: 'كابتن أول', phone: '+20 100 123 4567', vehicle_type: 'tuk-tuk', tier: 'verified',
       documents: { license: 'license.jpg', vehicle_papers: 'papers.jpg' }, plate: 'ق ن أ 1111',
     });
-    check('captain registers (201, badge NOT self-granted)', cap1.status === 201 &&
+    check('captain registers PENDING approval (201, badge NOT self-granted)', cap1.status === 201 &&
       cap1.data.driver.verified === 0 && cap1.data.driver.tier === 'verified' &&
-      cap1.data.driver.status === 'active' && !!cap1.data.token, JSON.stringify(cap1.data));
+      cap1.data.driver.status === 'pending' && !!cap1.data.token, JSON.stringify(cap1.data));
     const cap1Id = cap1.data.driver.id, cap1H = { Authorization: `Bearer ${cap1.data.token}` };
     const dup = await j('POST', '/drivers/register', {
       name: 'كابتن أول', phone: '01001234567', vehicle_type: 'tuk-tuk', tier: 'unverified',
@@ -134,6 +134,19 @@ async function main() {
     });
     const cap2Id = cap2.data.driver.id, cap2H = { Authorization: `Bearer ${cap2.data.token}` };
     check('unverified captain registers too', cap2.status === 201 && cap2.data.driver.tier === 'unverified');
+
+    // Pending captains cannot go online until admin approves the application
+    const pendingOnline = await j('POST', `/api/v1/drivers/${cap1Id}/online`, { online: true, lat: 25.9160, lng: 32.7635 }, cap1H);
+    check('pending captain blocked from online (account_pending)',
+      pendingOnline.status === 403 && pendingOnline.data.error === 'account_pending', JSON.stringify(pendingOnline.data));
+    const apps = await j('GET', '/api/v1/admin/applications', undefined, adminH);
+    check('admin applications queue lists both pending captains',
+      apps.status === 200 && apps.data.counts.applications === 2 &&
+      apps.data.applications.some((d) => d.id === cap1Id), JSON.stringify(apps.data.counts));
+    for (const id of [cap1Id, cap2Id]) {
+      const ap = await j('POST', `/api/v1/admin/drivers/${id}/approve`, {}, adminH);
+      check('admin approves captain application', ap.status === 200 && ap.data.driver.status === 'approved');
+    }
 
     // Going online requires the captain's own token + a location
     const onlineNoAuth = await j('POST', `/api/v1/drivers/${cap1Id}/online`, { online: true, lat: 25.9160, lng: 32.7635 });
@@ -198,6 +211,7 @@ async function main() {
     // Offer timeout: unanswered offer expires -> next / no_driver; retry = new cycle
     const cap3 = await j('POST', '/api/v1/drivers/register', { name: 'كابتن موتوسيكل', phone: '01223456789', vehicle_type: 'motorcycle', tier: 'unverified' });
     const cap3Id = cap3.data.driver.id, cap3H = { Authorization: `Bearer ${cap3.data.token}` };
+    await j('POST', `/api/v1/admin/drivers/${cap3Id}/approve`, {}, adminH);
     await j('POST', `/api/v1/drivers/${cap3Id}/online`, { online: true, lat: 25.9160, lng: 32.7635 }, cap3H);
     const motoTrip = await j('POST', '/api/v1/trips', {
       rider_id: riderId, region_id: qus.id, kind: 'ride', vehicle_type_key: 'motorcycle',
@@ -223,6 +237,7 @@ async function main() {
     // Stale GPS excludes a driver from availability + dispatch
     const cap4 = await j('POST', '/api/v1/drivers/register', { name: 'كابتن تروسيكل', phone: '01555667788', vehicle_type: 'tricycle', tier: 'unverified' });
     const cap4Id = cap4.data.driver.id, cap4H = { Authorization: `Bearer ${cap4.data.token}` };
+    await j('POST', `/api/v1/admin/drivers/${cap4Id}/approve`, {}, adminH);
     await j('POST', `/api/v1/drivers/${cap4Id}/online`, { online: true, lat: 25.9160, lng: 32.7635 }, cap4H);
     const db = new DatabaseSync(DB_PATH);
     db.prepare('UPDATE drivers SET location_updated_at=? WHERE id=?')
@@ -258,7 +273,7 @@ async function main() {
     const cap1Admin = adminDrivers.data.drivers.find((d) => d.id === cap1Id);
     const cap2Admin = adminDrivers.data.drivers.find((d) => d.id === cap2Id);
     check('admin sees real drivers with tier/status/phone', adminDrivers.data.drivers.length === 4 &&
-      cap1Admin.tier === 'verified' && cap1Admin.phone === '01001234567' && cap1Admin.status === 'active');
+      cap1Admin.tier === 'verified' && cap1Admin.phone === '01001234567' && cap1Admin.status === 'approved');
     check('admin sees completed trips count', cap2Admin.trips_count === 1 && cap2Admin.completed_trips === 1,
       JSON.stringify(cap2Admin));
     const verified = await j('POST', `/api/v1/admin/drivers/${cap1Id}/verify`, {}, adminH);
@@ -272,7 +287,7 @@ async function main() {
     check('suspended driver excluded from availability',
       suspAvail.data.availability.find((a) => a.type === 'tuk-tuk').online_count === 1);
     const activated = await j('POST', `/api/v1/admin/drivers/${cap1Id}/activate`, {}, adminH);
-    check('admin activates driver', activated.data.driver.status === 'active');
+    check('admin activates driver', activated.data.driver.status === 'approved');
     const backOnline = await j('POST', `/api/v1/drivers/${cap1Id}/online`, { online: true, lat: 25.916, lng: 32.7635 }, cap1H);
     check('activated driver can go online again', backOnline.status === 200 && backOnline.data.driver.online === 1);
     const adminRiders = await j('GET', '/api/v1/admin/riders', undefined, adminH);

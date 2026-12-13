@@ -57,14 +57,36 @@ CREATE TABLE IF NOT EXISTS drivers (
   -- Registration tier the captain chose: 'verified' (documents submitted,
   -- badge only after admin approval) or 'unverified'.
   tier TEXT NOT NULL DEFAULT 'unverified' CHECK (tier IN ('verified','unverified')),
-  -- 'active' | 'suspended' (admin). Suspended drivers cannot go online
-  -- and never receive offers.
-  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended')),
+  -- Application lifecycle: new captains are 'pending' until the admin
+  -- approves ('approved' = may work) or rejects ('rejected', may reapply).
+  -- 'suspended' is an admin stop on an approved captain. Only 'approved'
+  -- drivers may go online / receive offers. Legacy 'active' rows are
+  -- grandfathered to 'approved' by the migration below.
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','suspended')),
+  reject_reason TEXT NOT NULL DEFAULT '',
   -- JSON metadata about submitted documents (names/types only, no binaries).
   documents_meta TEXT NOT NULL DEFAULT '{}',
   location_updated_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS vehicle_change_requests (
+  id TEXT PRIMARY KEY,
+  driver_id TEXT NOT NULL REFERENCES drivers(id),
+  from_vehicle_type_key TEXT NOT NULL,
+  to_vehicle_type_key TEXT NOT NULL,
+  tier TEXT NOT NULL DEFAULT 'unverified' CHECK (tier IN ('verified','unverified')),
+  vehicle_model TEXT DEFAULT '',
+  plate TEXT DEFAULT '',
+  -- JSON metadata about new-vehicle photos/documents (names/types/sizes
+  -- only; binaries are not uploaded yet).
+  documents_meta TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+  reject_reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  reviewed_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS riders (
@@ -220,7 +242,8 @@ function addColumnIfMissing(table, column, ddl) {
   }
 }
 addColumnIfMissing('drivers', 'tier', "TEXT NOT NULL DEFAULT 'unverified'");
-addColumnIfMissing('drivers', 'status', "TEXT NOT NULL DEFAULT 'active'");
+addColumnIfMissing('drivers', 'status', "TEXT NOT NULL DEFAULT 'approved'");
+addColumnIfMissing('drivers', 'reject_reason', "TEXT NOT NULL DEFAULT ''");
 addColumnIfMissing('drivers', 'documents_meta', "TEXT NOT NULL DEFAULT '{}'");
 addColumnIfMissing('drivers', 'location_updated_at', 'TEXT');
 // SQLite forbids non-constant defaults in ADD COLUMN: add plain, then backfill.
@@ -232,6 +255,64 @@ addColumnIfMissing('places', 'is_public', 'INTEGER DEFAULT 0');
 db.exec("UPDATE places SET category = COALESCE(category, ''), is_public = COALESCE(is_public, 0)");
 addColumnIfMissing('trips', 'offered_at', 'TEXT');
 addColumnIfMissing('trips', 'offer_expires_at', 'TEXT');
+
+// The drivers.status CHECK must allow the application lifecycle
+// (pending/approved/rejected/suspended). SQLite cannot alter a CHECK in
+// place, so rebuild once when the old constraint is found. Legacy 'active'
+// captains are GRANDFATHERED to 'approved' — nobody already working is
+// locked out by the new approval queue. Column intersection is copied.
+{
+  const driversSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='drivers'").get()?.sql || '';
+  if (!driversSql.includes("'pending'")) {
+    const oldCols = tableColumns('drivers');
+    console.log('[migrate] rebuilding drivers table for application approval statuses (active -> approved)');
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      db.exec('BEGIN');
+      db.exec(`CREATE TABLE drivers_new (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        phone TEXT,
+        verified INTEGER NOT NULL DEFAULT 0,
+        rating REAL NOT NULL DEFAULT 5.0,
+        trips_count INTEGER NOT NULL DEFAULT 0,
+        vehicle_type_key TEXT NOT NULL,
+        vehicle_model TEXT DEFAULT '',
+        plate TEXT DEFAULT '',
+        region_id TEXT REFERENCES regions(id),
+        lat REAL, lng REAL,
+        online INTEGER NOT NULL DEFAULT 0,
+        is_demo INTEGER NOT NULL DEFAULT 0,
+        tier TEXT NOT NULL DEFAULT 'unverified' CHECK (tier IN ('verified','unverified')),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','suspended')),
+        reject_reason TEXT NOT NULL DEFAULT '',
+        documents_meta TEXT NOT NULL DEFAULT '{}',
+        location_updated_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`);
+      const newCols = tableColumns('drivers_new');
+      const common = oldCols.filter((c) => newCols.includes(c));
+      const selectCols = common.map((c) => c === 'status'
+        ? "CASE WHEN status='active' THEN 'approved' ELSE status END"
+        : c).join(', ');
+      db.exec(`INSERT INTO drivers_new (${common.join(', ')}) SELECT ${selectCols} FROM drivers`);
+      db.exec('DROP TABLE drivers');
+      db.exec('ALTER TABLE drivers_new RENAME TO drivers');
+      db.exec('COMMIT');
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch { /* already rolled back */ }
+      throw e;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+    const violations = db.prepare('PRAGMA foreign_key_check').all();
+    if (violations.length) console.error('[migrate] foreign_key_check violations after drivers rebuild:', violations);
+  }
+}
+db.exec("UPDATE drivers SET reject_reason = COALESCE(reject_reason, '')");
+// Pending/rejected captains are never online.
+db.exec("UPDATE drivers SET online=0 WHERE status IN ('pending','rejected')");
 
 // The trips.status CHECK constraint must allow 'no_driver'. SQLite cannot
 // alter a CHECK in place, so rebuild the table once when the old constraint

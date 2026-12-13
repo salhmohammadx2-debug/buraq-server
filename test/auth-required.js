@@ -82,6 +82,17 @@ async function main() {
       cap2.status === 200 && cap2.data.existing === true && !!cap2.data.token,
       `got ${cap2.status} ${JSON.stringify(cap2.data).slice(0, 200)}`);
 
+    check('new captain application is pending', cap.data.driver.status === 'pending',
+      JSON.stringify(cap.data.driver));
+    const pendingOnline = await j('POST', `/api/v1/drivers/${capId}/online`,
+      { online: true, lat: 25.9160, lng: 32.7635 }, capH);
+    check('pending captain cannot go online under REQUIRE_AUTH (account_pending)',
+      pendingOnline.status === 403 && pendingOnline.data.error === 'account_pending',
+      JSON.stringify(pendingOnline.data));
+    const approve = await j('POST', `/api/v1/admin/drivers/${capId}/approve`, {}, bearer('test-admin-token'));
+    check('admin approves captain application', approve.status === 200 && approve.data.driver.status === 'approved',
+      JSON.stringify(approve.data).slice(0, 200));
+
     // Captain token works for online + location
     const online = await j('POST', `/api/v1/drivers/${capId}/online`,
       { online: true, lat: 25.9160, lng: 32.7635 }, capH);
