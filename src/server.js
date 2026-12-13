@@ -153,7 +153,8 @@ function haversineKm(aLat, aLng, bLat, bLng) {
 function publicDriver(d) {
   if (!d) return null;
   // Rider-facing view: phone and documents NEVER leave the server toward riders.
-  const { phone, documents_meta, is_demo, reject_reason, status_reason, held, password_hash, ...rest } = d;
+  const { phone, documents_meta, is_demo, reject_reason, status_reason, held, password_hash,
+    subscription_started_at, subscription_expires_at, subscription_amount_egp, ...rest } = d;
   return { ...rest, work_mode: driverWorkMode(d),
     verified: d.verified ? 1 : 0, online: d.online ? 1 : 0 };
 }
@@ -164,7 +165,8 @@ function selfDriver(d) {
   const { documents_meta, is_demo, password_hash, ...rest } = d;
   let documents = {};
   try { documents = JSON.parse(documents_meta || '{}'); } catch { documents = {}; }
-  return { ...rest, ...workModeView(d), documents, has_password: !!d.password_hash };
+  return { ...rest, ...workModeView(d), documents, has_password: !!d.password_hash,
+    subscription: subscriptionView(d) };
 }
 function adminDriver(d) {
   if (!d) return null;
@@ -199,9 +201,90 @@ function driverEarnings(driverId) {
     currency: 'EGP', payment: 'cash',
   };
 }
+// Rating = rolling average of the captain's most recent trips (Saleh):
+// his CURRENT form, not a lifetime average an old bad month drags forever.
+// The all-time average stays available alongside, honestly labelled.
+const RATING_WINDOW = 20;
 function driverRatingSummary(driverId) {
-  const r = row('SELECT COUNT(*) AS c, COALESCE(AVG(stars),0) AS avg FROM trip_ratings WHERE driver_id=?', driverId);
-  return { rating: r.c ? +Number(r.avg).toFixed(2) : null, rating_count: r.c };
+  const allTime = row('SELECT COUNT(*) AS c, COALESCE(AVG(stars),0) AS avg FROM trip_ratings WHERE driver_id=?', driverId);
+  const recent = row(`SELECT COUNT(*) AS c, COALESCE(AVG(stars),0) AS avg FROM
+    (SELECT stars FROM trip_ratings WHERE driver_id=?
+     ORDER BY updated_at DESC, rowid DESC LIMIT ?)`, driverId, RATING_WINDOW);
+  return { rating: recent.c ? +Number(recent.avg).toFixed(2) : null,
+    rating_count: allTime.c,
+    rating_recent: recent.c ? +Number(recent.avg).toFixed(2) : null,
+    rating_recent_count: recent.c, rating_window: RATING_WINDOW,
+    rating_all_time: allTime.c ? +Number(allTime.avg).toFixed(2) : null };
+}
+// Captain subscription expiry + reminder data (Saleh). The admin sets the
+// expiry (POST /admin/drivers/:id/subscription); no expiry set = honestly
+// 'none' (the amount is still to be decided by Saleh — never invented).
+// Reminder levels: expired / expiring_soon (<=3 days) / active / none.
+function subscriptionView(d, now = Date.now()) {
+  const expiresAt = d?.subscription_expires_at || null;
+  if (!expiresAt) {
+    return { status: 'none', expires_at: null, started_at: d?.subscription_started_at || null,
+      amount_egp: d?.subscription_amount_egp ?? null, days_left: null,
+      reminder: { needed: false, level: 'none', message_ar: '' } };
+  }
+  const msLeft = new Date(expiresAt).getTime() - now;
+  const daysLeft = Math.ceil(msLeft / 86400000);
+  const status = msLeft <= 0 ? 'expired' : daysLeft <= 3 ? 'expiring_soon' : 'active';
+  const message = status === 'expired'
+    ? 'اشتراكك خلص. جدّد الاشتراك عشان تكمل شغل على بُراق.'
+    : status === 'expiring_soon'
+      ? `اشتراكك هيخلص كمان ${daysLeft} ${daysLeft === 1 ? 'يوم' : 'أيام'}. جدّده قبل ما يخلص.`
+      : '';
+  return { status, expires_at: expiresAt,
+    started_at: d.subscription_started_at || null,
+    amount_egp: d.subscription_amount_egp ?? null, days_left: daysLeft,
+    reminder: { needed: status !== 'active', level: status, message_ar: message } };
+}
+// Weekly earnings report (Saleh): last 7 calendar days (UTC, like
+// driverEarnings), day-by-day breakdown, by-kind totals, previous-week
+// comparison, and his captain-cancel count for the week.
+function driverWeeklyReport(driverId) {
+  const dayKey = (offset) => new Date(Date.now() - offset * 86400000)
+    .toISOString().slice(0, 10);
+  const days = [];
+  for (let i = 6; i >= 0; i--) {
+    const date = dayKey(i);
+    const r = row(`SELECT COUNT(*) AS trips,
+        COALESCE(SUM(COALESCE(fare, agreed_price, 0)),0) AS total
+      FROM trips WHERE driver_id=? AND status='completed' AND date(updated_at)=?`,
+      driverId, date);
+    days.push({ date, trips: r.trips, total_egp: +Number(r.total).toFixed(2) });
+  }
+  const sumRange = (fromDaysAgo, toDaysAgo) => {
+    const r = row(`SELECT COUNT(*) AS trips,
+        COALESCE(SUM(COALESCE(fare, agreed_price, 0)),0) AS total
+      FROM trips WHERE driver_id=? AND status='completed'
+        AND date(updated_at) BETWEEN ? AND ?`,
+      driverId, dayKey(fromDaysAgo), dayKey(toDaysAgo));
+    return { trips: r.trips, total_egp: +Number(r.total).toFixed(2) };
+  };
+  const week = sumRange(6, 0);
+  const prevWeek = sumRange(13, 7);
+  const byKind = all(`SELECT kind, COUNT(*) AS trips,
+      COALESCE(SUM(COALESCE(fare, agreed_price, 0)),0) AS total
+    FROM trips WHERE driver_id=? AND status='completed'
+      AND date(updated_at) BETWEEN ? AND ? GROUP BY kind ORDER BY total DESC`,
+    driverId, dayKey(6), dayKey(0))
+    .map((r) => ({ kind: r.kind, trips: r.trips, total_egp: +Number(r.total).toFixed(2) }));
+  const bestDay = days.reduce((best, d) => (d.total_egp > (best?.total_egp ?? -1) ? d : best), null);
+  const cancels = row(`SELECT COUNT(*) AS c FROM trip_captain_cancels
+    WHERE driver_id=? AND date(created_at) BETWEEN ? AND ?`,
+    driverId, dayKey(6), dayKey(0)).c;
+  return { period: 'week', period_start: dayKey(6), period_end: dayKey(0),
+    days, trips: week.trips, total_egp: week.total_egp,
+    avg_per_trip_egp: week.trips ? +(week.total_egp / week.trips).toFixed(2) : null,
+    avg_per_day_egp: +(week.total_egp / 7).toFixed(2),
+    by_kind: byKind, best_day: bestDay && bestDay.trips ? bestDay : null,
+    previous_week: prevWeek,
+    change_egp: +(week.total_egp - prevWeek.total_egp).toFixed(2),
+    change_percent: prevWeek.total_egp > 0
+      ? +(((week.total_egp - prevWeek.total_egp) / prevWeek.total_egp) * 100).toFixed(1) : null,
+    captain_cancels: cancels, currency: 'EGP', payment: 'cash' };
 }
 function refreshDriverRating(driverId) {
   const s = driverRatingSummary(driverId);
@@ -417,6 +500,14 @@ function validCoords(lat, lng) {
 function publicTrip(t) {
   if (!t) return null;
   const out = { ...t, offered_driver_ids: JSON.parse(t.offered_driver_ids || '[]') };
+  // Scheduled booking view: status stays 'requested' in storage; these
+  // fields tell the apps honestly that dispatch has not started yet.
+  out.is_scheduled = !!t.scheduled_at && !t.dispatched_at &&
+    ['requested'].includes(t.status);
+  out.scheduled_status = !t.scheduled_at ? null
+    : t.dispatched_at ? 'dispatched'
+    : t.status === 'cancelled' ? 'cancelled' : 'scheduled';
+  out.dispatch_at = t.scheduled_at || null;
   if (t.kind === 'shared') {
     // Saleh: the vehicle price is split among the passengers, nobody pays
     // it alone. `fare` is ONE passenger's share; total/per_passenger/
@@ -720,6 +811,19 @@ function getTrip(id) { return row('SELECT * FROM trips WHERE id=?', id); }
 // When no eligible driver remains the trip ends honestly as 'no_driver'
 // (the rider may retry-offer, which starts a fresh search cycle).
 function offerNextDriver(trip) {
+  // Scheduled booking (Saleh): NEVER offered before its time, whatever
+  // path calls dispatch (create / retry / captain-cancel re-dispatch).
+  // The scheduled sweeper sends it when the time comes.
+  if (trip.scheduled_at && !trip.dispatched_at &&
+      new Date(trip.scheduled_at).getTime() > Date.now()) {
+    return { offered: false, reason: 'scheduled', scheduled: true,
+      scheduled_at: trip.scheduled_at, dispatch_at: trip.scheduled_at };
+  }
+  if (trip.scheduled_at && !trip.dispatched_at) {
+    run('UPDATE trips SET dispatched_at=?, updated_at=? WHERE id=?',
+      nowIso(), nowIso(), trip.id);
+    trip = getTrip(trip.id);
+  }
   // A trip on a retired vehicle type is never dispatched again (legacy
   // requested/offered rows are ended by the boot migration; this guards
   // retry-offer and any row that appears afterwards).
@@ -791,6 +895,39 @@ function sweepExpiredOffers() {
     new Date().toISOString());
   for (const t of stale) expireOfferIfNeeded(t);
   return stale.length;
+}
+// Send a trip to dispatch (create / scheduled time reached / captain
+// cancel re-dispatch all share this): sequential offer, and a voice
+// request auto-accepts with the nearest captain (except shipping, where
+// the owner quotes first, and shared, where seats fill on one vehicle).
+function dispatchTrip(trip) {
+  const offered = offerNextDriver(trip);
+  let t = getTrip(trip.id);
+  if (t.voice_request && offered.offered && t.kind !== 'shipping' && t.kind !== 'shared') {
+    run(`UPDATE trips SET status='accepted', offer_status='accepted', driver_id=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
+      t.current_offer_driver_id, nowIso(), t.id);
+    t = getTrip(t.id);
+    notifyTripEvent(t, 'السواق قبل طلبك الصوتي', 'السواق في الطريق إليك وسيحدد المكان من التسجيل.');
+    broadcastTrip(t);
+  }
+  return { offered, trip: t };
+}
+// Scheduled trips whose time has come: dispatch them now (persisted
+// scheduled_at => a booking made before a server restart still fires).
+function sweepScheduledTrips() {
+  const due = all(`SELECT * FROM trips WHERE status='requested'
+    AND scheduled_at IS NOT NULL AND dispatched_at IS NULL
+    AND scheduled_at <= ? ORDER BY scheduled_at`, new Date().toISOString());
+  for (const t of due) {
+    const { trip } = dispatchTrip(t);
+    emitToTrip(trip.id, { type: 'trip.scheduled_dispatched', trip: publicTrip(trip) });
+    emitToAdmins({ type: 'trip.scheduled_dispatched', trip: publicTrip(trip) });
+    if (trip.rider_id) {
+      sendPush({ subjectRole: 'rider', subjectId: trip.rider_id, tripId: trip.id,
+        title: 'مشوارك المجدول بدأ', body: 'جه معاد مشوارك المجدول، وبندور لك على أقرب كابتن دلوقتي.' });
+    }
+  }
+  return due.length;
 }
 
 // ---------- routes ----------
@@ -1346,6 +1483,7 @@ function driverMeStatus(req, params, body, auth) {
   if (!d) return { status: 403, error: 'driver_token_required' };
   return { driver: selfDriver(d), status: d.status, reject_reason: d.reject_reason || '',
     status_reason: d.status_reason || '', held: d.held ? 1 : 0,
+    subscription: subscriptionView(d),
     ...workModeView(d),
     vehicle_change: vehicleChangeView(pendingVehicleChange(d.id) || latestVehicleChange(d.id)) };
 }
@@ -1708,6 +1846,7 @@ function mePayload(auth) {
     if (!d) return null;
     return { role: 'driver', ...accountPayload('driver', d),
       earnings: driverEarnings(d.id), rating_summary: driverRatingSummary(d.id),
+      subscription: subscriptionView(d),
       recent_trips: all('SELECT * FROM trips WHERE driver_id=? ORDER BY created_at DESC LIMIT 20', d.id).map(publicTrip) };
   }
   if (auth.role === 'admin') {
@@ -1738,8 +1877,21 @@ route('GET', '/api/v1/drivers/me/earnings', (req, params, body, auth) => {
   const d = driverFromAuth(auth);
   if (!d) return { status: 403, error: 'driver_token_required' };
   return { earnings: driverEarnings(d.id), rating_summary: driverRatingSummary(d.id),
+    weekly_report: driverWeeklyReport(d.id), subscription: subscriptionView(d),
     trips_count: d.trips_count };
 });
+// Weekly earnings report (Saleh) + subscription expiry reminder data in
+// one payload for the captain app's weekly summary screen.
+function driverWeeklyReportRoute(req, params, body, auth) {
+  const d = driverFromAuth(auth);
+  if (!d) return { status: 403, error: 'driver_token_required' };
+  return { weekly_report: driverWeeklyReport(d.id),
+    earnings: driverEarnings(d.id), rating_summary: driverRatingSummary(d.id),
+    subscription: subscriptionView(d), trips_count: d.trips_count };
+}
+route('GET', '/api/v1/drivers/me/earnings/weekly', driverWeeklyReportRoute);
+route('GET', '/api/v1/drivers/me/weekly-report', driverWeeklyReportRoute);
+route('GET', '/drivers/me/weekly-report', driverWeeklyReportRoute);
 // Profile update (own account only). Phone change needs real SMS
 // verification, which does not exist yet — refused honestly, never faked.
 route('PATCH', '/api/v1/auth/me', (req, params, body, auth) => {
@@ -1909,8 +2061,10 @@ function tripParticipant(trip, auth) {
   return false;
 }
 
-// Trips
-route('POST', '/api/v1/trips', (req, params, body, auth) => {
+// Trips. A scheduled booking is the same creation with scheduled_at in
+// the future (POST /trips/scheduled is the explicit alias): the trip is
+// stored 'requested' and dispatch starts at that time, never before.
+function createTrip(req, params, body, auth) {
   const maint = maintenanceGate('rider', auth);
   if (maint) return maint;
   const gate = riderOrderGate(body, auth);
@@ -1941,6 +2095,25 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
     body.from_lat, body.from_lng);
   const kind = body.kind === undefined ? 'ride' : body.kind;
   if (!['ride', 'shipping', 'order', 'shared'].includes(kind)) return { status: 400, error: 'bad_kind' };
+  // Scheduled booking time (Saleh): future only, at most 30 days ahead.
+  const scheduledRaw = body.scheduled_at ?? body.scheduled_for ??
+    body.pickup_at ?? body.dispatch_at ?? null;
+  let scheduledAt = null;
+  if (scheduledRaw !== null && scheduledRaw !== '') {
+    const when = new Date(scheduledRaw);
+    if (typeof scheduledRaw !== 'string' || Number.isNaN(when.getTime())) {
+      return { status: 400, error: 'scheduled_at_invalid' };
+    }
+    if (when.getTime() <= Date.now()) {
+      return { status: 400, error: 'scheduled_at_in_past', scheduled_at: when.toISOString() };
+    }
+    if (when.getTime() > Date.now() + 30 * 86400000) {
+      return { status: 400, error: 'scheduled_at_too_far', max_days_ahead: 30 };
+    }
+    scheduledAt = when.toISOString();
+  } else if (body.scheduled === true) {
+    return { status: 400, error: 'scheduled_at_required' };
+  }
   if (body.from_lat === undefined || body.from_lng === undefined) return { status: 400, error: 'from_location_required' };
   if (!validCoords(body.from_lat, body.from_lng)) return { status: 400, error: 'invalid_coordinates' };
   if ((body.to_lat == null) !== (body.to_lng == null) ||
@@ -2043,6 +2216,7 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
         AND vehicle_type_key=? AND from_lat=? AND from_lng=?
         AND IFNULL(to_lat,-999)=IFNULL(?,-999) AND IFNULL(to_lng,-999)=IFNULL(?,-999)
         AND voice_request=?
+        AND IFNULL(scheduled_at,'')=IFNULL(?,'')
         AND status IN ('requested','offered','accepted','en_route','arrived','boarded')
         AND created_at >= datetime('now','-15 seconds')
         ORDER BY created_at DESC LIMIT 1`,
@@ -2050,7 +2224,7 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
       Number(body.from_lat), Number(body.from_lng),
       body.to_lat == null ? null : Number(body.to_lat),
       body.to_lng == null ? null : Number(body.to_lng),
-      body.voice_request ? 1 : 0);
+      body.voice_request ? 1 : 0, scheduledAt);
     if (dup) {
       const t = expireOfferIfNeeded(dup);
       return { status: 200, trip: publicTrip(t), idempotent: true,
@@ -2060,8 +2234,9 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
   const id = randomUUID();
   run(`INSERT INTO trips (id, kind, rider_id, region_id, vehicle_type_key, status, from_name, from_lat, from_lng,
       to_name, to_lat, to_lng, distance_km, fare, agreed_price, pricing_mode,
-      total_fare, passenger_count, weight_kg, cargo_type, cargo_description, voice_request)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      total_fare, passenger_count, weight_kg, cargo_type, cargo_description, voice_request,
+      scheduled_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     id, kind, gate.riderId, regionId, body.vehicle_type_key, 'requested',
     fromName, Number(body.from_lat), Number(body.from_lng), toName,
     body.to_lat == null ? null : Number(body.to_lat),
@@ -2069,27 +2244,61 @@ route('POST', '/api/v1/trips', (req, params, body, auth) => {
     distanceKm, fare, priced.agreed_price ?? null, priced.pricing_mode || 'meter',
     kind === 'shared' ? (priced.total ?? null) : null,
     kind === 'shared' ? 1 : null,
-    weightKg, cargoType, cargo, body.voice_request ? 1 : 0);
-  let trip = getTrip(id);
-  // Voice requests: nearest driver auto-accepts at once (driver determines
-  // the place) — except shipping, where the owner must quote first and the
-  // customer must accept, and shared, where seats fill on one vehicle.
-  // Normal requests: sequential offer to the nearest driver, one at a time.
-  const offered = offerNextDriver(trip);
-  trip = getTrip(id);
-  if (body.voice_request && offered.offered && kind !== 'shipping' && kind !== 'shared') {
-    run(`UPDATE trips SET status='accepted', offer_status='accepted', driver_id=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
-      trip.current_offer_driver_id, nowIso(), id);
-    trip = getTrip(id);
-    notifyTripEvent(trip, 'السواق قبل طلبك الصوتي', 'السواق في الطريق إليك وسيحدد المكان من التسجيل.');
-    broadcastTrip(trip);
+    weightKg, cargoType, cargo, body.voice_request ? 1 : 0, scheduledAt);
+  // Dispatch now — or, for a scheduled booking, offerNextDriver honestly
+  // holds it until its time and the sweeper dispatches it then.
+  const { offered, trip } = dispatchTrip(getTrip(id));
+  if (scheduledAt) {
+    emitToAdmins({ type: 'trip.scheduled', trip: publicTrip(trip) });
   }
   const view = publicTrip(trip);
   return { status: 201, trip: view, offer: offered,
     ...(kind === 'shared' ? { total: view.total, per_passenger: view.per_passenger,
       passenger_count: view.passenger_count, fare_split: view.fare_split } : {}),
     ...(kind === 'shipping' ? { quote: view.quote, cargo: view.cargo } : {}),
-    ...(kind === 'order' ? { order_pricing: view.order_pricing } : {}) };
+    ...(kind === 'order' ? { order_pricing: view.order_pricing } : {}),
+    ...(scheduledAt ? { scheduled: true, scheduled_at: scheduledAt,
+      dispatch_at: scheduledAt } : {}) };
+}
+route('POST', '/api/v1/trips', createTrip);
+route('POST', '/api/v1/trips/scheduled', createTrip);
+// My upcoming scheduled bookings (rider token; admin sees all upcoming).
+route('GET', '/api/v1/trips/scheduled', (req, params, body, auth) => {
+  let sql = `SELECT * FROM trips WHERE scheduled_at IS NOT NULL
+    AND dispatched_at IS NULL AND status='requested'`, p = [];
+  if (auth && auth.role === 'rider') { sql += ' AND rider_id=?'; p.push(auth.subjectId); }
+  else if (!auth || auth.role !== 'admin') {
+    if (auth && auth.via === 'permissive-pilot') { /* local pilot: all */ }
+    else return { status: 403, error: 'rider_token_required' };
+  }
+  sql += ' ORDER BY scheduled_at LIMIT 100';
+  return { trips: all(sql, ...p).map(publicTrip) };
+});
+// Move a still-scheduled booking to a new future time (rider only, and
+// only before dispatch has started).
+route('POST', '/api/v1/trips/:id/reschedule', (req, params, body, auth) => {
+  const trip = getTrip(params.id);
+  if (!trip) return { status: 404, error: 'trip_not_found' };
+  if (!tripParticipant(trip, auth) || (auth && auth.role === 'driver')) {
+    return { status: 403, error: 'not_your_trip' };
+  }
+  if (!trip.scheduled_at || trip.dispatched_at || trip.status !== 'requested') {
+    return { status: 409, error: 'trip_not_scheduled', trip: publicTrip(trip) };
+  }
+  const raw = body.scheduled_at ?? body.scheduled_for ?? body.pickup_at ?? body.dispatch_at;
+  const when = new Date(raw);
+  if (typeof raw !== 'string' || Number.isNaN(when.getTime())) {
+    return { status: 400, error: 'scheduled_at_invalid' };
+  }
+  if (when.getTime() <= Date.now()) return { status: 400, error: 'scheduled_at_in_past' };
+  if (when.getTime() > Date.now() + 30 * 86400000) {
+    return { status: 400, error: 'scheduled_at_too_far', max_days_ahead: 30 };
+  }
+  run('UPDATE trips SET scheduled_at=?, updated_at=? WHERE id=?',
+    when.toISOString(), nowIso(), trip.id);
+  const t = getTrip(trip.id);
+  broadcastTrip(t);
+  return { trip: publicTrip(t), scheduled: true, scheduled_at: when.toISOString() };
 });
 route('GET', '/api/v1/trips/:id', (req, params, body, auth) => {
   const t = expireOfferIfNeeded(getTrip(params.id));
@@ -2123,7 +2332,9 @@ route('GET', '/api/v1/trips', (req, params, body, auth) => {
     if (rider_id) { sql += ' AND rider_id=?'; p.push(rider_id); }
     if (driver_id) { sql += ' AND driver_id=?'; p.push(driver_id); }
   }
-  if (status) { sql += ' AND status=?'; p.push(status); }
+  if (status === 'scheduled') {
+    sql += " AND status='requested' AND scheduled_at IS NOT NULL AND dispatched_at IS NULL";
+  } else if (status) { sql += ' AND status=?'; p.push(status); }
   sql += ' ORDER BY created_at DESC LIMIT 100';
   return { trips: all(sql, ...p).map(publicTrip) };
 });
@@ -2370,6 +2581,66 @@ route('POST', '/api/v1/trips/:id/cancel', (req, params, body, auth) => {
   if (t.kind === 'shared' && t.driver_id) refreshSharedGroup(t.driver_id);
   return { trip: publicTrip(getTrip(trip.id)) };
 });
+// Captain cancel (Saleh): the ASSIGNED captain cancels his acceptance —
+// the rider's trip does NOT die. The captain is recorded + excluded from
+// this search cycle, the rider is notified instantly, and the trip
+// re-dispatches sequentially to the next captain (or ends honestly
+// no_driver if nobody is left; the rider may retry-offer). A boarded
+// rider can never be stranded this way. A merely-offered captain uses
+// offer/respond reject instead.
+function captainCancelTrip(req, params, body, auth) {
+  const trip = getTrip(params.id);
+  if (!trip) return { status: 404, error: 'trip_not_found' };
+  const driverId = auth && auth.role === 'driver' ? auth.subjectId
+    : (body.driver_id || null);
+  if (!driverId || !authorizeDriverSelf(auth, driverId)) {
+    return { status: 403, error: 'driver_token_required' };
+  }
+  if (trip.status === 'boarded' && trip.driver_id === driverId) {
+    return { status: 409, error: 'trip_boarded', trip: publicTrip(trip) };
+  }
+  if (trip.driver_id !== driverId ||
+      !['accepted', 'en_route', 'arrived'].includes(trip.status)) {
+    return { status: 409, error: 'not_assigned_captain', trip: publicTrip(trip) };
+  }
+  const reason = cleanLongText(body.reason, 500);
+  if (reason === null) return { status: 400, error: 'reason_invalid' };
+  const cancelId = randomUUID();
+  const offered = JSON.parse(trip.offered_driver_ids || '[]');
+  if (!offered.includes(driverId)) offered.push(driverId);
+  run(`INSERT INTO trip_captain_cancels (id, trip_id, driver_id, reason, from_status)
+       VALUES (?,?,?,?,?)`, cancelId, trip.id, driverId, reason, trip.status);
+  const oldDriverId = trip.driver_id;
+  run(`UPDATE trips SET status='requested', driver_id=NULL,
+       current_offer_driver_id=NULL, offer_expires_at=NULL,
+       offer_status='captain_cancelled', offered_driver_ids=?,
+       captain_cancel_count=COALESCE(captain_cancel_count,0)+1,
+       quote_price=NULL, quote_status='', quote_driver_id=NULL,
+       quote_submitted_at=NULL, quote_responded_at=NULL,
+       fare=CASE WHEN kind='shipping' THEN NULL ELSE fare END,
+       updated_at=? WHERE id=?`,
+    JSON.stringify(offered), nowIso(), trip.id);
+  // A shared seat leaving this vehicle re-splits the remaining seats.
+  if (trip.kind === 'shared') refreshSharedGroup(oldDriverId);
+  const cancel = row('SELECT * FROM trip_captain_cancels WHERE id=?', cancelId);
+  // Rider first: instant WS event + push, before re-dispatch answers.
+  emitToTrip(trip.id, { type: 'trip.captain_cancelled', trip_id: trip.id,
+    captain_cancel: cancel, reason });
+  emitToAdmins({ type: 'trip.captain_cancelled', trip_id: trip.id,
+    captain_cancel: cancel, reason });
+  if (trip.rider_id) {
+    sendPush({ subjectRole: 'rider', subjectId: trip.rider_id, tripId: trip.id,
+      title: 'الكابتن اعتذر عن المشوار',
+      body: 'الكابتن لغى قبوله، وبندور لك على كابتن تاني دلوقتي من غير ما تطلب من جديد.' });
+  }
+  const { offered: redispatch, trip: fresh } = dispatchTrip(getTrip(trip.id));
+  broadcastTrip(fresh);
+  return { trip: publicTrip(fresh), captain_cancel: cancel,
+    cancelled_by: 'driver', reason, redispatch,
+    offer: redispatch };
+}
+route('POST', '/api/v1/trips/:id/captain-cancel', captainCancelTrip);
+route('POST', '/api/v1/trips/:id/driver-cancel', captainCancelTrip);
 route('POST', '/api/v1/trips/:id/set-destination', (req, params, body, auth) => {
   const trip = getTrip(params.id);
   if (!trip) return { status: 404, error: 'trip_not_found' };
@@ -2478,6 +2749,52 @@ route('POST', '/api/v1/trips/:id/confirmations', (req, params, body, auth) => {
   }
   return { status: 201, confirmation: c };
 });
+// Chat receipts (Saleh): delivered = the other side's app got it, read =
+// opened it. Server-side truth: fetching messages (or subscribing to the
+// trip room, or already sitting in it when a message lands) marks the
+// other side's messages delivered; explicit receipt endpoints mark
+// delivered/read. The sender can never receipt his own message.
+function messageView(m) {
+  if (!m) return null;
+  return { ...m, status: m.read_at ? 'read' : m.delivered_at ? 'delivered' : 'sent',
+    delivered: !!m.delivered_at, read: !!m.read_at };
+}
+function markChatReceipts(trip, recipientRole, recipientId, { read = false, messageIds = null } = {}) {
+  if (!trip || !recipientId) return [];
+  let sql = `SELECT * FROM trip_messages WHERE trip_id=? AND sender_id<>?
+    AND (delivered_at IS NULL ${read ? 'OR read_at IS NULL' : ''})`;
+  const params = [trip.id, recipientId];
+  if (messageIds && messageIds.length) {
+    sql += ` AND id IN (${messageIds.map(() => '?').join(',')})`;
+    params.push(...messageIds);
+  }
+  const pending = all(sql, ...params);
+  if (!pending.length) return [];
+  const ts = nowIso();
+  for (const m of pending) {
+    run(`UPDATE trip_messages SET delivered_at=COALESCE(delivered_at, ?),
+         read_at=CASE WHEN ? THEN COALESCE(read_at, ?) ELSE read_at END,
+         receipt_by_role=?, receipt_by_id=? WHERE id=?`,
+      ts, read ? 1 : 0, ts, recipientRole, recipientId, m.id);
+  }
+  const updated = pending.map((m) => messageView(row('SELECT * FROM trip_messages WHERE id=?', m.id)));
+  emitToTrip(trip.id, { type: 'chat.receipt', trip_id: trip.id,
+    receipt: read ? 'read' : 'delivered', by_role: recipientRole,
+    by_id: recipientId, messages: updated,
+    message_ids: updated.map((m) => m.id) });
+  return updated;
+}
+function counterpartInRoom(tripId, senderId) {
+  const room = tripRooms.get(tripId);
+  if (!room) return null;
+  for (const ws of room) {
+    if (ws.readyState === 1 && ws._subject && ws._subject !== senderId &&
+        ['rider', 'driver', 'captain'].includes(ws._role)) {
+      return { role: ws._role === 'captain' ? 'driver' : ws._role, id: ws._subject };
+    }
+  }
+  return null;
+}
 route('GET', '/api/v1/trips/:id/messages', (req, params, body, auth) => {
   const trip = getTrip(params.id);
   if (!trip) return { status: 404, error: 'trip_not_found' };
@@ -2485,8 +2802,53 @@ route('GET', '/api/v1/trips/:id/messages', (req, params, body, auth) => {
       !tripParticipant(trip, auth)) {
     return { status: 403, error: 'not_your_trip' };
   }
-  return { messages: all('SELECT * FROM trip_messages WHERE trip_id=? ORDER BY created_at', params.id) };
+  // Fetching = delivered for the other side's messages (not for admin).
+  if (auth && ['rider', 'driver'].includes(auth.role)) {
+    markChatReceipts(trip, auth.role, auth.subjectId);
+  }
+  return { messages: all('SELECT * FROM trip_messages WHERE trip_id=? ORDER BY created_at, rowid', params.id).map(messageView) };
 });
+// Explicit receipts: bulk { message_ids } (or all pending when omitted)
+// and single-message forms. Read implies delivered.
+function chatReceiptRoute(read) {
+  return (req, params, body, auth) => {
+    const trip = getTrip(params.id);
+    if (!trip) return { status: 404, error: 'trip_not_found' };
+    if (!auth || !['rider', 'driver'].includes(auth.role) ||
+        !tripParticipant(trip, auth)) {
+      return { status: 403, error: 'not_your_trip' };
+    }
+    let ids = null;
+    if (params.messageId) ids = [params.messageId];
+    else if (body.message_ids !== undefined) {
+      if (!Array.isArray(body.message_ids) || body.message_ids.length > 200 ||
+          !body.message_ids.every((x) => typeof x === 'string')) {
+        return { status: 400, error: 'message_ids_invalid' };
+      }
+      ids = body.message_ids;
+    } else if (body.message_id) ids = [body.message_id];
+    if (ids) {
+      for (const id of ids) {
+        const m = row('SELECT * FROM trip_messages WHERE id=? AND trip_id=?', id, trip.id);
+        if (!m) return { status: 404, error: 'message_not_found', message_id: id };
+        if (m.sender_id === auth.subjectId) {
+          return { status: 409, error: 'cannot_receipt_own_message', message_id: id };
+        }
+      }
+    }
+    const updated = markChatReceipts(trip, auth.role, auth.subjectId,
+      { read, messageIds: ids });
+    const messages = (ids
+      ? ids.map((id) => messageView(row('SELECT * FROM trip_messages WHERE id=?', id)))
+      : updated);
+    return { receipt: read ? 'read' : 'delivered', messages,
+      message: messages[0] || null, updated_count: updated.length };
+  };
+}
+route('POST', '/api/v1/trips/:id/messages/delivered', chatReceiptRoute(false));
+route('POST', '/api/v1/trips/:id/messages/read', chatReceiptRoute(true));
+route('POST', '/api/v1/trips/:id/messages/:messageId/delivered', chatReceiptRoute(false));
+route('POST', '/api/v1/trips/:id/messages/:messageId/read', chatReceiptRoute(true));
 route('POST', '/api/v1/trips/:id/messages', (req, params, body, auth) => {
   const trip = getTrip(params.id);
   if (!trip) return { status: 404, error: 'trip_not_found' };
@@ -2513,9 +2875,14 @@ route('POST', '/api/v1/trips/:id/messages', (req, params, body, auth) => {
     id, trip.id, senderRole,
     auth.via === 'permissive-pilot' ? (body.sender_id || auth.subjectId) : auth.subjectId,
     body.kind, msgBody, mediaMeta);
-  const m = row('SELECT * FROM trip_messages WHERE id=?', id);
-  emitToTrip(trip.id, { type: 'chat.message', trip_id: trip.id, message: m });
-  return { status: 201, message: m };
+  let m = row('SELECT * FROM trip_messages WHERE id=?', id);
+  emitToTrip(trip.id, { type: 'chat.message', trip_id: trip.id, message: messageView(m) });
+  const counterpart = counterpartInRoom(trip.id, m.sender_id);
+  if (counterpart) {
+    markChatReceipts(trip, counterpart.role, counterpart.id, { messageIds: [id] });
+    m = row('SELECT * FROM trip_messages WHERE id=?', id);
+  }
+  return { status: 201, message: messageView(m) };
 });
 
 // Shared trips: demand/count model (vehicle departs when full; the
@@ -3609,6 +3976,158 @@ function adminListDrivers(req, params, body, auth) {
 }
 route('GET', '/api/v1/admin/drivers', adminListDrivers);
 route('GET', '/admin/drivers', adminListDrivers);
+
+// ---------- SOS (Saleh): location to admin INSTANTLY ----------
+// Rider or captain presses SOS: the alert is stored, pushed to every
+// connected admin socket at once (type 'sos.alert'), and logged as an
+// admin push. Location comes from the body, falling back to the
+// captain's last GPS / the trip pickup — never invented. Repeat presses
+// within 60s update the same active alert's location instead of spamming.
+function sosView(a) { return a ? { ...a } : null; }
+function createSos(req, params, body, auth) {
+  if (!auth || !['rider', 'driver'].includes(auth.role)) {
+    return { status: 403, error: 'login_required' };
+  }
+  const acct = auth.role === 'driver' ? driverFromAuth(auth) : riderFromAuth(auth);
+  if (!acct) return { status: 403, error: 'login_required' };
+  let trip = null;
+  if (body.trip_id !== undefined && body.trip_id !== null && body.trip_id !== '') {
+    trip = getTrip(body.trip_id);
+    if (!trip) return { status: 404, error: 'trip_not_found' };
+    if (!tripParticipant(trip, auth)) return { status: 403, error: 'not_your_trip' };
+  }
+  let lat = body.lat, lng = body.lng;
+  if ((lat == null || lng == null) && auth.role === 'driver') { lat = acct.lat; lng = acct.lng; }
+  if ((lat == null || lng == null) && trip) { lat = trip.from_lat; lng = trip.from_lng; }
+  if (!validCoords(lat, lng)) return { status: 400, error: 'sos_location_required' };
+  const message = cleanLongText(body.message, 500);
+  if (message === null) return { status: 400, error: 'message_invalid' };
+  const recent = row(`SELECT * FROM sos_alerts WHERE subject_role=? AND subject_id=?
+    AND status='active' AND created_at >= datetime('now','-60 seconds')
+    ORDER BY created_at DESC LIMIT 1`, auth.role, auth.subjectId);
+  let alert;
+  if (recent) {
+    run('UPDATE sos_alerts SET lat=?, lng=?, trip_id=COALESCE(?,trip_id), message=?, updated_at=? WHERE id=?',
+      Number(lat), Number(lng), trip ? trip.id : null,
+      message || recent.message, nowIso(), recent.id);
+    alert = row('SELECT * FROM sos_alerts WHERE id=?', recent.id);
+  } else {
+    const id = randomUUID();
+    run(`INSERT INTO sos_alerts (id, subject_role, subject_id, subject_name,
+         subject_phone, trip_id, lat, lng, message)
+         VALUES (?,?,?,?,?,?,?,?,?)`,
+      id, auth.role, auth.subjectId, acct.name || '', acct.phone || '',
+      trip ? trip.id : null, Number(lat), Number(lng), message);
+    alert = row('SELECT * FROM sos_alerts WHERE id=?', id);
+  }
+  const view = sosView(alert);
+  emitToAdmins({ type: 'sos.alert', sos: view });
+  sendPush({ subjectRole: 'admin', subjectId: 'admin', tripId: alert.trip_id,
+    title: 'نداء استغاثة SOS',
+    body: `${alert.subject_role === 'driver' ? 'كابتن' : 'راكب'} ${alert.subject_name} طلب مساعدة عاجلة عند ${alert.lat},${alert.lng}` });
+  return { status: recent ? 200 : 201, sos: view, alert: view,
+    deduped: !!recent, admin_notified: true };
+}
+route('POST', '/api/v1/sos', createSos);
+route('POST', '/sos', createSos);
+route('GET', '/api/v1/sos/mine', (req, params, body, auth) => {
+  if (!auth || !['rider', 'driver'].includes(auth.role)) {
+    return { status: 403, error: 'login_required' };
+  }
+  return { sos_alerts: all(`SELECT id, subject_role, subject_id, trip_id, lat, lng,
+      message, status, created_at, updated_at FROM sos_alerts
+    WHERE subject_role=? AND subject_id=? ORDER BY created_at DESC LIMIT 20`,
+    auth.role, auth.subjectId) };
+});
+route('GET', '/api/v1/admin/sos', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const status = req.query.status;
+  let sql = 'SELECT * FROM sos_alerts WHERE 1=1', p = [];
+  if (status) {
+    if (!['active', 'acknowledged', 'resolved'].includes(status)) {
+      return { status: 400, error: 'bad_status' };
+    }
+    sql += ' AND status=?'; p.push(status);
+  }
+  sql += ` ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'acknowledged' THEN 1 ELSE 2 END,
+    created_at DESC LIMIT 100`;
+  return { sos_alerts: all(sql, ...p).map(sosView) };
+});
+function adminSosAction(action) {
+  return (req, params, body, auth) => {
+    if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+    const alert = row('SELECT * FROM sos_alerts WHERE id=?', params.id);
+    if (!alert) return { status: 404, error: 'sos_not_found' };
+    if (alert.status === 'resolved') {
+      return { status: 409, error: 'sos_resolved', sos: sosView(alert) };
+    }
+    const who = auth.subjectId || 'admin';
+    if (action === 'ack') {
+      run(`UPDATE sos_alerts SET status='acknowledged', acknowledged_by=?,
+           acknowledged_at=?, updated_at=? WHERE id=?`, who, nowIso(), nowIso(), alert.id);
+    } else {
+      run(`UPDATE sos_alerts SET status='resolved', resolved_by=?, resolved_at=?,
+           updated_at=? WHERE id=?`, who, nowIso(), nowIso(), alert.id);
+    }
+    const updated = row('SELECT * FROM sos_alerts WHERE id=?', alert.id);
+    emitToAdmins({ type: `sos.${action === 'ack' ? 'acknowledged' : 'resolved'}`, sos: sosView(updated) });
+    return { sos: sosView(updated) };
+  };
+}
+route('POST', '/api/v1/admin/sos/:id/ack', adminSosAction('ack'));
+route('POST', '/api/v1/admin/sos/:id/resolve', adminSosAction('resolve'));
+
+// Admin sets/extends a captain's subscription (Saleh): { days } extends
+// from max(now, current expiry), or { expires_at } sets it directly.
+// amount_egp is stored only when the admin enters it.
+route('POST', '/api/v1/admin/drivers/:id/subscription', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const d = row('SELECT * FROM drivers WHERE id=? AND is_demo=0', params.id);
+  if (!d) return { status: 404, error: 'driver_not_found' };
+  let expiresAt = null;
+  if (body.expires_at !== undefined && body.expires_at !== null && body.expires_at !== '') {
+    const when = new Date(body.expires_at);
+    if (typeof body.expires_at !== 'string' || Number.isNaN(when.getTime())) {
+      return { status: 400, error: 'expires_at_invalid' };
+    }
+    expiresAt = when.toISOString();
+  } else if (body.days !== undefined) {
+    const days = Number(body.days);
+    if (!Number.isInteger(days) || days < 1 || days > 3660) {
+      return { status: 400, error: 'days_invalid' };
+    }
+    const base = Math.max(Date.now(),
+      d.subscription_expires_at ? new Date(d.subscription_expires_at).getTime() : 0);
+    expiresAt = new Date(base + days * 86400000).toISOString();
+  } else {
+    return { status: 400, error: 'subscription_expiry_required' };
+  }
+  let amount = d.subscription_amount_egp ?? null;
+  if (body.amount_egp !== undefined && body.amount_egp !== null && body.amount_egp !== '') {
+    amount = parseMoney(body.amount_egp);
+    if (!Number.isFinite(amount) || amount < 0) {
+      return { status: 400, error: 'amount_invalid' };
+    }
+    amount = round2(amount);
+  }
+  run(`UPDATE drivers SET subscription_started_at=COALESCE(subscription_started_at, ?),
+       subscription_expires_at=?, subscription_amount_egp=?, updated_at=? WHERE id=?`,
+    nowIso(), expiresAt, amount, nowIso(), d.id);
+  const updated = row('SELECT * FROM drivers WHERE id=?', d.id);
+  emitToAdmins({ type: 'driver.subscription_updated', driver_id: d.id,
+    subscription: subscriptionView(updated) });
+  return { driver: adminDriver(updated), subscription: subscriptionView(updated) };
+});
+// Captains whose subscription needs a reminder (expired / <=3 days).
+route('GET', '/api/v1/admin/subscription-reminders', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const drivers = all(`SELECT * FROM drivers WHERE is_demo=0
+    AND subscription_expires_at IS NOT NULL ORDER BY subscription_expires_at`);
+  const reminders = drivers
+    .map((d) => ({ driver: adminDriver(d), subscription: subscriptionView(d) }))
+    .filter((x) => x.subscription.reminder.needed);
+  return { reminders, count: reminders.length };
+});
 // ---------- admin accounts: owner (Saleh) + helpers ----------
 // Bootstrap: the holder of the bootstrap admin token (env/minted, which
 // only Saleh has) creates the FIRST owner account once. After that,
@@ -3796,6 +4315,8 @@ function deleteDriverAccount(d) {
   run('UPDATE trips SET driver_id=NULL WHERE driver_id=?', d.id);
   run('UPDATE trips SET current_offer_driver_id=NULL WHERE current_offer_driver_id=?', d.id);
   run("UPDATE trip_messages SET sender_id='deleted' WHERE sender_role='driver' AND sender_id=?", d.id);
+  run("UPDATE sos_alerts SET subject_id='deleted', subject_name='', subject_phone='' WHERE subject_role='driver' AND subject_id=?", d.id);
+  run('UPDATE trip_captain_cancels SET driver_id=NULL WHERE driver_id=?', d.id);
   run('DELETE FROM trip_ratings WHERE driver_id=?', d.id);
   run('DELETE FROM vehicle_change_requests WHERE driver_id=?', d.id);
   run('DELETE FROM places WHERE owner_id=? AND COALESCE(is_public,0)=0', d.id);
@@ -3829,6 +4350,7 @@ function deleteRiderAccount(r) {
   const anonymized = row('SELECT COUNT(*) AS c FROM trips WHERE rider_id=?', r.id).c;
   run('UPDATE trips SET rider_id=NULL WHERE rider_id=?', r.id);
   run("UPDATE trip_messages SET sender_id='deleted' WHERE sender_role='rider' AND sender_id=?", r.id);
+  run("UPDATE sos_alerts SET subject_id='deleted', subject_name='', subject_phone='' WHERE subject_role='rider' AND subject_id=?", r.id);
   run(`UPDATE complaints SET rider_id=NULL, rider_phone='', source_id=NULL,
        source_name='', source_phone='' WHERE rider_id=?`, r.id);
   run("UPDATE trip_ratings SET rider_id='deleted', comment='' WHERE rider_id=?", r.id);
@@ -4404,6 +4926,22 @@ wss.on('connection', (ws, req) => {
       tripRooms.get(msg.trip_id).add(ws);
       ws._trips.add(msg.trip_id);
       ws.send(JSON.stringify({ type: 'trip.updated', trip: publicTrip(t) }));
+      // Joining the room = his app received the other side's messages.
+      if (['rider', 'driver', 'captain'].includes(role)) {
+        markChatReceipts(t, role === 'captain' ? 'driver' : role, subjectId);
+      }
+    }
+    if ((msg.type === 'chat.delivered' || msg.type === 'chat.read') && msg.trip_id) {
+      const t = getTrip(msg.trip_id);
+      if (!t || !['rider', 'driver', 'captain'].includes(role)) return;
+      if ((role === 'rider' && t.rider_id && subjectId !== t.rider_id) ||
+          ((role === 'driver' || role === 'captain') &&
+            subjectId !== t.driver_id && subjectId !== t.current_offer_driver_id)) return;
+      const ids = Array.isArray(msg.message_ids)
+        ? msg.message_ids.filter((x) => typeof x === 'string').slice(0, 200)
+        : (typeof msg.message_id === 'string' ? [msg.message_id] : null);
+      markChatReceipts(t, role === 'captain' ? 'driver' : role, subjectId,
+        { read: msg.type === 'chat.read', messageIds: ids });
     }
     if (msg.type === 'location' && msg.trip_id) {
       // Driver live location: only the trip's own captain, valid coords.
@@ -4446,8 +4984,13 @@ wss.on('connection', (ws, req) => {
       const id = randomUUID();
       run('INSERT INTO trip_messages (id, trip_id, sender_role, sender_id, kind, body, media_meta) VALUES (?,?,?,?,?,?,?)',
         id, msg.trip_id, role === 'captain' ? 'driver' : role, subjectId, msg.kind, chatBody, chatMedia);
-      const m = row('SELECT * FROM trip_messages WHERE id=?', id);
-      emitToTrip(msg.trip_id, { type: 'chat.message', trip_id: msg.trip_id, message: m });
+      let m = row('SELECT * FROM trip_messages WHERE id=?', id);
+      emitToTrip(msg.trip_id, { type: 'chat.message', trip_id: msg.trip_id, message: messageView(m) });
+      const counterpart = counterpartInRoom(msg.trip_id, subjectId);
+      if (counterpart) {
+        markChatReceipts(chatTrip, counterpart.role, counterpart.id, { messageIds: [id] });
+        m = row('SELECT * FROM trip_messages WHERE id=?', id);
+      }
     }
   });
   ws.on('close', () => {
@@ -4458,9 +5001,19 @@ wss.on('connection', (ws, req) => {
   ws.send(JSON.stringify({ type: 'connected', role, version: VERSION }));
 });
 
-// Offer-timeout sweeper (persisted timestamps => restart-safe).
+// Offer-timeout + scheduled-trip sweepers (persisted timestamps =>
+// restart-safe: a booking whose time passed while the server was down
+// dispatches on the first sweep after boot).
 sweepExpiredOffers();
-setInterval(sweepExpiredOffers, config.offerSweepMs).unref();
+sweepScheduledTrips();
+setInterval(() => { sweepExpiredOffers(); sweepScheduledTrips(); },
+  config.offerSweepMs).unref();
+// Rolling rating (recent trips) is the headline rating now: recompute
+// stored driver ratings once at boot so existing captains switch over
+// without waiting for their next rating.
+for (const d of all('SELECT DISTINCT driver_id FROM trip_ratings')) {
+  refreshDriverRating(d.driver_id);
+}
 
 // Metro fare daily check (admin approval before publish). First check
 // shortly after boot only if the last one is >24h old / never ran.

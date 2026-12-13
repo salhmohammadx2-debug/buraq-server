@@ -98,6 +98,13 @@ CREATE TABLE IF NOT EXISTS drivers (
   password_updated_at TEXT,
   phone_verified INTEGER NOT NULL DEFAULT 0,
   rating_count INTEGER NOT NULL DEFAULT 0,
+  -- Captain subscription (Saleh): admin sets/extends the expiry; amount is
+  -- admin-entered only (NULL until he sets it — never invented). The
+  -- expiry-reminder data (days left / expiring soon) is derived in
+  -- src/server.js subscriptionView().
+  subscription_started_at TEXT,
+  subscription_expires_at TEXT,
+  subscription_amount_egp REAL,
   last_login_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -250,6 +257,13 @@ CREATE TABLE IF NOT EXISTS trips (
   offered_at TEXT,
   offer_expires_at TEXT,
   voice_request INTEGER NOT NULL DEFAULT 0,
+  -- Scheduled booking (Saleh): scheduled_at = when dispatch starts. The
+  -- trip stays 'requested' (no new status — existing DBs' CHECK would
+  -- reject one) and is NEVER offered before that time; dispatched_at
+  -- stamps when the sweeper actually sent it to dispatch.
+  scheduled_at TEXT,
+  dispatched_at TEXT,
+  captain_cancel_count INTEGER NOT NULL DEFAULT 0,
   cancelled_by TEXT DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -271,6 +285,13 @@ CREATE TABLE IF NOT EXISTS trip_messages (
   kind TEXT NOT NULL CHECK (kind IN ('text','voice','photo')),
   body TEXT DEFAULT '',
   media_meta TEXT DEFAULT '',
+  -- Chat receipts (Saleh): delivered_at = the other side's app received
+  -- it (fetched / socket in room / explicit receipt), read_at = opened.
+  -- receipt_by_* is who receipted (never the sender).
+  delivered_at TEXT,
+  read_at TEXT,
+  receipt_by_role TEXT DEFAULT '',
+  receipt_by_id TEXT DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -432,6 +453,41 @@ CREATE TABLE IF NOT EXISTS metro_price_proposals (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   decided_at TEXT,
   decided_by TEXT NOT NULL DEFAULT ''
+);
+
+-- SOS alerts (Saleh): rider/captain presses SOS -> location lands here and
+-- is pushed to every connected admin socket instantly (src/server.js).
+-- subject_phone is an admin-only snapshot for the emergency call-back; it
+-- never reaches rider/captain payloads.
+CREATE TABLE IF NOT EXISTS sos_alerts (
+  id TEXT PRIMARY KEY,
+  subject_role TEXT NOT NULL CHECK (subject_role IN ('rider','driver')),
+  subject_id TEXT NOT NULL,
+  subject_name TEXT NOT NULL DEFAULT '',
+  subject_phone TEXT NOT NULL DEFAULT '',
+  trip_id TEXT,
+  lat REAL NOT NULL, lng REAL NOT NULL,
+  message TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active'
+    CHECK (status IN ('active','acknowledged','resolved')),
+  acknowledged_by TEXT DEFAULT '',
+  acknowledged_at TEXT,
+  resolved_by TEXT DEFAULT '',
+  resolved_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Captain cancels (Saleh): an assigned captain cancelling does NOT end
+-- the rider's trip — it re-dispatches. Each cancel is recorded here for
+-- the admin (who/when/reason/from which status).
+CREATE TABLE IF NOT EXISTS trip_captain_cancels (
+  id TEXT PRIMARY KEY,
+  trip_id TEXT NOT NULL REFERENCES trips(id),
+  driver_id TEXT,
+  reason TEXT NOT NULL DEFAULT '',
+  from_status TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS notifications_log (
@@ -793,6 +849,26 @@ db.exec(`CREATE INDEX IF NOT EXISTS idx_auth_tokens_subject ON auth_tokens(role,
     console.log(`[migrate] hashed ${legacy.length} legacy plaintext auth token(s); 30-day grace expiry applied`);
   }
 }
+
+// ---------- suggestions migrations (Saleh, idempotent, existing DBs) ----------
+// Scheduled trips, captain-cancel re-dispatch, subscription expiry, chat
+// receipts. New tables (sos_alerts, trip_captain_cancels) come from SCHEMA
+// above (CREATE TABLE IF NOT EXISTS runs on every boot).
+addColumnIfMissing('trips', 'scheduled_at', 'TEXT');
+addColumnIfMissing('trips', 'dispatched_at', 'TEXT');
+addColumnIfMissing('trips', 'captain_cancel_count', 'INTEGER NOT NULL DEFAULT 0');
+db.exec("UPDATE trips SET captain_cancel_count = COALESCE(captain_cancel_count, 0)");
+addColumnIfMissing('drivers', 'subscription_started_at', 'TEXT');
+addColumnIfMissing('drivers', 'subscription_expires_at', 'TEXT');
+addColumnIfMissing('drivers', 'subscription_amount_egp', 'REAL');
+addColumnIfMissing('trip_messages', 'delivered_at', 'TEXT');
+addColumnIfMissing('trip_messages', 'read_at', 'TEXT');
+addColumnIfMissing('trip_messages', 'receipt_by_role', "TEXT DEFAULT ''");
+addColumnIfMissing('trip_messages', 'receipt_by_id', "TEXT DEFAULT ''");
+db.exec(`CREATE INDEX IF NOT EXISTS idx_trips_scheduled ON trips(status, scheduled_at);
+         CREATE INDEX IF NOT EXISTS idx_sos_status ON sos_alerts(status, created_at);
+         CREATE INDEX IF NOT EXISTS idx_captain_cancels_trip ON trip_captain_cancels(trip_id);
+         CREATE INDEX IF NOT EXISTS idx_trip_messages_trip ON trip_messages(trip_id, created_at);`);
 
 export function row(sql, ...params) { return db.prepare(sql).get(...params); }
 export function all(sql, ...params) { return db.prepare(sql).all(...params); }

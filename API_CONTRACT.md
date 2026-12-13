@@ -1035,6 +1035,80 @@ Unexpected server crash → auto-restart with backoff (2s initial, doubling,
 max 5 rapid retries, then it stays down and `status` reports
 `running: false` with `last_exit`).
 
+## Suggestions (Saleh approved): captain-cancel, receipts, scheduled, weekly, SOS, rolling rating
+
+### 1. `POST /api/v1/trips/:id/captain-cancel` (alias `driver-cancel`) — captain token
+The ASSIGNED captain (`accepted`/`en_route`/`arrived`) cancels his acceptance
+with optional `{ reason }`. The rider's trip does **not** die: the cancel is
+recorded (`trip_captain_cancels`, `trip.captain_cancel_count`), the captain is
+excluded from this search cycle, the rider is notified instantly (WS
+`trip.captain_cancelled` + push), and the trip re-dispatches sequentially to
+the next captain (or ends honestly `no_driver`). →
+`{ trip, captain_cancel, cancelled_by:'driver', reason, redispatch, offer }`.
+Boarded → `409 trip_boarded`; not the assigned captain →
+`409 not_assigned_captain` (a merely-offered captain uses offer/respond reject).
+
+### 2. Chat delivered/read receipts
+Every message carries `delivered_at`, `read_at`, `receipt_by_role/id` and a
+derived `status: 'sent'|'delivered'|'read'` (+ `delivered`/`read` booleans).
+Fetching `GET /trips/:id/messages` (or joining the trip WS room, or already
+sitting in it when a message lands) marks the other side's messages
+**delivered** server-side. Explicit receipts:
+`POST /trips/:id/messages/delivered` and `POST /trips/:id/messages/read`
+(body `{ message_ids: [...] }`, or empty = all pending), plus single-message
+`POST /trips/:id/messages/:messageId/delivered|read`. Read implies delivered.
+WS equivalents: send `{type:'chat.delivered'|'chat.read', trip_id, message_ids}`.
+Receipts broadcast to the trip room as `{type:'chat.receipt', receipt, by_role,
+message_ids, messages}`. The sender receipting his own message →
+`409 cannot_receipt_own_message`.
+
+### 4. Scheduled trips — `POST /api/v1/trips/scheduled` (or `scheduled_at` on `POST /trips`)
+Same body as trip creation plus `scheduled_at` (aliases `scheduled_for`,
+`pickup_at`, `dispatch_at`): future only (`400 scheduled_at_in_past`), at most
+30 days ahead (`400 scheduled_at_too_far`). The trip is stored `requested`
+with `is_scheduled:true`, `scheduled_status:'scheduled'`, `dispatch_at`, and
+is **never offered before its time**; the sweeper dispatches it automatically
+when the time comes (persisted, restart-safe), WS `trip.scheduled_dispatched`
++ rider push. `GET /api/v1/trips/scheduled` lists my upcoming bookings
+(admin: all); `GET /trips?status=scheduled` works too.
+`POST /trips/:id/reschedule { scheduled_at }` moves a still-scheduled booking
+(rider only, before dispatch). Cancel works as usual.
+
+### 6. Weekly earnings report + subscription reminder data — captain token
+`GET /api/v1/drivers/me/weekly-report` (aliases `drivers/me/earnings/weekly`,
+`/drivers/me/weekly-report`) → `{ weekly_report, earnings, rating_summary,
+subscription, trips_count }`. `weekly_report` = last 7 calendar days (UTC):
+`days[]` day-by-day `{date, trips, total_egp}`, `trips`, `total_egp`,
+`avg_per_trip_egp`, `avg_per_day_egp`, `by_kind[]`, `best_day`,
+`previous_week`, `change_egp`, `change_percent`, `captain_cancels`.
+`subscription` (also in `drivers/me/status`, `auth/me`, `drivers/me/earnings`,
+and the captain's own `driver` view — never rider-facing):
+`{ status:'none'|'active'|'expiring_soon'|'expired', expires_at, started_at,
+amount_egp, days_left, reminder:{ needed, level, message_ar } }`
+(`expiring_soon` = ≤3 days left; `none` = admin has not set one yet).
+Admin: `POST /api/v1/admin/drivers/:id/subscription` with `{ days }`
+(extends from max(now, current expiry)) or `{ expires_at }`, optional
+`amount_egp` (stored only when the admin enters it — never invented);
+`GET /api/v1/admin/subscription-reminders` lists captains needing a reminder.
+
+### 7. SOS — `POST /api/v1/sos` (alias `/sos`) — rider or captain token
+Body `{ lat, lng, trip_id?, message? }`. Location falls back to the captain's
+last GPS / the trip pickup; none available → `400 sos_location_required`
+(never invented). The alert is stored (`sos_alerts`, status `active`) and
+pushed to **every connected admin socket instantly**
+(`{type:'sos.alert', sos}` incl. `subject_phone` for call-back, admin-only)
+plus an admin push log entry. Repeat presses within 60s update the same
+active alert (`200, deduped:true`). `GET /api/v1/sos/mine` = my alerts.
+Admin: `GET /api/v1/admin/sos?status=active|acknowledged|resolved`,
+`POST /api/v1/admin/sos/:id/ack`, `POST /api/v1/admin/sos/:id/resolve`.
+
+### 8. Rolling rating (recent trips)
+`rating` is now the average of the captain's **most recent 20** rated trips
+(his current form), everywhere it appears (driver view, ratings endpoint,
+rating response). Summaries also carry `rating_recent`, `rating_recent_count`,
+`rating_window:20`, `rating_all_time`, `rating_count` (all-time count).
+Stored `drivers.rating` is recomputed on each new rating and once at boot.
+
 ## What is NOT real yet (honest stubs)
 
 - **SMS/OTP**: `src/otp.js` logs only. No SMS is sent. Dev code `000000` works
