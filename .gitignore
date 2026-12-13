@@ -3,5 +3,9 @@ node_modules/
 buraq.config.json
 data/*.db
 data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+logs/
+backups/
 *.log
 .DS_Store

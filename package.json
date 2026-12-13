@@ -1,1 +1,18 @@
-{"dependencies":{"ws":"^8.18.0"},"description":"Buraq ride-hailing backend (local pilot). Portable: runs on a local PC, a free cloud VM, or a VPS by config change only.","engines":{"node":">=22.5"},"main":"src/server.js","name":"buraq-server","scripts":{"start":"node src/server.js","test":"node test/e2e.js"},"type":"module","version":"0.1.0"}
+{
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "description": "Buraq ride-hailing backend (local pilot). Portable: runs on a local PC, a free cloud VM, or a VPS by config change only.",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "main": "src/server.js",
+  "name": "buraq-server",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node test/e2e.js && node test/supervisor.js",
+    "supervisor": "node src/supervisor.js"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}

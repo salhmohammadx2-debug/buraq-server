@@ -215,6 +215,48 @@ Server → client events:
 - `{ type: "driver.location", driver }` (admin sockets)
 - `{ type: "admin.settings_changed", keys }` (admin sockets)
 
+## Supervisor (server control — separate process, port 3001)
+
+`src/supervisor.js` is a tiny always-on process that manages the main server
+as a child. It listens on `SUPERVISOR_PORT` (default `3001`), binds `0.0.0.0`,
+and starts the server automatically on boot. **Every** supervisor endpoint
+requires the admin token (`Authorization: Bearer <token>`, the same token as
+the main server); missing/wrong token → `403 { error: "admin_only" }`.
+There is no arbitrary command execution endpoint — only these fixed actions.
+
+- `GET /supervisor/status` → `{ running, pid, uptime_sec, started_at,
+  server_version, node_version, db_path, db_size_bytes, memory_mb,
+  supervisor_version, server_port, supervisor_port, require_auth,
+  allow_dev_otp, last_exit }` (`pid`/`started_at` are `null` when stopped)
+- `POST /supervisor/start` → `{ running: true, pid }`
+- `POST /supervisor/stop` → `{ running: false }` (graceful SIGTERM, then
+  SIGKILL; an intentional stop never auto-restarts)
+- `POST /supervisor/restart` → `{ running: true, pid }`
+- `POST /supervisor/update` → fixed action only: `git pull --ff-only`, then
+  `npm install` if `package.json`/`package-lock.json` changed, then restart.
+  → `{ updated, pull_summary, restarted, ... }`; on git failure
+  `{ updated: false, restarted: false, error: "git_pull_failed", pull_summary }`
+  and the server is left running. Already current →
+  `{ updated: false, already_up_to_date: true, restarted: false }`.
+- `GET /supervisor/logs?lines=200` → `{ lines: [...] }` (tail of the server's
+  captured stdout/stderr; also written to `logs/server.log`, rotated at ~1MB
+  keeping one `server.log.old`)
+- `POST /supervisor/backup` → `201 { name, size_bytes, created_at }`
+  (consistent SQLite snapshot in `backups/buraq-<timestamp>.db`)
+- `GET /supervisor/backups` → `{ backups: [{ name, size_bytes, created_at }] }`
+- `GET /supervisor/backup/:name` → downloads the file. Names are strictly
+  validated (`buraq-*.db` only); anything else → `400 invalid_backup_name`.
+- `POST /supervisor/config` body `{ require_auth?, allow_dev_otp? }` (booleans
+  only; any other key → `400 unknown_config_key`). Merges into
+  `buraq.config.json` (as `requireAuth`/`allowDevOtp`, other keys preserved),
+  restarts the server so the flags take effect →
+  `{ config: { require_auth, allow_dev_otp }, require_auth, allow_dev_otp,
+  restarted, running, pid }`
+
+Unexpected server crash → auto-restart with backoff (2s initial, doubling,
+max 5 rapid retries, then it stays down and `status` reports
+`running: false` with `last_exit`).
+
 ## What is NOT real yet (honest stubs)
 
 - **SMS/OTP**: `src/otp.js` logs only. No SMS is sent. Dev code `000000` works
