@@ -61,6 +61,15 @@ CREATE TABLE IF NOT EXISTS drivers (
   region_id TEXT REFERENCES regions(id),
   lat REAL, lng REAL,
   online INTEGER NOT NULL DEFAULT 0,
+  -- Captain work mode (Saleh): which kind of work he is taking right now.
+  -- Persisted across restarts/logins; dispatch + availability filter on it.
+  -- Compatibility with vehicle_type_key is enforced in src/server.js
+  -- (passengers=tuk-tuk/motorcycle/private-car, orders=motorcycle/tricycle,
+  -- shipping=tricycle/quarter-truck, microbus_trips=microbus). The column
+  -- default is only a placeholder: inserts/migration set the real default
+  -- for the vehicle (see the work-mode migration below).
+  work_mode TEXT NOT NULL DEFAULT 'passengers'
+    CHECK (work_mode IN ('passengers','orders','shipping','microbus_trips')),
   -- Legacy flag: 1 only on the old seeded demo rows (removed by the boot
   -- migration in src/migrate.js). Real registered drivers are always 0.
   is_demo INTEGER NOT NULL DEFAULT 0,
@@ -640,6 +649,27 @@ try {
     }
   }
 }
+
+// ---------- captain work-mode migration (idempotent, existing DBs) ----------
+// Runs after every table rebuild above (a rebuild would drop a column added
+// before it). Existing captains get the default mode for their vehicle, so
+// nobody who was working stops receiving his usual work on upgrade:
+// tuk-tuk/motorcycle/private-car -> passengers, tricycle/quarter-truck ->
+// shipping, microbus -> microbus_trips. A VALID mode the captain chose
+// himself (e.g. a motorcycle in 'orders', a tricycle in 'orders') is never
+// overwritten; only missing/unknown/incompatible values are corrected.
+addColumnIfMissing('drivers', 'work_mode', "TEXT NOT NULL DEFAULT 'passengers'");
+db.exec(`UPDATE drivers SET work_mode = CASE vehicle_type_key
+    WHEN 'microbus' THEN 'microbus_trips'
+    WHEN 'tricycle' THEN 'shipping'
+    WHEN 'quarter-truck' THEN 'shipping'
+    ELSE 'passengers' END
+  WHERE work_mode IS NULL
+     OR work_mode NOT IN ('passengers','orders','shipping','microbus_trips')
+     OR (work_mode = 'passengers' AND vehicle_type_key NOT IN ('tuk-tuk','motorcycle','private-car'))
+     OR (work_mode = 'orders' AND vehicle_type_key NOT IN ('motorcycle','tricycle'))
+     OR (work_mode = 'shipping' AND vehicle_type_key NOT IN ('tricycle','quarter-truck'))
+     OR (work_mode = 'microbus_trips' AND vehicle_type_key <> 'microbus')`);
 
 // ---------- real-accounts migrations (idempotent, existing DBs) ----------
 addColumnIfMissing('drivers', 'password_hash', 'TEXT');

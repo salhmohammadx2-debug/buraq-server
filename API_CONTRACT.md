@@ -53,6 +53,18 @@ means changing this one address — no app rebuild.
   `captain.verified_only_dispatch` on, only badge-verified captains are
   offered work or counted in availability. Captain maintenance stops all
   offers; rider maintenance blocks trip creation (see App-config).
+- Captain work modes: a captain takes ONE kind of work at a time —
+  `passengers` (tuk-tuk/motorcycle/private-car, kind `ride`), `orders`
+  (motorcycle/tricycle, kind `order`), `shipping`
+  (tricycle/quarter-truck, kind `shipping`), `microbus_trips` (microbus,
+  kind `shared`). The mode is persisted on his account
+  (`drivers.work_mode`), defaults by vehicle (ride types → `passengers`,
+  tricycle/quarter-truck → `shipping`, microbus → `microbus_trips`), and
+  dispatch offers + availability count ONLY captains whose mode matches
+  the trip kind AND whose vehicle fits that mode. The mode cannot change
+  mid-trip (pending offer / accepted trip / reserved shared seats →
+  `409 work_mode_locked_active_trip`; re-sending the current mode is a
+  no-op success). See Drivers → work mode.
 - Vehicle types (6 seeded): tuk-tuk, motorcycle, private-car (ride);
   tricycle, quarter-truck (shipping); microbus (shared, capacity 14).
   The covered Toyota (`toyota`) is EXCLUDED by Saleh's order (2026-12-13)
@@ -137,15 +149,22 @@ top-level `order_fare_egp`/`order_pricing` give the order formula result.
 
 `DriverPublic` (rider-facing) = `{ id, name, verified (0|1 badge), rating,
 trips_count, vehicle_type_key, vehicle_model, plate, region_id, lat, lng,
-online (0|1), tier ("verified"|"unverified"), status ("pending"|"approved"|"rejected"|"suspended"),
+online (0|1), work_mode ("passengers"|"orders"|"shipping"|"microbus_trips"),
+tier ("verified"|"unverified"), status ("pending"|"approved"|"rejected"|"suspended"),
 location_updated_at, created_at, updated_at }` — NO phone, NO documents, ever.
 The captain's own view (`DriverSelf`, registration/online responses) adds his
-own `phone` and `documents` (metadata object). The admin view adds
-`completed_trips`.
+own `phone`, `documents` (metadata object), `work_mode_label_ar`,
+`available_work_modes` (the modes his vehicle may take) and
+`work_mode_labels_ar`. The admin view adds `completed_trips`.
 
 ### `POST /api/v1/drivers/register` (alias `POST /drivers/register`)
 Body: `{ name, phone, vehicle_type, tier: "verified"|"unverified",
-documents?: {…metadata}, region_id?, vehicle_model?, plate? }`
+documents?: {…metadata}, region_id?, vehicle_model?, plate?, work_mode? }`
+(`work_mode` optional starting mode; absent = the vehicle's default.
+Unknown mode → `400 bad_work_mode`; a mode the vehicle cannot take →
+`400 work_mode_not_for_vehicle` with `available_work_modes`. On
+re-register/login a sent `work_mode` applies only if he is free to change
+it — never mid-trip; the response always shows the persisted mode.)
 (`vehicle_type_key` also accepted for `vehicle_type`.)
 - Phone is normalised (Arabic-Indic digits, spaces, `+20`/`0020` accepted)
   and must be an Egyptian mobile `01[0125]xxxxxxxx`, else `400 invalid_phone`.
@@ -169,7 +188,10 @@ documents?: {…metadata}, region_id?, vehicle_model?, plate? }`
 ### `POST /api/v1/drivers/:id/online` (alias `POST /drivers/:id/online`)
 ### `PUT /api/v1/drivers/:id/location`
 Header: `Authorization: Bearer <driver token>` (or admin token) — required.
-Body: `{ online?: bool, lat?, lng? }` → `{ driver: DriverSelf }`.
+Body: `{ online?: bool, lat?, lng?, work_mode? }` → `{ driver: DriverSelf }`.
+A `work_mode` here switches his mode in the same call (validated like the
+work-mode endpoint below, mid-trip lock included; an invalid/locked change
+rejects the whole presence call). Heartbeats may re-send the current mode.
 Going online needs coordinates (in this call or already stored), else
 `400 location_required`. Under captain maintenance (app-config) an
 offline→online transition → `403 { error: "maintenance", message }`
@@ -181,8 +203,31 @@ location: pending → `403 account_pending`, rejected →
 `403 account_rejected`, suspended → `403 driver_suspended`.
 No/wrong token → `403 driver_token_required`.
 
+### `PUT|POST /api/v1/drivers/me/work-mode` (aliases `PUT|POST /drivers/me/work-mode`, `PUT|POST /api/v1/drivers/:id/work-mode`, `POST /drivers/:id/work-mode`)
+Header: the captain's own token (or admin token on the `:id` form).
+Body: `{ work_mode: "passengers"|"orders"|"shipping"|"microbus_trips" }`
+(field alias `mode` accepted) → `{ driver: DriverSelf, work_mode,
+work_mode_label_ar, available_work_modes, work_mode_labels_ar,
+work_mode_changed }`. The mode is persisted on the account (survives
+restarts/logins) and immediately governs dispatch + availability.
+Compatibility is enforced server-side: `passengers` =
+tuk-tuk/motorcycle/private-car, `orders` = motorcycle/tricycle,
+`shipping` = tricycle/quarter-truck, `microbus_trips` = microbus only.
+Errors: missing field → `400 work_mode_required`; unknown value →
+`400 bad_work_mode`; mode the vehicle cannot take →
+`400 work_mode_not_for_vehicle` (+ `available_work_modes`); changing
+while an offer is pending, a trip is accepted/in progress, or shared
+seats are reserved on his vehicle → `409 work_mode_locked_active_trip`
+(+ `active_trip: { id, kind, status }`, Arabic `message`). Re-sending
+the current mode is always a `200` no-op (`work_mode_changed: false`),
+even mid-trip. No/wrong token → `401`/`403 driver_token_required`.
+An approved vehicle change keeps the mode when it still fits the new
+vehicle (motorcycle `orders` → tricycle `orders`), else resets it to
+the new vehicle's default.
+
 ### `GET /api/v1/drivers/me/status` (alias `GET /drivers/me/status`)
 Header: captain token. → `{ driver: DriverSelf, status, reject_reason,
+work_mode, work_mode_label_ar, available_work_modes, work_mode_labels_ar,
 vehicle_change }` — the locked waiting/rejected screens poll this.
 
 ### `DELETE /api/v1/drivers/me` (alias `DELETE /drivers/me`) — self-delete
@@ -209,26 +254,42 @@ CURRENT vehicle until the admin decides.
 Location updates stamp `location_updated_at`; a fix older than 5 minutes
 makes the driver invisible to availability and dispatch.
 
-### `GET /api/v1/drivers?region_id=&vehicle_type_key=&online=1`
+### `GET /api/v1/drivers?region_id=&vehicle_type_key=&online=1&work_mode=&kind=`
 → `{ drivers: [DriverPublic] }` — real, approved drivers only (retired
 `toyota` captains are never listed to riders); `online=1`
-additionally requires a fresh GPS fix.
+additionally requires a fresh GPS fix. `work_mode=` (or `kind=ride|order|
+shipping|shared`) lists only captains currently taking that kind of work,
+vehicle-compatible; a bad value → `400 bad_work_mode`.
 
 ### `POST /api/v1/drivers` — admin only
-Body: `{ name, phone?, verified?, rating?, vehicle_type_key, vehicle_model?, plate?, region_id?, lat?, lng?, online?, tier?, status?, documents? }`
+Body: `{ name, phone?, verified?, rating?, vehicle_type_key, vehicle_model?, plate?, region_id?, lat?, lng?, online?, work_mode?, tier?, status?, documents? }`
+(`work_mode` optional, validated for vehicle compatibility as above.)
 → `201 { driver }` (admin view).
 
 ## Availability
 
-### `GET /api/v1/availability?region_id=&lat=&lng=` (alias `GET /availability`)
-→ `{ region_id, availability: [{ type, vehicle_type_key, name_ar, section,
-online_count, nearest_eta_min, nearest_distance_km }] }` — one entry per
-active vehicle type. `online_count` counts only real, approved, online drivers
-with GPS ≤5 min old in the region (a governorate id includes its markazes;
-a markaz id also includes its parent governorate, because a captain's
+### `GET /api/v1/availability?region_id=&lat=&lng=&kind=&work_mode=` (alias `GET /availability`)
+→ `{ region_id, work_mode?, kind?, availability: [{ type, vehicle_type_key,
+name_ar, section, work_mode, kind, available_work_modes,
+work_modes: { passengers, orders, shipping, microbus_trips },
+online_count, online_total_count, nearest_eta_min,
+nearest_distance_km }] }` — one entry per active vehicle type.
+`online_count`/`nearest_*` count only real, approved, online drivers with
+GPS ≤5 min old in the region (a governorate id includes its markazes; a
+markaz id also includes its parent governorate, because a captain's
 region is derived from his GPS on every presence update — registration
-defaults to the pilot markaz and never decides where he works).
-`nearest_eta_min` is from the nearest such driver at a town speed per type
+defaults to the pilot markaz and never decides where he works) **whose
+work mode matches the requested work**: pass `kind=ride|order|shipping|
+shared` (or `work_mode=passengers|orders|shipping|microbus_trips`) for a
+specific section — e.g. the orders section must query `kind=order`, since
+a motorcycle/tricycle captain in `orders` mode is not passenger/shipping
+availability. Without `kind`/`work_mode`, each type counts its own
+section's work (ride types → `passengers`, shipping types → `shipping`,
+microbus → `microbus_trips`). `work_modes` is the full per-mode breakdown
+for the type and `online_total_count` the all-modes total, so any section
+can be rendered from one response. Bad `kind`/`work_mode` →
+`400 bad_work_mode`.
+`nearest_eta_min` is from the nearest counted driver at a town speed per type
 (tuk-tuk/tricycle 25, motorcycle/quarter-truck/microbus 35, car
 40 km/h), minimum 1; `null` when nobody is available or no `lat/lng` given.
 There is no `toyota` entry (retired type).
@@ -483,7 +544,8 @@ sockets). `trip.fare` is always one passenger's share.
 → `{ region_id, distance_km, vehicles: [{ driver, capacity, requested,
 passenger_count, seats_left, departs_when_full: true, total, total_egp,
 total_fare, per_passenger, per_passenger_egp, per_passenger_when_full,
-fare_split }] }` — with `distance_km`, `total` is that route's vehicle
+fare_split }] }` — only microbus captains in `microbus_trips` work mode
+are listed. With `distance_km`, `total` is that route's vehicle
 total; without one it is an existing seat's total or `null` (never
 invented), and `per_passenger` is `null` while nobody is seated.
 
@@ -493,6 +555,8 @@ from_lat, from_lng, to_name?, to_lat?, to_lng?, distance_km?, agreed_price? }`
 → `201 { trip, total, per_passenger, passenger_count, fare_split }` (a seat
 request; the server counts seats, not the driver). The trip carries the
 same split fields plus `total_fare`, `capacity`, `seats_left`.
+A named `driver_id` must be an approved microbus captain in
+`microbus_trips` work mode, else `400 driver_not_available`.
 An `agreed_price` sent here is the vehicle TOTAL, validated as a total
 against the type's pricing mode (same errors as `POST /trips`) but not
 required up front. Joining re-splits everyone's share; cancelling a seat

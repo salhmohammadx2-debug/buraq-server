@@ -22,6 +22,13 @@
 //    Each offer expires after the admin-set offer_timeout_seconds
 //    (app-config; OFFER_TIMEOUT_MS env until set, default 30s) and passes to
 //    the next driver; when nobody is left the trip is honestly 'no_driver'.
+//  - Captain work modes: a captain takes ONE kind of work at a time —
+//    'passengers' (tuk-tuk/motorcycle/private-car), 'orders'
+//    (motorcycle/tricycle), 'shipping' (tricycle/quarter-truck) or
+//    'microbus_trips' (microbus). The mode is persisted on his account,
+//    cannot change mid-trip (pending offer / active trip / shared seats),
+//    and dispatch + availability only ever count/offer captains whose
+//    mode matches the trip kind AND whose vehicle fits that mode.
 //  - App-config (admin remote controls, fixed fields only — src/app-config.js):
 //    maintenance, section toggles, voice order, verified-only dispatch and
 //    the offer timeout are ENFORCED here, never trusted to the client.
@@ -54,6 +61,59 @@ function reqMeta(req) {
     deviceLabel: '' };
 }
 const VERSION = '0.4.0-real-accounts';
+
+// ---------- captain work modes ----------
+// One kind of work at a time, persisted on drivers.work_mode. A mode is
+// only ever valid for the vehicles listed here; trip kinds map 1:1 onto
+// modes, so dispatch filtering is mode + vehicle compatibility together.
+const WORK_MODES = ['passengers', 'orders', 'shipping', 'microbus_trips'];
+const WORK_MODE_VEHICLES = {
+  passengers: ['tuk-tuk', 'motorcycle', 'private-car'],
+  orders: ['motorcycle', 'tricycle'],
+  shipping: ['tricycle', 'quarter-truck'],
+  microbus_trips: ['microbus'],
+};
+const WORK_MODE_BY_KIND = {
+  ride: 'passengers', order: 'orders',
+  shipping: 'shipping', shared: 'microbus_trips',
+};
+const KIND_BY_WORK_MODE = {
+  passengers: 'ride', orders: 'order',
+  shipping: 'shipping', microbus_trips: 'shared',
+};
+const WORK_MODE_LABELS_AR = {
+  passengers: 'مشاوير ركاب', orders: 'أوردرات',
+  shipping: 'شحن', microbus_trips: 'رحلات ميكروباص',
+};
+function workModesForVehicle(vehicleTypeKey) {
+  return WORK_MODES.filter((m) => WORK_MODE_VEHICLES[m].includes(vehicleTypeKey));
+}
+function workModeCompatible(mode, vehicleTypeKey) {
+  return WORK_MODES.includes(mode) &&
+    WORK_MODE_VEHICLES[mode].includes(vehicleTypeKey);
+}
+// The mode a captain starts in (registration / migration / vehicle change
+// into a vehicle his old mode does not fit): his vehicle's usual work, so
+// existing captains keep receiving what they received before modes existed.
+function defaultWorkModeForVehicle(vehicleTypeKey) {
+  if (vehicleTypeKey === 'microbus') return 'microbus_trips';
+  if (vehicleTypeKey === 'tricycle' || vehicleTypeKey === 'quarter-truck') return 'shipping';
+  return 'passengers';
+}
+// Effective mode of a driver row: the stored choice when it fits his
+// vehicle, else the vehicle default (defense behind the boot migration
+// that corrects incompatible rows — a stale row never dispatches wrong).
+function driverWorkMode(d) {
+  if (!d) return null;
+  return workModeCompatible(d.work_mode, d.vehicle_type_key)
+    ? d.work_mode : defaultWorkModeForVehicle(d.vehicle_type_key);
+}
+function workModeView(d) {
+  const mode = driverWorkMode(d);
+  return { work_mode: mode, work_mode_label_ar: WORK_MODE_LABELS_AR[mode] || '',
+    available_work_modes: workModesForVehicle(d.vehicle_type_key),
+    work_mode_labels_ar: WORK_MODE_LABELS_AR };
+}
 
 // ---------- helpers ----------
 function send(res, status, obj) {
@@ -94,7 +154,8 @@ function publicDriver(d) {
   if (!d) return null;
   // Rider-facing view: phone and documents NEVER leave the server toward riders.
   const { phone, documents_meta, is_demo, reject_reason, status_reason, held, password_hash, ...rest } = d;
-  return { ...rest, verified: d.verified ? 1 : 0, online: d.online ? 1 : 0 };
+  return { ...rest, work_mode: driverWorkMode(d),
+    verified: d.verified ? 1 : 0, online: d.online ? 1 : 0 };
 }
 function selfDriver(d) {
   // The captain's own view (registration / online responses): includes his
@@ -103,7 +164,7 @@ function selfDriver(d) {
   const { documents_meta, is_demo, password_hash, ...rest } = d;
   let documents = {};
   try { documents = JSON.parse(documents_meta || '{}'); } catch { documents = {}; }
-  return { ...rest, documents, has_password: !!d.password_hash };
+  return { ...rest, ...workModeView(d), documents, has_password: !!d.password_hash };
 }
 function adminDriver(d) {
   if (!d) return null;
@@ -294,7 +355,12 @@ function activeVehicleTypeRow(key) {
 
 // A driver who may be offered work / counted in availability right now:
 // real (never demo), not suspended, online, fresh GPS, in region scope.
-function eligibleDrivers({ vehicleTypeKey = null, regionId = null, forDispatch = false } = {}) {
+// When a trip kind (or explicit work mode) is given, only captains whose
+// persisted work mode matches it AND whose vehicle fits that mode count —
+// a motorcycle captain in 'orders' mode is never offered a passenger ride
+// and never counted in passenger availability (and vice versa).
+function eligibleDrivers({ vehicleTypeKey = null, regionId = null, forDispatch = false,
+    kind = null, workMode = null } = {}) {
   const cfg = getAppConfig();
   // Captain maintenance: nobody receives offers (availability honestly 0).
   if (cfg.maintenance.captain.enabled) return [];
@@ -314,6 +380,12 @@ function eligibleDrivers({ vehicleTypeKey = null, regionId = null, forDispatch =
   // Verified-only dispatch: only badge-verified captains are offered work.
   if (cfg.captain.verified_only_dispatch) sql += ' AND verified=1';
   if (vehicleTypeKey) { sql += ' AND vehicle_type_key=?'; params.push(vehicleTypeKey); }
+  const mode = workMode || (kind ? WORK_MODE_BY_KIND[kind] : null);
+  if (mode && WORK_MODES.includes(mode)) {
+    const vehicles = WORK_MODE_VEHICLES[mode];
+    sql += ` AND work_mode=? AND vehicle_type_key IN (${vehicles.map(() => '?').join(',')})`;
+    params.push(mode, ...vehicles);
+  }
   const scope = regionScopeIds(regionId);
   if (scope) { sql += ` AND region_id IN (${scope.map(() => '?').join(',')})`; params.push(...scope); }
   const now = Date.now();
@@ -661,7 +733,9 @@ function offerNextDriver(trip) {
     return { offered: false, reason: 'vehicle_type_retired' };
   }
   const offered = JSON.parse(trip.offered_driver_ids || '[]');
-  const drivers = eligibleDrivers({ vehicleTypeKey: trip.vehicle_type_key, regionId: trip.region_id, forDispatch: true });
+  // Mode + vehicle: only captains currently taking this kind of work.
+  const drivers = eligibleDrivers({ vehicleTypeKey: trip.vehicle_type_key,
+    regionId: trip.region_id, forDispatch: true, kind: trip.kind });
   const ranked = drivers
     .filter((d) => !offered.includes(d.id))
     .map((d) => ({ d, dist: haversineKm(trip.from_lat, trip.from_lng, d.lat, d.lng) }))
@@ -864,6 +938,14 @@ route('GET', '/api/v1/fares', (req) => {
 // Drivers (public view never includes phone numbers or documents)
 route('GET', '/api/v1/drivers', (req) => {
   const { region_id, vehicle_type_key, online } = req.query;
+  // Optional work-mode filter (?work_mode=orders or ?kind=order): only
+  // captains currently taking that kind of work, vehicle-compatible.
+  const modeFilter = req.query.work_mode ||
+    (req.query.kind ? WORK_MODE_BY_KIND[req.query.kind] : null);
+  if ((req.query.work_mode && !WORK_MODES.includes(req.query.work_mode)) ||
+      (req.query.kind && !WORK_MODE_BY_KIND[req.query.kind])) {
+    return { status: 400, error: 'bad_work_mode', work_modes: WORK_MODES };
+  }
   // Retired-type captains stay readable to admin/themselves, never listed
   // to riders as available vehicles.
   let sql = `SELECT * FROM drivers WHERE is_demo=0 AND status='approved'
@@ -871,6 +953,11 @@ route('GET', '/api/v1/drivers', (req) => {
   const scope = regionScopeIds(region_id || null);
   if (scope) { sql += ` AND region_id IN (${scope.map(() => '?').join(',')})`; p.push(...scope); }
   if (vehicle_type_key) { sql += ' AND vehicle_type_key=?'; p.push(vehicle_type_key); }
+  if (modeFilter) {
+    const vehicles = WORK_MODE_VEHICLES[modeFilter];
+    sql += ` AND work_mode=? AND vehicle_type_key IN (${vehicles.map(() => '?').join(',')})`;
+    p.push(modeFilter, ...vehicles);
+  }
   if (online === '1') { sql += ' AND online=1'; }
   else if (online === '0') { sql += ' AND online=0'; }
   let drivers = all(sql, ...p);
@@ -906,6 +993,12 @@ route('POST', '/api/v1/drivers', (req, params, body, auth) => {
   if (body.tier !== undefined && !['verified', 'unverified'].includes(body.tier)) {
     return { status: 400, error: 'bad_tier' };
   }
+  if (body.work_mode !== undefined && !workModeCompatible(body.work_mode, body.vehicle_type_key)) {
+    return { status: 400, error: WORK_MODES.includes(body.work_mode)
+        ? 'work_mode_not_for_vehicle' : 'bad_work_mode',
+      vehicle_type_key: body.vehicle_type_key,
+      available_work_modes: workModesForVehicle(body.vehicle_type_key) };
+  }
   const documents = body.documents || body.documents_meta || {};
   if (!validDocuments(documents)) return { status: 400, error: 'documents_invalid' };
   if (phone && row('SELECT id FROM drivers WHERE phone=? AND vehicle_type_key=? AND is_demo=0',
@@ -914,11 +1007,12 @@ route('POST', '/api/v1/drivers', (req, params, body, auth) => {
   }
   const id = randomUUID();
   run(`INSERT INTO drivers (id, name, phone, verified, rating, trips_count, vehicle_type_key, vehicle_model, plate,
-       region_id, lat, lng, online, is_demo, tier, status, documents_meta, location_updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+       region_id, lat, lng, online, work_mode, is_demo, tier, status, documents_meta, location_updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     id, name, phone, verified, rating, 0,
     body.vehicle_type_key, model, plate, body.region_id || qusRegionId(),
-    hasCoords ? Number(body.lat) : null, hasCoords ? Number(body.lng) : null, online, 0,
+    hasCoords ? Number(body.lat) : null, hasCoords ? Number(body.lng) : null, online,
+    body.work_mode || defaultWorkModeForVehicle(body.vehicle_type_key), 0,
     body.tier === 'verified' ? 'verified' : 'unverified',
     body.status === 'suspended' ? 'suspended' : 'approved', // admin-created = approved
     JSON.stringify(documents),
@@ -1001,6 +1095,16 @@ function registerDriver(req, params, body, auth) {
   if (!validDocuments(documents)) {
     return { status: 400, error: 'documents_invalid' };
   }
+  // Optional starting work mode; absent = the vehicle's default mode.
+  // (A preserved retired-type account signing in again is never blocked
+  // by a mode its vehicle cannot take — the field is ignored for him.)
+  if (body.work_mode !== undefined && !isRetiredVehicleType(vehicleType) &&
+      !workModeCompatible(body.work_mode, vehicleType)) {
+    return { status: 400, error: WORK_MODES.includes(body.work_mode)
+        ? 'work_mode_not_for_vehicle' : 'bad_work_mode',
+      vehicle_type_key: vehicleType,
+      available_work_modes: workModesForVehicle(vehicleType) };
+  }
   const vehicleModel = body.vehicle_model === undefined ? undefined : cleanText(body.vehicle_model, 80);
   const plate = body.plate === undefined ? undefined : cleanText(body.plate, 30);
   if (vehicleModel === null || plate === null) return { status: 400, error: 'vehicle_fields_invalid' };
@@ -1020,10 +1124,17 @@ function registerDriver(req, params, body, auth) {
     // may be upgraded; never silently downgraded; badge still needs admin.
     const newTier = existing.tier === 'verified' || tier === 'verified' ? 'verified' : 'unverified';
     const reapplying = existing.status === 'rejected';
+    // A work_mode sent on re-register/login applies only when it is a real
+    // change the captain is free to make (never mid-trip); otherwise his
+    // persisted mode stands and the response shows it honestly.
+    const nextWorkMode = body.work_mode !== undefined &&
+        workModeCompatible(body.work_mode, existing.vehicle_type_key) &&
+        (body.work_mode === driverWorkMode(existing) || !driverActiveTrip(existing.id))
+      ? body.work_mode : driverWorkMode(existing);
     run(`UPDATE drivers SET name=?, tier=?, documents_meta=?, vehicle_model=?, plate=?, region_id=?,
            status=?, reject_reason=?, held=CASE WHEN ? THEN 0 ELSE held END,
            status_reason=CASE WHEN ? THEN '' ELSE status_reason END,
-           online=CASE WHEN ? THEN 0 ELSE online END, updated_at=? WHERE id=?`,
+           online=CASE WHEN ? THEN 0 ELSE online END, work_mode=?, updated_at=? WHERE id=?`,
       name, newTier,
       JSON.stringify({ ...JSON.parse(existing.documents_meta || '{}'), ...documents }),
       vehicleModel ?? existing.vehicle_model, plate ?? existing.plate,
@@ -1031,7 +1142,7 @@ function registerDriver(req, params, body, auth) {
       reapplying ? 'pending' : existing.status,
       reapplying ? '' : (existing.reject_reason || ''),
       reapplying ? 1 : 0, reapplying ? 1 : 0,
-      reapplying ? 1 : 0, nowIso(), existing.id);
+      reapplying ? 1 : 0, nextWorkMode, nowIso(), existing.id);
     run('UPDATE drivers SET last_login_at=? WHERE id=?', nowIso(), existing.id);
     const driver = row('SELECT * FROM drivers WHERE id=?', existing.id);
     auditAuth(reapplying ? 'register' : 'login', { role: 'driver', subjectId: driver.id,
@@ -1042,10 +1153,13 @@ function registerDriver(req, params, body, auth) {
   }
   const id = randomUUID();
   run(`INSERT INTO drivers (id, name, phone, verified, rating, trips_count, vehicle_type_key, vehicle_model, plate,
-       region_id, lat, lng, online, is_demo, tier, status, documents_meta, password_hash, password_updated_at, last_login_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+       region_id, lat, lng, online, work_mode, is_demo, tier, status, documents_meta, password_hash, password_updated_at, last_login_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     id, name, phone, 0, 5.0, 0, vehicleType, vehicleModel || '', plate || '',
-    regionId, null, null, 0, 0, tier, 'pending', JSON.stringify(documents),
+    regionId, null, null, 0,
+    workModeCompatible(body.work_mode, vehicleType)
+      ? body.work_mode : defaultWorkModeForVehicle(vehicleType),
+    0, tier, 'pending', JSON.stringify(documents),
     body.password !== undefined ? hashPassword(body.password) : null,
     body.password !== undefined ? nowIso() : null, nowIso());
   const driver = row('SELECT * FROM drivers WHERE id=?', id);
@@ -1062,12 +1176,73 @@ function authorizeDriverSelf(auth, driverId) {
   if (requireRole(auth, 'admin')) return true;
   return auth && auth.role === 'driver' && auth.subjectId === driverId;
 }
+// Work the captain is committed to right now: a pending offer (incl. a
+// shipping quote waiting on the customer), an accepted/in-progress trip,
+// or shared seats already reserved on his vehicle. While any of these
+// exists his work mode is LOCKED — switching would strand the rider.
+function driverActiveTrip(driverId) {
+  return row(`SELECT * FROM trips WHERE
+      (current_offer_driver_id=? AND status='offered')
+      OR (driver_id=? AND status IN ('accepted','en_route','arrived','boarded'))
+      OR (driver_id=? AND kind='shared'
+          AND status IN ('requested','offered','accepted','en_route','arrived','boarded'))
+    ORDER BY created_at LIMIT 1`, driverId, driverId, driverId) || null;
+}
+// Validate a requested mode change. Returns { mode, unchanged } or an
+// error result. Re-sending the current mode is always a harmless no-op
+// (heartbeats may carry it), even mid-trip.
+function validateWorkModeChange(d, mode) {
+  if (typeof mode !== 'string' || !WORK_MODES.includes(mode)) {
+    return { status: 400, error: 'bad_work_mode', work_modes: WORK_MODES,
+      available_work_modes: workModesForVehicle(d.vehicle_type_key),
+      driver: selfDriver(d) };
+  }
+  if (!workModeCompatible(mode, d.vehicle_type_key)) {
+    return { status: 400, error: 'work_mode_not_for_vehicle',
+      vehicle_type_key: d.vehicle_type_key,
+      available_work_modes: workModesForVehicle(d.vehicle_type_key),
+      driver: selfDriver(d) };
+  }
+  if (mode === driverWorkMode(d)) return { mode, unchanged: true };
+  const active = driverActiveTrip(d.id);
+  if (active) {
+    return { status: 409, error: 'work_mode_locked_active_trip',
+      message: 'لا يمكن تغيير وضع الشغل أثناء رحلة أو طلب قائم. أنهِ الرحلة أولاً.',
+      active_trip: { id: active.id, kind: active.kind, status: active.status },
+      driver: selfDriver(d) };
+  }
+  return { mode, unchanged: false };
+}
+function setDriverWorkMode(d, mode) {
+  const v = validateWorkModeChange(d, mode);
+  if (v.error) return v;
+  if (!v.unchanged) {
+    run('UPDATE drivers SET work_mode=?, updated_at=? WHERE id=?', v.mode, nowIso(), d.id);
+  }
+  const updated = row('SELECT * FROM drivers WHERE id=?', d.id);
+  if (!v.unchanged) {
+    emitToAdmins({ type: 'driver.work_mode_changed', driver: publicDriver(updated) });
+  }
+  return { driver: selfDriver(updated), ...workModeView(updated),
+    work_mode_changed: !v.unchanged };
+}
 function updateDriverPresence(params, body, auth) {
   const d = row('SELECT * FROM drivers WHERE id=? AND is_demo=0', params.id);
   if (!d) return { status: 404, error: 'driver_not_found' };
   if (!authorizeDriverSelf(auth, d.id)) return { status: 403, error: 'driver_token_required' };
   if (body.online !== undefined && boolField(body.online) === null) {
     return { status: 400, error: 'invalid_boolean', field: 'online' };
+  }
+  // Presence may carry the captain's work mode (going online in 'orders',
+  // switching while idle, heartbeat re-sending the same mode). A real
+  // change is validated exactly like the work-mode endpoint — including
+  // the mid-trip lock — and applied in the same update; an invalid or
+  // locked change rejects the whole presence call, nothing half-applies.
+  let nextWorkMode = driverWorkMode(d);
+  if (body.work_mode !== undefined) {
+    const v = validateWorkModeChange(d, body.work_mode);
+    if (v.error) return v;
+    nextWorkMode = v.mode;
   }
   const wantOnline = body.online === undefined ? d.online === 1 : boolField(body.online) === 1;
   const hasCoordsEarly = body.lat !== undefined && body.lng !== undefined && body.lat !== null && body.lng !== null;
@@ -1095,16 +1270,58 @@ function updateDriverPresence(params, body, auth) {
   // without this an approved captain online in Cairo stayed registered
   // to Qus and never appeared in Cairo availability/dispatch.
   const regionId = hasCoords ? (regionForCoords(lat, lng) || d.region_id) : d.region_id;
-  run('UPDATE drivers SET lat=?, lng=?, online=?, region_id=?, location_updated_at=?, updated_at=? WHERE id=?',
-    lat, lng, wantOnline ? 1 : 0, regionId,
+  run('UPDATE drivers SET lat=?, lng=?, online=?, region_id=?, work_mode=?, location_updated_at=?, updated_at=? WHERE id=?',
+    lat, lng, wantOnline ? 1 : 0, regionId, nextWorkMode,
     hasCoords ? nowIso() : d.location_updated_at, nowIso(), d.id);
   const updated = row('SELECT * FROM drivers WHERE id=?', d.id);
   emitToAdmins({ type: 'driver.location', driver: publicDriver(updated) });
+  if (nextWorkMode !== driverWorkMode(d)) {
+    emitToAdmins({ type: 'driver.work_mode_changed', driver: publicDriver(updated) });
+  }
   return { driver: selfDriver(updated) };
 }
 route('PUT', '/api/v1/drivers/:id/location', (req, params, body, auth) => updateDriverPresence(params, body, auth));
 route('POST', '/api/v1/drivers/:id/online', (req, params, body, auth) => updateDriverPresence(params, body, auth));
 route('POST', '/drivers/:id/online', (req, params, body, auth) => updateDriverPresence(params, body, auth));
+
+// Captain work mode: set which kind of work he takes (persisted; locked
+// mid-trip). Body { work_mode } (alias field: mode). Own token or admin.
+function updateDriverWorkMode(params, body, auth, selfId = null) {
+  const d = selfId
+    ? row('SELECT * FROM drivers WHERE id=? AND is_demo=0', selfId)
+    : row('SELECT * FROM drivers WHERE id=? AND is_demo=0', params.id);
+  if (!d) return { status: 404, error: 'driver_not_found' };
+  if (!authorizeDriverSelf(auth, d.id)) return { status: 403, error: 'driver_token_required' };
+  const mode = body.work_mode !== undefined ? body.work_mode : body.mode;
+  if (mode === undefined) {
+    return { status: 400, error: 'work_mode_required', work_modes: WORK_MODES,
+      available_work_modes: workModesForVehicle(d.vehicle_type_key),
+      driver: selfDriver(d) };
+  }
+  return setDriverWorkMode(d, mode);
+}
+route('PUT', '/api/v1/drivers/me/work-mode', (req, params, body, auth) =>
+  auth && auth.role === 'driver'
+    ? updateDriverWorkMode(params, body, auth, auth.subjectId)
+    : { status: 403, error: 'driver_token_required' });
+route('POST', '/api/v1/drivers/me/work-mode', (req, params, body, auth) =>
+  auth && auth.role === 'driver'
+    ? updateDriverWorkMode(params, body, auth, auth.subjectId)
+    : { status: 403, error: 'driver_token_required' });
+route('PUT', '/drivers/me/work-mode', (req, params, body, auth) =>
+  auth && auth.role === 'driver'
+    ? updateDriverWorkMode(params, body, auth, auth.subjectId)
+    : { status: 403, error: 'driver_token_required' });
+route('POST', '/drivers/me/work-mode', (req, params, body, auth) =>
+  auth && auth.role === 'driver'
+    ? updateDriverWorkMode(params, body, auth, auth.subjectId)
+    : { status: 403, error: 'driver_token_required' });
+route('PUT', '/api/v1/drivers/:id/work-mode', (req, params, body, auth) =>
+  updateDriverWorkMode(params, body, auth));
+route('POST', '/api/v1/drivers/:id/work-mode', (req, params, body, auth) =>
+  updateDriverWorkMode(params, body, auth));
+route('POST', '/drivers/:id/work-mode', (req, params, body, auth) =>
+  updateDriverWorkMode(params, body, auth));
 
 // Captain application status + vehicle-change request (captain token).
 function driverFromAuth(auth) {
@@ -1129,6 +1346,7 @@ function driverMeStatus(req, params, body, auth) {
   if (!d) return { status: 403, error: 'driver_token_required' };
   return { driver: selfDriver(d), status: d.status, reject_reason: d.reject_reason || '',
     status_reason: d.status_reason || '', held: d.held ? 1 : 0,
+    ...workModeView(d),
     vehicle_change: vehicleChangeView(pendingVehicleChange(d.id) || latestVehicleChange(d.id)) };
 }
 route('GET', '/api/v1/drivers/me/status', driverMeStatus);
@@ -1186,10 +1404,23 @@ route('POST', '/drivers/me/vehicle-change', requestVehicleChange);
 // Availability per vehicle type: only real, active, online drivers with a
 // fresh GPS fix (<=5 min). ETA from the nearest such driver at a sensible
 // town speed per type; null when nobody is available or no coords are given.
+// Work modes: online_count/ETA count only captains whose mode matches the
+// requested kind (?kind=ride|order|shipping|shared, or ?work_mode=...).
+// Without a kind, each type counts its own section's work (ride types ->
+// passengers, shipping types -> shipping, microbus -> microbus_trips), so
+// a motorcycle captain in 'orders' mode does not make rides look available.
+// Every entry also carries the full per-mode breakdown (work_modes) and
+// online_total_count (all modes) so apps can render any section honestly.
 const ETA_SPEED_KMH = { 'tuk-tuk': 25, motorcycle: 35, 'private-car': 40, tricycle: 25, 'quarter-truck': 35, microbus: 35 };
 function availability(req) {
   const hasCoords = req.query.lat !== undefined || req.query.lng !== undefined;
   if (hasCoords && !validCoords(req.query.lat, req.query.lng)) return { status: 400, error: 'invalid_coordinates' };
+  if ((req.query.work_mode && !WORK_MODES.includes(req.query.work_mode)) ||
+      (req.query.kind && !WORK_MODE_BY_KIND[req.query.kind])) {
+    return { status: 400, error: 'bad_work_mode', work_modes: WORK_MODES };
+  }
+  const requestedMode = req.query.work_mode ||
+    (req.query.kind ? WORK_MODE_BY_KIND[req.query.kind] : null);
   const lat = hasCoords ? Number(req.query.lat) : null;
   const lng = hasCoords ? Number(req.query.lng) : null;
   const regionId = resolveRegionForPoint(req.query.region_id || qusRegionId(), lat, lng);
@@ -1198,11 +1429,20 @@ function availability(req) {
   const byKey = new Map();
   for (const r of typeRows) { if (!byKey.has(r.key) || r.region_id) byKey.set(r.key, r); }
   const drivers = eligibleDrivers({ regionId });
+  const sectionMode = { ride: 'passengers', shipping: 'shipping', shared: 'microbus_trips' };
   const availabilityList = [...byKey.values()].map((vt) => {
     const ofType = drivers.filter((d) => d.vehicle_type_key === vt.key);
+    const workModes = { passengers: 0, orders: 0, shipping: 0, microbus_trips: 0 };
+    for (const d of ofType) {
+      const m = driverWorkMode(d);
+      if (workModeCompatible(m, d.vehicle_type_key)) workModes[m]++;
+    }
+    const countedMode = requestedMode || sectionMode[vt.section] || 'passengers';
+    const counted = ofType.filter((d) => driverWorkMode(d) === countedMode &&
+      workModeCompatible(countedMode, d.vehicle_type_key));
     let nearestKm = null;
-    if (hasCoords && ofType.length) {
-      nearestKm = Math.min(...ofType.map((d) => haversineKm(lat, lng, d.lat, d.lng)));
+    if (hasCoords && counted.length) {
+      nearestKm = Math.min(...counted.map((d) => haversineKm(lat, lng, d.lat, d.lng)));
     }
     const speed = ETA_SPEED_KMH[vt.key] || 30;
     return {
@@ -1210,12 +1450,19 @@ function availability(req) {
       vehicle_type_key: vt.key,
       name_ar: vt.name_ar,
       section: vt.section,
-      online_count: ofType.length,
+      work_mode: countedMode,
+      kind: KIND_BY_WORK_MODE[countedMode],
+      available_work_modes: workModesForVehicle(vt.key),
+      work_modes: workModes,
+      online_count: counted.length,
+      online_total_count: ofType.length,
       nearest_eta_min: nearestKm == null ? null : Math.max(1, Math.round(nearestKm / speed * 60)),
       nearest_distance_km: nearestKm == null ? null : +nearestKm.toFixed(2),
     };
   });
-  return { region_id: regionId, availability: availabilityList };
+  return { region_id: regionId,
+    ...(requestedMode ? { work_mode: requestedMode, kind: KIND_BY_WORK_MODE[requestedMode] } : {}),
+    availability: availabilityList };
 }
 route('GET', '/api/v1/availability', availability);
 route('GET', '/availability', availability);
@@ -1927,6 +2174,13 @@ route('POST', '/api/v1/trips/:id/quote', (req, params, body, auth) => {
       isRetiredVehicleType(trip.vehicle_type_key)) {
     return { status: 409, error: 'driver_unavailable', trip: publicTrip(trip) };
   }
+  if (driverWorkMode(driver) !== WORK_MODE_BY_KIND[trip.kind]) {
+    // Mode is locked while an offer is pending, so this is only a stale/
+    // manual row: pass the request on instead of quoting out of mode.
+    run("UPDATE trips SET offer_status='work_mode_mismatch', updated_at=? WHERE id=?", nowIso(), trip.id);
+    const next = offerNextDriver(getTrip(trip.id));
+    return { status: 409, error: 'work_mode_mismatch', trip: publicTrip(getTrip(trip.id)), next_offer: next };
+  }
   return submitShippingQuote(trip, driverId, body, auth);
 });
 route('POST', '/api/v1/trips/:id/quote/respond', (req, params, body, auth) => {
@@ -2005,6 +2259,15 @@ route('POST', '/api/v1/trips/:id/offer/respond', (req, params, body, auth) => {
       : driver.status === 'pending' ? (driver.held ? 'account_held' : 'account_pending')
       : driver.status === 'rejected' ? 'account_rejected' : 'driver_suspended';
     return { status: 409, error, reason: driver ? (driver.status_reason || driver.reject_reason || '') : '',
+      trip: publicTrip(getTrip(trip.id)), next_offer: next };
+  }
+  if ((body.decision === 'accept' || body.decision === 'quote') &&
+      driverWorkMode(driver) !== WORK_MODE_BY_KIND[trip.kind]) {
+    // Locked during a pending offer, so only a stale/manual row lands
+    // here: never accept work outside the captain's mode; pass it on.
+    run("UPDATE trips SET offer_status='work_mode_mismatch', updated_at=? WHERE id=?", nowIso(), trip.id);
+    const next = offerNextDriver(getTrip(trip.id));
+    return { status: 409, error: 'work_mode_mismatch',
       trip: publicTrip(getTrip(trip.id)), next_offer: next };
   }
   if (body.decision === 'quote') {
@@ -2266,7 +2529,9 @@ route('GET', '/api/v1/shared/vehicles', (req) => {
       return { status: 400, error: 'distance_invalid' };
     }
   }
-  const vehicles = eligibleDrivers({ regionId }).filter((v) => SHARED_KEYS.includes(v.vehicle_type_key));
+  // Only microbus captains actually in microbus_trips mode take seats.
+  const vehicles = eligibleDrivers({ regionId, kind: 'shared' })
+    .filter((v) => SHARED_KEYS.includes(v.vehicle_type_key));
   const out = vehicles.map((v) => {
     const booked = sharedLiveCount(v.id);
     const cap = sharedCapacity(v.vehicle_type_key);
@@ -2334,7 +2599,8 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
     sharedDriver = typeof body.driver_id === 'string'
       ? row('SELECT * FROM drivers WHERE id=? AND is_demo=0', body.driver_id) : null;
     if (!sharedDriver || sharedDriver.status !== 'approved' ||
-        sharedDriver.vehicle_type_key !== sharedType) {
+        sharedDriver.vehicle_type_key !== sharedType ||
+        driverWorkMode(sharedDriver) !== 'microbus_trips') {
       return { status: 400, error: 'driver_not_available' };
     }
     // One seat per rider per vehicle; a full vehicle refuses honestly.
@@ -3553,9 +3819,14 @@ function adminVehicleChangeAction(action) {
     // Badge: unverified tier never carries it; verified tier gets it only
     // when the admin explicitly grants it in this review (body.verified).
     const verified = vc.tier === 'verified' && body.verified === true ? 1 : 0;
-    run(`UPDATE drivers SET vehicle_type_key=?, tier=?, verified=?,
+    // Work mode follows the vehicle: kept when it still fits the new type
+    // (motorcycle 'orders' -> tricycle 'orders'), else reset to the new
+    // vehicle's default — never left incompatible.
+    const nextWorkMode = workModeCompatible(driverWorkMode(d), vc.to_vehicle_type_key)
+      ? driverWorkMode(d) : defaultWorkModeForVehicle(vc.to_vehicle_type_key);
+    run(`UPDATE drivers SET vehicle_type_key=?, tier=?, verified=?, work_mode=?,
            vehicle_model=?, plate=?, documents_meta=?, updated_at=? WHERE id=?`,
-      vc.to_vehicle_type_key, vc.tier, verified,
+      vc.to_vehicle_type_key, vc.tier, verified, nextWorkMode,
       vc.vehicle_model || d.vehicle_model, vc.plate || d.plate,
       JSON.stringify({ ...oldDocs, vehicle_change: vcDocs }), nowIso(), d.id);
     run(`UPDATE vehicle_change_requests SET status='approved', reject_reason='',

@@ -65,9 +65,10 @@ async function main() {
     const r = await j('POST', '/api/v1/auth/register', { name, phone: nextPhone() });
     return { id: r.data.rider.id, token: r.data.token, h: { Authorization: `Bearer ${r.data.token}` } };
   }
-  async function makeCaptain(name, vehicle, dLat = 0) {
+  async function makeCaptain(name, vehicle, dLat = 0, workMode) {
     const r = await j('POST', '/api/v1/drivers/register',
-      { name, phone: nextPhone(), vehicle_type: vehicle, tier: 'unverified' });
+      { name, phone: nextPhone(), vehicle_type: vehicle, tier: 'unverified',
+        ...(workMode ? { work_mode: workMode } : {}) });
     const id = r.data.driver.id;
     const h = { Authorization: `Bearer ${r.data.token}` };
     await j('POST', `/api/v1/admin/drivers/${id}/approve`, {}, adminH);
@@ -126,7 +127,8 @@ async function main() {
 
     // ---------- order trips ----------
     const riderO = await makeRider('راكب أوردر');
-    const capMoto = await makeCaptain('كابتن موتوسيكل', 'motorcycle');
+    // Work modes: an order is only offered to a captain in 'orders' mode.
+    const capMoto = await makeCaptain('كابتن موتوسيكل', 'motorcycle', 0, 'orders');
     void capMoto;
     for (const [km, egp] of [[1.5, 20], [2.5, 30], [3, 35], [3.5, 40]]) {
       const t = await j('POST', '/api/v1/trips', {
