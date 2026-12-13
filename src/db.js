@@ -334,11 +334,54 @@ CREATE TABLE IF NOT EXISTS complaints (
   source_phone TEXT NOT NULL DEFAULT '',
   driver_id TEXT,
   trip_id TEXT,
+  -- Captain complaint ABOUT a rider: the reported rider, derived server-side
+  -- from a trip this captain drove (never trusted from the body alone).
+  -- target_* is a snapshot so the admin queue + audit trail survive the
+  -- rider account being deleted; target_rider_phone is ADMIN-ONLY and is
+  -- stripped from every captain-facing payload. No rider rating anywhere:
+  -- a complaint is text to the admin, not stars on the rider.
+  target_rider_id TEXT,
+  target_rider_name TEXT NOT NULL DEFAULT '',
+  target_rider_phone TEXT NOT NULL DEFAULT '',
   type TEXT NOT NULL CHECK (type IN ('lost_item','driver_behavior','rider_behavior','app_problem','other')),
   description TEXT NOT NULL,
   confirmation_number TEXT NOT NULL UNIQUE,
+  -- Queue lifecycle: 'received' (waiting for admin) -> 'resolved' (admin
+  -- took an action) | 'dismissed' (admin closed it with no action).
   status TEXT NOT NULL DEFAULT 'received',
+  resolution_action TEXT NOT NULL DEFAULT '',
+  resolution_reason TEXT NOT NULL DEFAULT '',
+  reviewed_by TEXT NOT NULL DEFAULT '',
+  reviewed_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Block-pair (admin action on a captain complaint): this captain is never
+-- offered this rider's trips again. Dispatch excludes the pair; other
+-- captains are unaffected and the rider keeps ordering normally.
+CREATE TABLE IF NOT EXISTS captain_rider_blocks (
+  driver_id TEXT NOT NULL,
+  rider_id TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  complaint_id TEXT,
+  created_by TEXT NOT NULL DEFAULT 'admin',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (driver_id, rider_id)
+);
+
+-- Rider phone ban list (admin delete+ban): the normalised Egyptian phone
+-- can never register / log in / OTP as a RIDER again, even though the
+-- account row is deleted. Captain registration with the same phone is a
+-- different role and is not blocked by a rider ban. Admin can unban.
+CREATE TABLE IF NOT EXISTS rider_phone_bans (
+  phone TEXT PRIMARY KEY,
+  rider_id TEXT,
+  rider_name TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  complaint_id TEXT,
+  banned_by TEXT NOT NULL DEFAULT 'admin',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS feed_posts (
@@ -964,6 +1007,37 @@ db.exec(`CREATE INDEX IF NOT EXISTS idx_trips_scheduled ON trips(status, schedul
          CREATE INDEX IF NOT EXISTS idx_captain_cancels_trip ON trip_captain_cancels(trip_id);
          CREATE INDEX IF NOT EXISTS idx_trip_messages_trip ON trip_messages(trip_id, created_at);`);
 
+// ---------- captain complaint about a rider (idempotent, existing DBs) ----------
+// Runs after the complaints rebuild above (a rebuild would drop columns
+// added before it). New tables (captain_rider_blocks, rider_phone_bans)
+// come from SCHEMA above. Legacy captain complaints that already carry a
+// trip_id get their target rider backfilled from that trip, so the admin
+// queue can act on them too.
+addColumnIfMissing('complaints', 'target_rider_id', 'TEXT');
+addColumnIfMissing('complaints', 'target_rider_name', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('complaints', 'target_rider_phone', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('complaints', 'resolution_action', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('complaints', 'resolution_reason', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('complaints', 'reviewed_by', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('complaints', 'reviewed_at', 'TEXT');
+db.exec(`UPDATE complaints SET status='received'
+           WHERE status IS NULL OR status NOT IN ('received','resolved','dismissed');
+         UPDATE complaints SET
+           target_rider_id = (SELECT t.rider_id FROM trips t WHERE t.id = complaints.trip_id),
+           target_rider_name = COALESCE((SELECT r.name FROM trips t
+             JOIN riders r ON r.id = t.rider_id WHERE t.id = complaints.trip_id), ''),
+           target_rider_phone = COALESCE((SELECT r.phone FROM trips t
+             JOIN riders r ON r.id = t.rider_id WHERE t.id = complaints.trip_id), '')
+           WHERE source_role='captain' AND target_rider_id IS NULL
+             AND trip_id IS NOT NULL
+             AND EXISTS (SELECT 1 FROM trips t WHERE t.id = complaints.trip_id
+                           AND t.rider_id IS NOT NULL);
+         CREATE INDEX IF NOT EXISTS idx_complaints_queue
+           ON complaints(source_role, status, created_at);
+         CREATE INDEX IF NOT EXISTS idx_complaints_target_rider
+           ON complaints(target_rider_id);
+         CREATE INDEX IF NOT EXISTS idx_captain_rider_blocks_rider
+           ON captain_rider_blocks(rider_id);`);
 export function row(sql, ...params) { return db.prepare(sql).get(...params); }
 export function all(sql, ...params) { return db.prepare(sql).all(...params); }
 export function run(sql, ...params) { return db.prepare(sql).run(...params); }

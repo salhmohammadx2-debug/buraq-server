@@ -55,7 +55,7 @@ import { sendPush, notifyTripEvent } from './notify.js';
 import { fcmConfigured } from './fcm.js';
 import { ticketPriceAutoUpdateStatus, fetchMetroFares, METRO_FARE_SOURCE_NAME } from './ticket-price-source.js';
 import { getAppConfig, appConfigPayload, updateAppConfig, offerTimeoutMs,
-  listAdminAudit, MAINTENANCE_DEFAULT_MESSAGE } from './app-config.js';
+  listAdminAudit, logAdminAudit, MAINTENANCE_DEFAULT_MESSAGE } from './app-config.js';
 import { registerGrowthRoutes, isBlockedPair, blockedDriverIdsForRider,
   validateCoupon, reserveCouponForTrip, refreshTripDiscount,
   syncCouponForTrip, reactivateCouponForTrip, couponViewForTrip,
@@ -316,6 +316,34 @@ function normalizeEgyptianPhone(raw) {
   else if (v.startsWith('0020')) v = '0' + v.slice(4);
   else if (/^20\d{10}$/.test(v)) v = '0' + v.slice(2);
   return /^01[0125]\d{8}$/.test(v) ? v : null;
+}
+// Rider phone ban list (admin delete+ban on a captain complaint): a banned
+// normalised phone can never register / log in / OTP as a rider again, even
+// though the account row is gone. The ban is rider-role only — the same
+// phone registering as a captain is a different role and stays allowed.
+// Every blocked attempt is auth-audited; the reason is shown honestly.
+function riderPhoneBan(phone) {
+  if (!phone) return null;
+  return row('SELECT * FROM rider_phone_bans WHERE phone=?', phone) || null;
+}
+function phoneBannedResult(ban) {
+  return { status: 403, error: 'phone_banned', banned: true,
+    reason: ban?.reason || '',
+    message: 'الرقم ده محظور من التسجيل كراكب في بُراق. تواصل مع الإدارة لو شايف إن ده غلط.' };
+}
+// Block-pair (admin action on a captain complaint): this captain never
+// gets this rider again. Distinct from mutual user_blocks (growth.js):
+// that is either side blocking; this is the admin's decision, and
+// dispatch excludes BOTH.
+function complaintPairBlocked(driverId, riderId) {
+  if (!driverId || !riderId) return false;
+  return !!row('SELECT 1 AS x FROM captain_rider_blocks WHERE driver_id=? AND rider_id=?',
+    driverId, riderId);
+}
+function complaintBlockedDriverIdsForRider(riderId) {
+  if (!riderId) return new Set();
+  return new Set(all('SELECT driver_id FROM captain_rider_blocks WHERE rider_id=?', riderId)
+    .map((r) => r.driver_id));
 }
 // Travel-office phone: Egyptian mobile (as above) OR landline (0 + area +
 // number, 9-11 digits total) OR a 5-digit hotline. Arabic-Indic digits and
@@ -873,8 +901,13 @@ function offerNextDriver(trip) {
   const drivers = eligibleDrivers({ vehicleTypeKey: trip.vehicle_type_key,
     regionId: trip.region_id, forDispatch: true, kind: trip.kind,
     riderId: trip.rider_id || null });
+  // Admin block-pair (captain complaint): a captain the admin paired-blocked
+  // against this rider is never offered his trips again (voice auto-accept
+  // shares this path). Mutual user_blocks are already excluded inside
+  // eligibleDrivers via riderId above; this is the admin-decision layer.
+  const pairBlockedIds = complaintBlockedDriverIdsForRider(trip.rider_id);
   const ranked = drivers
-    .filter((d) => !offered.includes(d.id))
+    .filter((d) => !offered.includes(d.id) && !pairBlockedIds.has(d.id))
     .map((d) => ({ d, dist: haversineKm(trip.from_lat, trip.from_lng, d.lat, d.lng) }))
     .sort((a, b) => a.dist - b.dist);
   if (!ranked.length) {
@@ -1659,6 +1692,14 @@ route('POST', '/api/v1/auth/register', (req, params, body, auth) => {
   if (!name) return { status: 400, error: 'name_required' };
   if (!phone) return { status: 400, error: 'invalid_phone' };
   const meta = { ...reqMeta(req), deviceLabel: cleanText(body.device_label, 120) || '' };
+  // Phone ban list: a delete+banned rider phone never re-registers, in any
+  // written form (+20 / Arabic digits normalise to the banned number).
+  const ban = riderPhoneBan(phone);
+  if (ban) {
+    auditAuth('register', { role: 'rider', identifier: phone, success: false,
+      reason: 'phone_banned', ...meta });
+    return phoneBannedResult(ban);
+  }
   let rider = row('SELECT * FROM riders WHERE phone=?', phone);
   const gate = passwordGate(rider, body, auth, 'rider', phone, meta);
   if (gate) return gate;
@@ -1708,6 +1749,12 @@ route('GET', '/riders/me/status', riderMeStatus);
 route('POST', '/api/v1/auth/otp/request', (req, params, body) => {
   const phone = normalizeEgyptianPhone(body.phone);
   if (!phone) return { status: 400, error: 'invalid_phone' };
+  const ban = riderPhoneBan(phone);
+  if (ban) {
+    auditAuth('otp_request', { role: 'rider', identifier: phone, success: false,
+      reason: 'phone_banned', ...reqMeta(req) });
+    return phoneBannedResult(ban);
+  }
   const otp = requestOtp(phone, reqMeta(req));
   if (otp.error) {
     return { status: otp.error === 'too_many_requests' ? 429 : 503,
@@ -1719,6 +1766,12 @@ route('POST', '/api/v1/auth/otp/verify', (req, params, body) => {
   const phone = normalizeEgyptianPhone(body.phone);
   if (!phone || body.code === undefined) return { status: 400, error: 'phone_and_code_required' };
   const meta = { ...reqMeta(req), deviceLabel: cleanText(body.device_label, 120) || '' };
+  const ban = riderPhoneBan(phone);
+  if (ban) {
+    auditAuth('otp_verify', { role: 'rider', identifier: phone, success: false,
+      reason: 'phone_banned', ...meta });
+    return phoneBannedResult(ban);
+  }
   const v = verifyOtp(phone, body.code, meta);
   if (!v.ok) {
     return { status: v.reason === 'too_many_attempts' ? 429 : 400, error: v.reason, ...v };
@@ -1765,6 +1818,17 @@ route('POST', '/api/v1/auth/login', (req, params, body) => {
   if (lock.locked) {
     auditAuth('login', { role, identifier: phone, success: false, reason: 'locked', ...meta });
     return { status: 429, error: 'too_many_attempts', retry_after_seconds: lock.retry_after_seconds };
+  }
+  // Rider phone ban: enforced at login too (the account is deleted, so
+  // without this it would just look like an unknown account). Captain
+  // login with the same phone is a different role and is not blocked.
+  if (role === 'rider') {
+    const ban = riderPhoneBan(phone);
+    if (ban) {
+      auditAuth('login', { role, identifier: phone, success: false,
+        reason: 'phone_banned', ...meta });
+      return phoneBannedResult(ban);
+    }
   }
   let candidates = role === 'rider'
     ? all('SELECT * FROM riders WHERE phone=?', phone)
@@ -2084,6 +2148,10 @@ function riderOrderGate(body, auth) {
   if (!riderId) return { riderId: null };
   const rider = row('SELECT * FROM riders WHERE id=?', riderId);
   if (!rider) return { status: 404, error: 'rider_not_found' };
+  // Defense in depth: a banned phone never orders, even if an account row
+  // somehow still exists (delete+ban removes it and kills its sessions).
+  const ban = riderPhoneBan(normalizeEgyptianPhone(rider.phone) || rider.phone);
+  if (ban) return phoneBannedResult(ban);
   if (rider.status === 'suspended') {
     return { status: 403, error: 'rider_suspended', reason: rider.status_reason || '' };
   }
@@ -2538,6 +2606,15 @@ route('POST', '/api/v1/trips/:id/offer/respond', (req, params, body, auth) => {
       : driver.status === 'pending' ? (driver.held ? 'account_held' : 'account_pending')
       : driver.status === 'rejected' ? 'account_rejected' : 'driver_suspended';
     return { status: 409, error, reason: driver ? (driver.status_reason || driver.reject_reason || '') : '',
+      trip: publicTrip(getTrip(trip.id)), next_offer: next };
+  }
+  if ((body.decision === 'accept' || body.decision === 'quote') &&
+      complaintPairBlocked(body.driver_id, trip.rider_id)) {
+    // Block-pair landed while this offer was pending: he can never accept
+    // this rider; the offer passes to the next captain honestly.
+    run("UPDATE trips SET offer_status='pair_blocked', updated_at=? WHERE id=?", nowIso(), trip.id);
+    const next = offerNextDriver(getTrip(trip.id));
+    return { status: 409, error: 'pair_blocked',
       trip: publicTrip(getTrip(trip.id)), next_offer: next };
   }
   if ((body.decision === 'accept' || body.decision === 'quote') &&
@@ -3778,37 +3855,73 @@ const RIDER_COMPLAINT_TYPES = ['lost_item', 'driver_behavior', 'app_problem', 'o
 const CAPTAIN_COMPLAINT_TYPES = ['lost_item', 'rider_behavior', 'app_problem', 'other'];
 const FEED_KINDS = ['news', 'found_item', 'lost_item', 'announcement'];
 const CAPTAIN_FEED_KINDS = ['found_item', 'lost_item'];
-function complaintView(c) {
+// Complaint shape. The ADMIN view carries everything (incl. the reported
+// rider's phone snapshot + resolution reason). A captain-facing view NEVER
+// carries the reported rider's phone (privacy: no rider numbers to
+// captains, exactly like no captain numbers to riders) nor the admin's
+// internal resolution reason/reviewer — he sees status + action taken.
+function complaintView(c, { admin = false } = {}) {
   if (!c) return null;
   const sourceRole = c.source_role === 'captain' ? 'captain' : 'rider';
-  return { ...c, source_role: sourceRole,
+  const { target_rider_phone, resolution_reason, reviewed_by, ...rest } = c;
+  const targetId = c.target_rider_id ?? null;
+  const view = { ...rest, source_role: sourceRole,
     source_id: c.source_id ?? (sourceRole === 'captain' ? c.driver_id : c.rider_id) ?? null,
     source_name: c.source_name || '',
     source_phone: c.source_phone || c.rider_phone || '',
     phone: c.source_phone || c.rider_phone || '',
     captain_id: sourceRole === 'captain' ? (c.driver_id ?? c.source_id ?? null) : null,
-    driver_id: c.driver_id ?? null, trip_id: c.trip_id ?? null };
+    driver_id: c.driver_id ?? null, trip_id: c.trip_id ?? null,
+    target_rider_id: targetId,
+    reported_rider_id: targetId,
+    target_rider_name: c.target_rider_name || '',
+    status: c.status || 'received',
+    resolution_action: c.resolution_action || '',
+    reviewed_at: c.reviewed_at ?? null,
+    target_rider: targetId ? { id: targetId, name: c.target_rider_name || '' } : null,
+    captain: sourceRole === 'captain'
+      ? { id: c.driver_id ?? c.source_id ?? null, name: c.source_name || '' } : null };
+  if (admin) {
+    view.target_rider_phone = target_rider_phone || '';
+    view.resolution_reason = resolution_reason || '';
+    view.reviewed_by = reviewed_by || '';
+    if (view.target_rider) view.target_rider.phone = target_rider_phone || '';
+    if (view.captain) view.captain.phone = c.source_phone || '';
+  }
+  return view;
 }
-function insertComplaint({ sourceRole, sourceId, sourceName, sourcePhone, riderId, driverId, tripId, type, description }) {
+function insertComplaint({ sourceRole, sourceId, sourceName, sourcePhone, riderId, driverId, tripId, targetRider, type, description }) {
   const confirmation = 'BRQ-' + String(Math.floor(100000 + Math.random() * 900000));
   const id = randomUUID();
   run(`INSERT INTO complaints (id, rider_id, rider_phone, source_role, source_id,
-       source_name, source_phone, driver_id, trip_id, type, description, confirmation_number)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+       source_name, source_phone, driver_id, trip_id,
+       target_rider_id, target_rider_name, target_rider_phone,
+       type, description, confirmation_number)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     id, riderId || null, sourcePhone, sourceRole, sourceId || null,
     sourceName || '', sourcePhone, driverId || null, tripId || null,
+    targetRider?.id || null, targetRider?.name || '', targetRider?.phone || '',
     type, description, confirmation);
-  const complaint = complaintView(row('SELECT * FROM complaints WHERE id=?', id));
+  const stored = row('SELECT * FROM complaints WHERE id=?', id);
+  const complaint = complaintView(stored);
   sendPush({ subjectRole: 'admin', subjectId: 'admin',
     title: sourceRole === 'captain' ? 'شكوى جديدة من كابتن' : 'شكوى جديدة',
     body: `شكوى ${complaint.type} برقم ${confirmation}` });
-  emitToAdmins({ type: 'complaint.created', source_role: sourceRole, complaint });
+  emitToAdmins({ type: 'complaint.created', source_role: sourceRole,
+    complaint: complaintView(stored, { admin: true }) });
   return { status: 201, complaint, confirmation_number: confirmation,
     note: 'Complaint is private to the admin. It is NEVER published on the public feed.' };
 }
 // Captain complaint (captain token only). Any captain status may reach the
 // admin this way — pending/rejected/suspended included, that is the point
-// of the channel. Optional trip_id must be a trip HE drove.
+// of the channel. A complaint ABOUT a rider carries the reported rider,
+// derived server-side: from trip_id (a trip HE drove — its rider is the
+// target) or from target_rider_id/rider_id ONLY when he actually drove
+// that rider before (a body claim about a stranger is refused, never
+// trusted). No target = a general complaint to the admin (app problem,
+// lost item, his own account) — the admin queue actions then honestly
+// refuse with complaint_has_no_target_rider. There is NO rider rating:
+// stars/rating fields in the body are ignored, never stored.
 function captainComplaint(req, params, body, auth) {
   const d = driverFromAuth(auth);
   if (!d) return { status: 403, error: 'driver_token_required' };
@@ -3819,18 +3932,56 @@ function captainComplaint(req, params, body, auth) {
   }
   if (!description) return { status: 400, error: 'description_required' };
   let tripId = null;
+  let tripRiderId = null;
   if (body.trip_id !== undefined && body.trip_id !== null && body.trip_id !== '') {
     if (typeof body.trip_id !== 'string' || body.trip_id.length > 80) {
       return { status: 400, error: 'bad_trip_id' };
     }
-    const trip = row('SELECT id, driver_id FROM trips WHERE id=?', body.trip_id);
+    const trip = row('SELECT id, driver_id, rider_id FROM trips WHERE id=?', body.trip_id);
     if (!trip) return { status: 404, error: 'trip_not_found' };
     if (trip.driver_id !== d.id) return { status: 403, error: 'not_your_trip' };
     tripId = trip.id;
+    tripRiderId = trip.rider_id || null;
+  }
+  const explicitTarget = body.target_rider_id ?? body.reported_rider_id ?? body.rider_id;
+  let targetRider = null;
+  if (explicitTarget !== undefined && explicitTarget !== null && explicitTarget !== '') {
+    if (typeof explicitTarget !== 'string' || explicitTarget.length > 80) {
+      return { status: 400, error: 'bad_target_rider_id' };
+    }
+    if (tripRiderId && explicitTarget !== tripRiderId) {
+      return { status: 400, error: 'target_rider_mismatch', trip_rider_id: tripRiderId };
+    }
+    const rider = row('SELECT id, name, phone FROM riders WHERE id=?', explicitTarget);
+    if (!rider) return { status: 404, error: 'rider_not_found' };
+    if (!tripId) {
+      // No trip named: he may only report a rider he actually drove; link
+      // the most recent such trip so the admin sees the context.
+      const shared = row(`SELECT id FROM trips WHERE driver_id=? AND rider_id=?
+        ORDER BY created_at DESC LIMIT 1`, d.id, rider.id);
+      if (!shared) return { status: 403, error: 'no_shared_trip_with_rider' };
+      tripId = shared.id;
+    }
+    targetRider = rider;
+  } else if (tripRiderId) {
+    targetRider = row('SELECT id, name, phone FROM riders WHERE id=?', tripRiderId) || null;
+  }
+  // Retry-safe: the same open complaint (same captain + rider + trip +
+  // type) returns the existing queue entry instead of flooding the queue.
+  if (targetRider && tripId) {
+    const dup = row(`SELECT * FROM complaints WHERE source_role='captain'
+      AND driver_id=? AND target_rider_id=? AND trip_id=? AND type=?
+      AND status='received' ORDER BY created_at DESC LIMIT 1`,
+      d.id, targetRider.id, tripId, type);
+    if (dup) {
+      return { status: 200, complaint: complaintView(dup), duplicate: true,
+        confirmation_number: dup.confirmation_number,
+        note: 'نفس الشكوى دي موجودة أصلاً في طابور الإدارة.' };
+    }
   }
   return insertComplaint({ sourceRole: 'captain', sourceId: d.id,
     sourceName: d.name || '', sourcePhone: d.phone || '',
-    driverId: d.id, tripId, type, description });
+    driverId: d.id, tripId, targetRider, type, description });
 }
 route('POST', '/api/v1/captain/complaints', captainComplaint);
 route('GET', '/api/v1/captain/complaints', (req, params, body, auth) => {
@@ -3869,13 +4020,20 @@ route('GET', '/api/v1/complaints', (req, params, body, auth) => {
   if (sourceRole !== undefined && !['rider', 'captain'].includes(sourceRole)) {
     return { status: 400, error: 'bad_source_role', source_roles: ['rider', 'captain'] };
   }
+  const status = req.query.status;
+  if (status !== undefined && !['received', 'resolved', 'dismissed', 'all'].includes(status)) {
+    return { status: 400, error: 'bad_status', statuses: ['received', 'resolved', 'dismissed', 'all'] };
+  }
   const limitRaw = Number(req.query.limit);
   const limit = Number.isFinite(limitRaw) && limitRaw > 0
     ? Math.min(500, Math.floor(limitRaw)) : 100;
-  const rows = sourceRole
-    ? all('SELECT * FROM complaints WHERE source_role=? ORDER BY created_at DESC LIMIT ?', sourceRole, limit)
-    : all('SELECT * FROM complaints ORDER BY created_at DESC LIMIT ?', limit);
-  return { complaints: rows.map(complaintView) };
+  let sql = 'SELECT * FROM complaints WHERE 1=1';
+  const p = [];
+  if (sourceRole) { sql += ' AND source_role=?'; p.push(sourceRole); }
+  if (status && status !== 'all') { sql += ' AND status=?'; p.push(status); }
+  sql += ' ORDER BY created_at DESC LIMIT ?';
+  p.push(limit);
+  return { complaints: all(sql, ...p).map((c) => complaintView(c, { admin: true })) };
 });
 // Public post shape: author_role/author_name are shown (a captain's
 // lost&found post is trusted because it is his), but author_id and any
@@ -4416,6 +4574,7 @@ function deleteDriverAccount(d) {
   // posts stay up anonymized (the item may still be claimed via admin).
   run(`UPDATE complaints SET driver_id=NULL, source_id=NULL, source_name='',
        source_phone='', rider_phone='' WHERE source_role='captain' AND driver_id=?`, d.id);
+  run('DELETE FROM captain_rider_blocks WHERE driver_id=?', d.id);
   run(`UPDATE feed_posts SET author_id=NULL, author_name=''
        WHERE author_role='captain' AND author_id=?`, d.id);
   run("DELETE FROM push_tokens WHERE subject_role='driver' AND subject_id=?", d.id);
@@ -4442,8 +4601,13 @@ function deleteRiderAccount(r) {
   run('UPDATE trips SET rider_id=NULL WHERE rider_id=?', r.id);
   run("UPDATE trip_messages SET sender_id='deleted' WHERE sender_role='rider' AND sender_id=?", r.id);
   run("UPDATE sos_alerts SET subject_id='deleted', subject_name='', subject_phone='' WHERE subject_role='rider' AND subject_id=?", r.id);
+  // His OWN complaints are anonymized. A captain complaint ABOUT him keeps
+  // its target snapshot (admin queue/audit evidence + the phone ban) —
+  // that record is the admin's, and its phone never leaves admin payloads.
   run(`UPDATE complaints SET rider_id=NULL, rider_phone='', source_id=NULL,
-       source_name='', source_phone='' WHERE rider_id=?`, r.id);
+       source_name='', source_phone=''
+       WHERE rider_id=? AND source_role='rider'`, r.id);
+  run('DELETE FROM captain_rider_blocks WHERE rider_id=?', r.id);
   run("UPDATE trip_ratings SET rider_id='deleted', comment='' WHERE rider_id=?", r.id);
   run('DELETE FROM places WHERE owner_id=? AND COALESCE(is_public,0)=0', r.id);
   run('DELETE FROM feed_likes WHERE liker_id=?', r.id);
@@ -4664,15 +4828,292 @@ for (const action of ['suspend', 'pending', 'activate', 'delete']) {
   route('POST', `/api/v1/admin/riders/:id/${action}`, adminRiderAction(action));
   route('POST', `/admin/riders/:id/${action}`, adminRiderAction(action));
 }
+
+// ---------- captain complaint about a rider: admin queue + actions ----------
+// The queue is captain complaints that report a rider (target derived from
+// his trip) plus rider_behavior rows that named no rider (admin can only
+// dismiss those — actions refuse honestly). Actions, per complaint:
+//   block-pair     — this captain never gets this rider again (dispatch
+//                    excludes the pair; a pending offer between them passes
+//                    to the next captain). Rider + captain otherwise normal.
+//   suspend-rider  — rider status=suspended with reason; ordering blocked;
+//                    his pre-boarded active trips are cancelled honestly
+//                    (a boarded trip is left to finish). Sessions stay so
+//                    he sees the reason in the app.
+//   delete-ban-rider — account deleted (anonymized history, sessions dead)
+//                    AND his normalised phone goes on rider_phone_bans:
+//                    register/login/OTP as a rider are refused phone_banned
+//                    forever until an admin unbans. Captain role unaffected.
+//   dismiss        — close with no action.   unblock-pair — undo block-pair.
+// Every action: complaint status/resolution updated, admin_audit row
+// (who/action/payload incl. complaint + captain + rider + reason), WS
+// complaint.resolved to admins, push to the captain (no rider phone in it).
+// There is NO rider rating in any of this — text complaint, admin decision.
+function adminQueueComplaintView(c) {
+  const view = complaintView(c, { admin: true });
+  const rider = c.target_rider_id
+    ? row('SELECT id, name, phone, status, status_reason, created_at FROM riders WHERE id=?',
+        c.target_rider_id) : null;
+  const captain = c.driver_id
+    ? row('SELECT id, name, phone, status, vehicle_type_key FROM drivers WHERE id=? AND is_demo=0',
+        c.driver_id) : null;
+  const trip = c.trip_id
+    ? row(`SELECT id, kind, status, vehicle_type_key, from_name, to_name, fare,
+                  created_at FROM trips WHERE id=?`, c.trip_id) : null;
+  const phone = rider?.phone || c.target_rider_phone || '';
+  return { ...view,
+    rider: rider ? { ...rider, exists: true,
+        trips_count: row('SELECT COUNT(*) AS c FROM trips WHERE rider_id=?', rider.id).c }
+      : (c.target_rider_id ? { id: c.target_rider_id, name: c.target_rider_name || '',
+          phone, exists: false, status: 'deleted' } : null),
+    captain: captain ? { ...captain, exists: true }
+      : (c.driver_id ? { id: c.driver_id, name: c.source_name || '',
+          phone: c.source_phone || '', exists: false } : view.captain),
+    trip: trip || null,
+    pair_blocked: complaintPairBlocked(c.driver_id, c.target_rider_id),
+    phone_banned: !!riderPhoneBan(normalizeEgyptianPhone(phone) || phone),
+    complaints_about_rider: c.target_rider_id
+      ? row(`SELECT COUNT(*) AS c FROM complaints
+             WHERE source_role='captain' AND target_rider_id=?`, c.target_rider_id).c : 0 };
+}
+const CAPTAIN_QUEUE_WHERE =
+  "source_role='captain' AND (target_rider_id IS NOT NULL OR type='rider_behavior')";
+function adminCaptainComplaintQueue(req, params, body, auth) {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const status = req.query.status === undefined ? 'received' : req.query.status;
+  if (!['received', 'resolved', 'dismissed', 'all'].includes(status)) {
+    return { status: 400, error: 'bad_status', statuses: ['received', 'resolved', 'dismissed', 'all'] };
+  }
+  const limitRaw = Number(req.query.limit);
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0
+    ? Math.min(500, Math.floor(limitRaw)) : 100;
+  const counts = { received: 0, resolved: 0, dismissed: 0, total: 0 };
+  for (const r of all(`SELECT status, COUNT(*) AS c FROM complaints
+                       WHERE ${CAPTAIN_QUEUE_WHERE} GROUP BY status`)) {
+    if (r.status in counts) counts[r.status] = r.c;
+    counts.total += r.c;
+  }
+  let sql = `SELECT * FROM complaints WHERE ${CAPTAIN_QUEUE_WHERE}`;
+  const p = [];
+  if (status !== 'all') { sql += ' AND status=?'; p.push(status); }
+  sql += ' ORDER BY created_at DESC LIMIT ?';
+  p.push(limit);
+  return { complaints: all(sql, ...p).map(adminQueueComplaintView), counts, status };
+}
+route('GET', '/api/v1/admin/captain-complaints', adminCaptainComplaintQueue);
+route('GET', '/admin/captain-complaints', adminCaptainComplaintQueue);
+route('GET', '/api/v1/admin/complaints/queue', adminCaptainComplaintQueue);
+route('GET', '/api/v1/admin/captain-complaints/:id', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const c = row('SELECT * FROM complaints WHERE id=?', params.id);
+  if (!c) return { status: 404, error: 'complaint_not_found' };
+  if (c.source_role !== 'captain') return { status: 400, error: 'not_captain_complaint' };
+  return { complaint: adminQueueComplaintView(c) };
+});
+function resolveCaptainComplaint(c, action, reason, auth, extra = {}) {
+  const status = action === 'dismiss' ? 'dismissed' : 'resolved';
+  run(`UPDATE complaints SET status=?, resolution_action=?, resolution_reason=?,
+       reviewed_by=?, reviewed_at=? WHERE id=?`,
+    status, action, reason, auth.subjectId || 'admin', nowIso(), c.id);
+  const fresh = row('SELECT * FROM complaints WHERE id=?', c.id);
+  logAdminAudit(auth.subjectId || 'admin', `captain_complaint.${action}`, {
+    complaint_id: c.id, confirmation_number: c.confirmation_number,
+    captain_id: c.driver_id, target_rider_id: c.target_rider_id,
+    target_rider_phone: c.target_rider_phone || '', trip_id: c.trip_id,
+    reason, ...extra });
+  emitToAdmins({ type: 'complaint.resolved', action,
+    complaint: adminQueueComplaintView(fresh) });
+  if (c.driver_id) {
+    const labels = { block_pair: 'اتحظر إن الراكب ده يوصلك تاني',
+      unblock_pair: 'اتشال حظر الراكب ده عنك',
+      suspend_rider: 'الإدارة وقّفت حساب الراكب',
+      delete_ban_rider: 'الإدارة حذفت حساب الراكب وحظرت رقمه',
+      dismiss: 'الإدارة راجعت الشكوى وقفلتها' };
+    sendPush({ subjectRole: 'driver', subjectId: c.driver_id,
+      title: 'شكوتك اتراجعت', body: labels[action] || 'الإدارة راجعت شكوتك' });
+  }
+  return fresh;
+}
+function cancelRiderPreBoardedTrips(riderId, offerStatus) {
+  const active = all(`SELECT * FROM trips WHERE rider_id=?
+    AND status IN ('requested','offered','accepted','en_route','arrived')`, riderId);
+  const sharedDriverIds = new Set();
+  for (const t of active) {
+    if (t.kind === 'shared' && t.driver_id) sharedDriverIds.add(t.driver_id);
+    run(`UPDATE trips SET status='cancelled', cancelled_by='admin', offer_status=?,
+           current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`,
+      offerStatus, nowIso(), t.id);
+    const fresh = getTrip(t.id);
+    notifyTripEvent(fresh, 'المشوار اتلغى', 'الإدارة لغت المشوار ده. تواصل مع الإدارة لو محتاج مساعدة.');
+    broadcastTrip(fresh);
+  }
+  for (const driverId of sharedDriverIds) refreshSharedGroup(driverId);
+  return active.length;
+}
+function captainComplaintAction(action) {
+  return (req, params, body, auth) => {
+    if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+    const c = row('SELECT * FROM complaints WHERE id=?', params.id);
+    if (!c) return { status: 404, error: 'complaint_not_found' };
+    if (c.source_role !== 'captain') return { status: 400, error: 'not_captain_complaint' };
+    const reason = adminReason(body);
+    if (action === 'dismiss') {
+      if (c.status !== 'received') {
+        return { status: 409, error: 'complaint_already_closed',
+          complaint: adminQueueComplaintView(c) };
+      }
+      const fresh = resolveCaptainComplaint(c, 'dismiss', reason, auth);
+      return { action: 'dismiss', complaint: adminQueueComplaintView(fresh) };
+    }
+    if (!c.target_rider_id) {
+      return { status: 409, error: 'complaint_has_no_target_rider',
+        complaint: adminQueueComplaintView(c),
+        note: 'الشكوى دي مش مربوطة براكب معين، فمفيش إجراء ضد راكب. اقفلها بـ dismiss أو اطلب من الكابتن شكوى مربوطة بالمشوار.' };
+    }
+    if (isProtectedAccount(c.target_rider_id)) {
+      return { status: 403, error: 'protected_account' };
+    }
+    const rider = row('SELECT * FROM riders WHERE id=?', c.target_rider_id);
+    if (action === 'block_pair' || action === 'unblock_pair') {
+      if (!c.driver_id || !row('SELECT id FROM drivers WHERE id=? AND is_demo=0', c.driver_id)) {
+        return { status: 409, error: 'captain_not_found', complaint: adminQueueComplaintView(c) };
+      }
+      if (!rider) {
+        return { status: 409, error: 'rider_not_found', complaint: adminQueueComplaintView(c) };
+      }
+      const already = complaintPairBlocked(c.driver_id, rider.id);
+      let offersPassed = 0;
+      if (action === 'block_pair') {
+        run(`INSERT INTO captain_rider_blocks (driver_id, rider_id, reason, complaint_id, created_by)
+             VALUES (?,?,?,?,?)
+             ON CONFLICT(driver_id, rider_id) DO UPDATE SET
+               reason=excluded.reason, complaint_id=excluded.complaint_id,
+               created_by=excluded.created_by`,
+          c.driver_id, rider.id, reason, c.id, auth.subjectId || 'admin');
+        // A pending offer between this exact pair passes on right now.
+        const pending = all(`SELECT * FROM trips WHERE status='offered'
+          AND current_offer_driver_id=? AND rider_id=?`, c.driver_id, rider.id);
+        for (const t of pending) {
+          run("UPDATE trips SET offer_status='pair_blocked', updated_at=? WHERE id=?",
+            nowIso(), t.id);
+          offerNextDriver(getTrip(t.id));
+          offersPassed++;
+        }
+      } else {
+        run('DELETE FROM captain_rider_blocks WHERE driver_id=? AND rider_id=?',
+          c.driver_id, rider.id);
+      }
+      const fresh = resolveCaptainComplaint(c, action, reason, auth,
+        { already_blocked: already, offers_passed: offersPassed });
+      return { action, pair_blocked: action === 'block_pair',
+        already_blocked: already, offers_passed: offersPassed,
+        complaint: adminQueueComplaintView(fresh) };
+    }
+    if (action === 'suspend_rider') {
+      if (!rider) {
+        return { status: 409, error: 'rider_not_found', complaint: adminQueueComplaintView(c) };
+      }
+      const already = rider.status === 'suspended';
+      if (!already) {
+        run("UPDATE riders SET status='suspended', status_reason=?, updated_at=? WHERE id=?",
+          reason, nowIso(), rider.id);
+        emitToAdmins({ type: 'rider.suspended', rider_id: rider.id });
+      }
+      const cancelled = cancelRiderPreBoardedTrips(rider.id, 'rider_suspended');
+      const fresh = resolveCaptainComplaint(c, 'suspend_rider', reason, auth,
+        { already_suspended: already, active_trips_cancelled: cancelled });
+      return { action, already_suspended: already, active_trips_cancelled: cancelled,
+        rider: adminRiderView(row('SELECT * FROM riders WHERE id=?', rider.id)),
+        complaint: adminQueueComplaintView(fresh) };
+    }
+    if (action === 'delete_ban_rider') {
+      const phone = normalizeEgyptianPhone(rider?.phone || c.target_rider_phone || '');
+      if (!phone) {
+        return { status: 409, error: 'rider_phone_unknown', complaint: adminQueueComplaintView(c) };
+      }
+      const alreadyBanned = !!riderPhoneBan(phone);
+      run(`INSERT INTO rider_phone_bans
+             (phone, rider_id, rider_name, reason, complaint_id, banned_by, updated_at)
+           VALUES (?,?,?,?,?,?,?)
+           ON CONFLICT(phone) DO UPDATE SET rider_id=excluded.rider_id,
+             rider_name=excluded.rider_name, reason=excluded.reason,
+             complaint_id=excluded.complaint_id, banned_by=excluded.banned_by,
+             updated_at=excluded.updated_at`,
+        phone, c.target_rider_id, rider?.name || c.target_rider_name || '',
+        reason, c.id, auth.subjectId || 'admin', nowIso());
+      const deleted = rider ? deleteRiderAccount(rider) : null;
+      const fresh = resolveCaptainComplaint(c, 'delete_ban_rider', reason, auth,
+        { phone, already_banned: alreadyBanned, deleted: !!deleted });
+      return { action, deleted: !!deleted, already_deleted: !rider,
+        banned: true, already_banned: alreadyBanned, phone,
+        ban: row('SELECT * FROM rider_phone_bans WHERE phone=?', phone),
+        anonymized_trips: deleted?.anonymized_trips ?? 0,
+        complaint: adminQueueComplaintView(fresh) };
+    }
+    return { status: 400, error: 'bad_action' };
+  };
+}
+const COMPLAINT_ACTION_ROUTES = {
+  'block-pair': 'block_pair', 'unblock-pair': 'unblock_pair',
+  'suspend-rider': 'suspend_rider', 'delete-ban-rider': 'delete_ban_rider',
+  dismiss: 'dismiss',
+};
+for (const [slug, action] of Object.entries(COMPLAINT_ACTION_ROUTES)) {
+  route('POST', `/api/v1/admin/captain-complaints/:id/${slug}`, captainComplaintAction(action));
+  route('POST', `/admin/captain-complaints/:id/${slug}`, captainComplaintAction(action));
+  route('POST', `/api/v1/admin/complaints/:id/${slug}`, captainComplaintAction(action));
+}
+route('POST', '/api/v1/admin/captain-complaints/:id/action', (req, params, body, auth) => {
+  const wanted = String(body.action || '').replace(/-/g, '_');
+  const action = Object.values(COMPLAINT_ACTION_ROUTES).includes(wanted) ? wanted : null;
+  if (!action) {
+    return { status: 400, error: 'bad_action',
+      actions: Object.values(COMPLAINT_ACTION_ROUTES) };
+  }
+  return captainComplaintAction(action)(req, params, body, auth);
+});
+// Rider phone ban list: admin can see it and lift a ban (mistake / appeal).
+// Unbanning does NOT resurrect the deleted account — the phone may simply
+// register fresh as a rider again. Both are audited.
+function adminListRiderPhoneBans(req, params, body, auth) {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  return { bans: all('SELECT * FROM rider_phone_bans ORDER BY created_at DESC LIMIT 500') };
+}
+route('GET', '/api/v1/admin/rider-phone-bans', adminListRiderPhoneBans);
+route('GET', '/admin/rider-phone-bans', adminListRiderPhoneBans);
+function adminUnbanRiderPhone(req, params, body, auth) {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  let raw = params.phone;
+  try { raw = decodeURIComponent(raw); } catch { /* keep raw */ }
+  const phone = normalizeEgyptianPhone(raw);
+  if (!phone) return { status: 400, error: 'invalid_phone' };
+  const ban = riderPhoneBan(phone);
+  if (!ban) return { status: 404, error: 'phone_not_banned', phone };
+  run('DELETE FROM rider_phone_bans WHERE phone=?', phone);
+  logAdminAudit(auth.subjectId || 'admin', 'rider_phone.unban',
+    { phone, rider_id: ban.rider_id, complaint_id: ban.complaint_id,
+      reason: adminReason(body) });
+  emitToAdmins({ type: 'rider_phone.unbanned', phone });
+  return { unbanned: true, phone,
+    note: 'الحظر اتشال. الحساب المحذوف ما بيرجعش، الرقم يقدر يسجل راكب من جديد.' };
+}
+route('POST', '/api/v1/admin/rider-phone-bans/:phone/unban', adminUnbanRiderPhone);
+route('POST', '/admin/rider-phone-bans/:phone/unban', adminUnbanRiderPhone);
+route('DELETE', '/api/v1/admin/rider-phone-bans/:phone', adminUnbanRiderPhone);
 // App-config (admin remote controls — fixed safe fields only, see
 // src/app-config.js). Public read: apps need it before/without login
 // (maintenance banner, sections, support contacts, min version), even with
 // REQUIRE_AUTH=true. Writes are admin-token only, partial-merge, validated,
 // audited, and broadcast to every socket as app_config_updated.
-route('GET', '/api/v1/app-config', () => appConfigPayload());
+function appConfigWithOffers() {
+  const payload = appConfigPayload();
+  return { ...payload, config: { ...payload.config, offers: getOfferControls() },
+    offers: getOfferControls() };
+}
+route('GET', '/api/v1/app-config', () => appConfigWithOffers());
 function adminGetAppConfig(req, params, body, auth) {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
-  return appConfigPayload();
+  return appConfigWithOffers();
 }
 route('GET', '/api/v1/admin/app-config', adminGetAppConfig);
 route('GET', '/admin/app-config', adminGetAppConfig);

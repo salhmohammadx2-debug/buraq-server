@@ -106,8 +106,11 @@ async function main() {
     // --- captain complaint: pending captain CAN reach the admin ---
     const comp = await j('POST', '/api/v1/captain/complaints',
       { type: 'rider_behavior', description: 'راكب رفض يدفع الأجرة',
-        // spoof attempts: identity must come from the token, never the body
-        source_role: 'rider', driver_id: cap2Id, rider_id: rider.data.rider.id,
+        // spoof attempts: identity must come from the token, never the body.
+        // (rider_id/target_rider_id is NOT a spoof field any more: it names
+        // the reported rider and is validated against shared trips — see
+        // test/captain-rider-complaint.js. Here no target is named.)
+        source_role: 'rider', driver_id: cap2Id,
         rider_phone: '01000000000', source_phone: '01000000000', source_name: 'مزيف' }, capH);
     check('pending captain complaint -> 201 + confirmation',
       comp.status === 201 && /^BRQ-\d{6}$/.test(comp.data.confirmation_number),
@@ -294,8 +297,10 @@ async function main() {
       JSON.stringify(accept.data).slice(0, 200));
     const withTrip = await j('POST', '/api/v1/captain/complaints',
       { type: 'rider_behavior', description: 'الراكب لغى بعد ما وصلت', trip_id: tripId }, capH);
-    check('complaint with own trip_id -> 201 trip linked',
-      withTrip.status === 201 && withTrip.data.complaint.trip_id === tripId);
+    check('complaint with own trip_id -> 201 trip + target rider linked, phone hidden',
+      withTrip.status === 201 && withTrip.data.complaint.trip_id === tripId &&
+      withTrip.data.complaint.target_rider_id === rider.data.rider.id &&
+      !('target_rider_phone' in withTrip.data.complaint));
 
     console.log(`\n${pass} passed, ${fail} failed`);
     if (fail) process.exitCode = 1;

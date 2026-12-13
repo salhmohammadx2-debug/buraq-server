@@ -708,20 +708,98 @@ Body: `{ rider_id?, rider_phone, type: "lost_item" | "driver_behavior" | "app_pr
 treated as a captain complaint (below), never as a rider one.
 
 ### `POST /api/v1/captain/complaints` — captain token only
-Body: `{ type: "lost_item" | "rider_behavior" | "app_problem" | "other", description, trip_id? }`
+Body: `{ type: "lost_item" | "rider_behavior" | "app_problem" | "other", description, trip_id?, target_rider_id? }`
+(`reported_rider_id` / `rider_id` accepted as aliases of `target_rider_id`.)
 → `201 { complaint, confirmation_number: "BRQ-######", note }` with
-`complaint.source_role: "captain"`. The captain's name/phone come from his
-account (body identity fields are ignored). Any captain status may complain
-(pending/rejected/suspended included). `trip_id`, when sent, must be a trip
-he drove (`404 trip_not_found` / `403 not_your_trip`). Rider/admin token →
-`403 driver_token_required`; bad type → `400 bad_type` (+ `types` list).
+`complaint.source_role: "captain"`, `complaint.status: "received"`. The
+captain's name/phone come from his account (body identity fields are
+ignored). Any captain status may complain (pending/rejected/suspended
+included). `trip_id`, when sent, must be a trip he drove
+(`404 trip_not_found` / `403 not_your_trip`).
+
+**Complaint about a rider:** the reported rider is derived server-side —
+from `trip_id` (that trip's rider becomes `target_rider_id` /
+`reported_rider_id` + `target_rider_name`), or from `target_rider_id` ONLY
+if this captain actually drove that rider before (the most recent shared
+trip is linked; a stranger claim → `403 no_shared_trip_with_rider`, unknown
+rider → `404 rider_not_found`, target ≠ trip rider →
+`400 target_rider_mismatch`). No trip/target = a general complaint to the
+admin. The same open complaint (captain + rider + trip + type) returns
+`200 { duplicate: true, complaint }` instead of a second queue entry.
+**There is NO rider rating** — `stars`/`rating` in the body are ignored,
+never stored. The captain-facing complaint NEVER carries the rider's phone
+(`target_rider_phone` is admin-only) nor the admin's resolution reason;
+he sees `status` (`received|resolved|dismissed`) + `resolution_action`.
+Rider/admin token → `403 driver_token_required`; bad type → `400 bad_type`
+(+ `types` list).
 
 ### `GET /api/v1/captain/complaints` — captain token only
-→ `{ complaints: [] }` — only his own, newest first.
+→ `{ complaints: [] }` — only his own, newest first, with queue status.
 
-### `GET /api/v1/complaints?source_role=rider|captain&limit=N` — admin only
+### `GET /api/v1/complaints?source_role=rider|captain&status=received|resolved|dismissed|all&limit=N` — admin only
 → `{ complaints: [] }` (both sources, newest first, default limit 100,
-max 500; bad `source_role` → `400 bad_source_role`).
+max 500; bad `source_role` → `400 bad_source_role`, bad `status` →
+`400 bad_status`). Admin view includes `target_rider_phone`,
+`resolution_reason`, `reviewed_by`.
+
+### Captain-complaint queue + admin actions — admin only
+`GET /api/v1/admin/captain-complaints?status=received|resolved|dismissed|all&limit=N`
+(alias `/admin/captain-complaints`, `/api/v1/admin/complaints/queue`;
+default `status=received` = the waiting queue)
+→ `{ complaints: [QueueItem], counts: { received, resolved, dismissed, total }, status }`.
+Queue = captain complaints reporting a rider (+ `rider_behavior` rows with
+no target). `QueueItem` = admin complaint view + `rider { id, name, phone,
+status, exists, trips_count }` (`exists:false, status:"deleted"` after
+delete+ban, snapshot kept), `captain { id, name, phone, status,
+vehicle_type_key, exists }`, `trip { id, kind, status, from_name, to_name,
+fare, created_at } | null`, `pair_blocked`, `phone_banned`,
+`complaints_about_rider`.
+`GET /api/v1/admin/captain-complaints/:id` → `{ complaint: QueueItem }`
+(`404 complaint_not_found`, `400 not_captain_complaint`).
+
+Actions (body `{ reason? }`, aliases under `/admin/captain-complaints/:id/…`
+and `/api/v1/admin/complaints/:id/…`; or
+`POST /api/v1/admin/captain-complaints/:id/action` with
+`{ action: "block_pair"|"unblock_pair"|"suspend_rider"|"delete_ban_rider"|"dismiss", reason? }`).
+Each returns `{ action, complaint: QueueItem, … }`, marks the complaint
+`resolved` (dismiss → `dismissed`) with `resolution_action/reason`,
+`reviewed_by/at`, writes an `admin_audit` row
+(`captain_complaint.<action>`, payload: complaint/captain/rider/phone/
+trip/reason), emits WS `{ type: "complaint.resolved", action, complaint }`
+to admins, and pushes the captain the outcome (no rider phone in it).
+Actions on a complaint with no target rider →
+`409 complaint_has_no_target_rider` (dismiss still works).
+
+- `POST …/:id/block-pair` — this captain is never offered this rider again
+  (sequential dispatch + voice auto-accept skip the pair; other captains
+  and other riders unaffected; rider keeps ordering). A pending offer
+  between the pair passes to the next captain now (`offers_passed`).
+  → `{ pair_blocked: true, already_blocked, offers_passed }`.
+  `POST …/:id/unblock-pair` undoes it.
+- `POST …/:id/suspend-rider` — rider `status:"suspended"` + reason;
+  ordering → `403 rider_suspended`; his pre-boarded active trips are
+  cancelled by admin (`active_trips_cancelled`; a boarded trip finishes).
+  Sessions stay so he sees the reason. Reactivate via the existing
+  `POST /api/v1/admin/riders/:id/activate`. → `{ already_suspended, rider }`.
+- `POST …/:id/delete-ban-rider` — account deleted (history anonymized,
+  sessions dead) AND the normalised phone joins the **rider phone ban
+  list**: rider register / login / OTP request+verify with that number in
+  any written form (+20, Arabic digits…) → `403 { error: "phone_banned",
+  banned: true, reason, message }`, auth-audited. The ban is rider-role
+  only — the same phone may still register/login as a captain.
+  → `{ deleted, already_deleted, banned: true, already_banned, phone, ban }`.
+  (Plain `POST /api/v1/admin/riders/:id/delete` does NOT ban.)
+- `POST …/:id/dismiss` — close with no action; already closed →
+  `409 complaint_already_closed`.
+
+### Rider phone ban list — admin only
+`GET /api/v1/admin/rider-phone-bans` (alias `/admin/rider-phone-bans`)
+→ `{ bans: [{ phone, rider_id, rider_name, reason, complaint_id, banned_by, created_at, updated_at }] }`.
+`POST /api/v1/admin/rider-phone-bans/:phone/unban` (alias `/admin/…`, or
+`DELETE /api/v1/admin/rider-phone-bans/:phone`) body `{ reason? }`
+→ `{ unbanned: true, phone }` (`404 phone_not_banned`); audited as
+`rider_phone.unban`. Unbanning does not resurrect the deleted account —
+the phone may register fresh as a rider.
 
 ### `GET /api/v1/feed/posts` → `{ posts: [Post] }` (public)
 `Post = { id, author_role: "admin" | "captain", author_name, kind:
@@ -865,6 +943,9 @@ Server-side enforcement (never trust the client; admin exempt):
 ### `GET /api/v1/admin/audit?limit=50` — admin only (alias `/admin/audit`)
 → `{ audit: [{ id, who: "admin", action: "app_config.update",
 payload: { keys, changes }, ts }] }`, newest first, `limit` 1–200.
+Also carries captain-complaint actions (`captain_complaint.block_pair` /
+`unblock_pair` / `suspend_rider` / `delete_ban_rider` / `dismiss`) and
+`rider_phone.unban`, each with complaint/captain/rider/reason in `payload`.
 
 ## Admin (remote config — the admin app controls the rider & captain apps)
 
