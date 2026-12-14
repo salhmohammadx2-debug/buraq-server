@@ -1252,6 +1252,29 @@ db.exec(`UPDATE trips SET penalty_egp = COALESCE(penalty_egp, 0);
          UPDATE drivers SET subscription_credit_egp =
            COALESCE(subscription_credit_egp, 0);`);
 
+// ---------- real photos (Saleh): image bytes as DB BLOBs ----------
+// Personal / vehicle / document / vehicle-change photos uploaded by the
+// rider/captain himself (src/photos.js). Stored under a random UUID id —
+// no filesystem path is ever derived from the original name, and the
+// bytes are served only to an admin or the uploader, never publicly.
+db.exec(`
+CREATE TABLE IF NOT EXISTS photos (
+  id TEXT PRIMARY KEY,
+  owner_role TEXT NOT NULL CHECK (owner_role IN ('rider','driver')),
+  owner_id TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'document'
+    CHECK (kind IN ('personal','vehicle','document','vehicle_change')),
+  category TEXT NOT NULL DEFAULT '',
+  mime TEXT NOT NULL CHECK (mime IN ('image/jpeg','image/png','image/webp')),
+  size INTEGER NOT NULL,
+  sha256 TEXT NOT NULL DEFAULT '',
+  original_name TEXT NOT NULL DEFAULT '',
+  data BLOB NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_photos_owner
+  ON photos(owner_role, owner_id, created_at);`);
+
 export function row(sql, ...params) { return db.prepare(sql).get(...params); }
 export function all(sql, ...params) { return db.prepare(sql).all(...params); }
 export function run(sql, ...params) { return db.prepare(sql).run(...params); }

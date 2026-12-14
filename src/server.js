@@ -86,6 +86,8 @@ import { cancelPenaltyQuote, createPenaltyForCancelledTrip,
   penaltyTotalForTrip, pendingPenaltyTotal,
   registerPenaltyRoutes } from './penalties.js';
 import { registerLedgerRoutes } from './ledger.js';
+import { registerPhotoRoutes, photoMetaList, deletePhotosFor,
+  normalizeOwnedPhotoEntries } from './photos.js';
 // Flood limiters for surfaces the persisted auth lockout does not cover.
 // Generous defaults (real apps never hit them), env-tunable, 429 honest.
 const registerLimiter = createRateLimiter({
@@ -192,14 +194,14 @@ function send(res, status, obj) {
   res.end(body);
 }
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
-function readBody(req) {
+function readBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     // Byte-accurate cap (string length undercounts multibyte Arabic).
     const chunks = []; let bytes = 0, tooLarge = false;
     req.on('data', (c) => {
       if (tooLarge) return; // drain without buffering
       bytes += c.length;
-      if (bytes > MAX_BODY_BYTES) { tooLarge = true; chunks.length = 0; return; }
+      if (bytes > maxBytes) { tooLarge = true; chunks.length = 0; return; }
       chunks.push(c);
     });
     req.on('end', () => {
@@ -260,6 +262,7 @@ function adminDriver(d) {
   if (!d) return null;
   const completed = row("SELECT COUNT(*) AS c FROM trips WHERE driver_id=? AND status='completed'", d.id).c;
   return { ...selfDriver(d), completed_trips: completed, has_password: !!d.password_hash,
+    photos: photoMetaList('driver', d.id),
     offer: adminOfferViewFor('driver', d) };
 }
 // Rider views: password_hash NEVER leaves the server in any payload.
@@ -1912,12 +1915,16 @@ function requestVehicleChange(req, params, body, auth) {
   if (toType === d.vehicle_type_key) return { status: 400, error: 'same_vehicle_type' };
   const documents = body.documents || body.documents_meta || {};
   if (!validDocuments(documents)) return { status: 400, error: 'documents_invalid' };
-  const photos = body.photos === undefined ? [] : body.photos;
-  if (!Array.isArray(photos) || photos.length > 20 ||
-      !photos.every((x) => typeof x === 'string' ? x.length <= 500
+  const rawPhotos = body.photos === undefined ? [] : body.photos;
+  if (!Array.isArray(rawPhotos) || rawPhotos.length > 20 ||
+      !rawPhotos.every((x) => typeof x === 'string' ? x.length <= 500
         : x && typeof x === 'object' && JSON.stringify(x).length <= 1000)) {
     return { status: 400, error: 'photos_invalid' };
   }
+  // Real uploaded photos attach by id and must be THIS captain's own;
+  // legacy metadata-only entries stay readable (admin labels them old).
+  const photos = normalizeOwnedPhotoEntries('driver', d.id, rawPhotos);
+  if (!photos) return { status: 400, error: 'photo_not_owned' };
   const vcModel = cleanText(body.vehicle_model, 80);
   const vcPlate = cleanText(body.plate, 30);
   if (vcModel === null || vcPlate === null) return { status: 400, error: 'vehicle_fields_invalid' };
@@ -5903,6 +5910,7 @@ function deleteDriverAccount(d) {
   run('UPDATE trip_captain_cancels SET driver_id=NULL WHERE driver_id=?', d.id);
   run('DELETE FROM trip_ratings WHERE driver_id=?', d.id);
   run('DELETE FROM vehicle_change_requests WHERE driver_id=?', d.id);
+  deletePhotosFor('driver', d.id);
   run('DELETE FROM places WHERE owner_id=? AND COALESCE(is_public,0)=0', d.id);
   run('DELETE FROM feed_likes WHERE liker_id=?', d.id);
   // His complaints stay for the admin record, anonymized; his lost&found
@@ -5955,6 +5963,7 @@ function deleteRiderAccount(r) {
   run('DELETE FROM feed_likes WHERE liker_id=?', r.id);
   run("DELETE FROM push_tokens WHERE subject_role='rider' AND subject_id=?", r.id);
   run("DELETE FROM notifications_log WHERE subject_role='rider' AND subject_id=?", r.id);
+  deletePhotosFor('rider', r.id);
   run("DELETE FROM auth_tokens WHERE role='rider' AND subject_id=?", r.id);
   run('DELETE FROM riders WHERE id=?', r.id);
   auditOffer('account_deleted_identity_retained',
@@ -6148,6 +6157,7 @@ route('GET', '/admin/riders', adminListRiders);
 function adminRiderView(r) {
   if (!r) return null;
   return { ...riderView(r), trips_count: row('SELECT COUNT(*) AS c FROM trips WHERE rider_id=?', r.id).c,
+    photos: photoMetaList('rider', r.id),
     offer: adminOfferViewFor('rider', r) };
 }
 function adminRiderAction(action) {
@@ -6823,6 +6833,9 @@ registerPenaltyRoutes(route, { adminOnly, getTrip, publicTrip,
 // fresh current month, penalty lines + subscription offset. No
 // delete/reset endpoint — local view hiding never touches this truth.
 registerLedgerRoutes(route, { driverFromAuth, subscriptionView });
+// Real photos: authenticated upload (own photos only) + admin/uploader
+// -only byte serving. Never a public route.
+registerPhotoRoutes(route, { cleanText });
 
 // ---------- HTTP server ----------
 const server = createServer(async (req, res) => {
@@ -6844,12 +6857,23 @@ const server = createServer(async (req, res) => {
     if (auth.via === 'permissive-pilot' && req.method !== 'GET') {
       console.log(`[auth] permissive pilot request: ${req.method} ${url.pathname} (no token)`);
     }
-    const body = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) ? await readBody(req) : {};
+    const body = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)
+      ? await readBody(req, found.opts?.maxBodyBytes || MAX_BODY_BYTES) : {};
     const result = await found.handler({ ...req, headers: req.headers, socket: req.socket,
       ip: req.socket?.remoteAddress || '', query: Object.fromEntries(url.searchParams) },
       found.params, body, auth);
+    if (result && result.__binary) {
+      res.writeHead(result.status || 200, {
+        'Content-Type': result.contentType || 'application/octet-stream',
+        'Content-Length': result.__binary.length,
+        'Access-Control-Allow-Origin': '*',
+        'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
+        'Referrer-Policy': 'no-referrer', 'Cache-Control': 'private, no-store',
+        'Content-Disposition': 'inline' });
+      return res.end(result.__binary);
+    }
     if (result && typeof result.status === 'number' && result.error) return send(res, result.status, result);
-    if (result && result.status && (result.status === 201 || result.status === 404 || result.status === 400 || result.status === 403 || result.status === 409)) {
+    if (result && result.status && (result.status === 201 || result.status === 404 || result.status === 400 || result.status === 403 || result.status === 409 || result.status === 413 || result.status === 415)) {
       const { status, ...rest } = result;
       return send(res, status, rest);
     }

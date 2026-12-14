@@ -241,11 +241,30 @@ ends or is cancelled. → `{ deleted: true, id, anonymized_trips,
 self_deleted: true }`. Registering again afterwards is a fresh application
 (pending approval, vehicle type chosen fresh).
 
+### Photos — real image upload/display
+`POST /api/v1/photos` (rider/captain token; owner = token subject, never a
+body field). Body: `{ kind: "personal"|"vehicle"|"document"|"vehicle_change",
+category?, name?, type?, data_base64 }` or `{ …, data_url }`. Actual image
+bytes, decoded ≤ 5 MB, type decided by magic bytes only (jpeg/png/webp;
+spoofed/mismatched → `415`, oversize → `413`). Stored as a DB BLOB under a
+random UUID (original name is display metadata only, never a path).
+Captain registration/document/vehicle/personal photos also join his
+`documents_meta.uploaded_photos`; admin driver/rider payloads carry a
+`photos` metadata list (ids, never bytes). Rider `personal` also refreshes
+the small captain-card photo when ≤ 300 KB.
+→ `201 { photo: { photo_id, kind, category, name, type, size, … } }`.
+`GET /api/v1/photos/:id` → the image bytes, ONLY for an admin (owner/helper)
+or the uploader; unauthenticated → `401`, stranger → `403`, malformed/
+traversal id → `404`. There is no public photo URL.
+`GET /api/v1/photos` → own photo metadata list.
+
 ### `POST /api/v1/drivers/me/vehicle-change` (alias `POST /drivers/me/vehicle-change`)
 Header: captain token; approved captains only. Body:
 `{ vehicle_type, tier: "verified"|"unverified", vehicle_model?, plate?,
-documents?: {…metadata}, photos?: [{name,type,size}] }` (photo/document
-binaries are NOT uploaded yet — metadata only). One pending request at a
+documents?: {…metadata}, photos?: [{photo_id}|{name,type,size}] }` — real
+photos upload first via `POST /api/v1/photos` (kind `vehicle_change`) and
+attach by `photo_id` (must be this captain's own, else `400
+photo_not_owned`); legacy metadata-only entries stay readable. One pending request at a
 time (`409 vehicle_change_pending`); same type → `400 same_vehicle_type`;
 changing TO a retired type (`toyota`) → `400 bad_vehicle_type`, while a
 toyota captain changing to an active type is the supported path back.
