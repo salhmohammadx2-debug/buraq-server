@@ -53,6 +53,21 @@ export function defaultAppConfig() {
       verified_only_dispatch: false,
     },
     rider: { voice_order_enabled: true },
+    // Full admin control over app UI features/theme (Saleh): every
+    // feature on by default, Egypt-flag red accent + gold, normal font.
+    ui: {
+      rider: {
+        quick_chips: true, fare_estimate: true, free_trip_toggle: true,
+        discount_code: true, scheduled: true, sos: true, rating: true,
+        search_mic: true,
+      },
+      captain: {
+        weekly_report: true, peak_alerts: true, battery_saver: true,
+        mode_rides: true, mode_orders: true, mode_shipping: true,
+        mode_shared: true,
+      },
+      theme: { accent_color: '#d8232a', gold_color: '#c9a227', font_scale: 1 },
+    },
     // Admin-announced server migration (Saleh: control stays with admin
     // only — no manual address field in rider/captain). Empty = no move.
     // Apps probe the new address and switch only if it answers as a
@@ -160,7 +175,7 @@ export function offerTimeoutMs() {
 
 // ---------- validation ----------
 // Schema of fixed controls. Leaf kinds: bool, text(max), whatsapp, https_url,
-// version, offer_timeout, money_or_null.
+// version, offer_timeout, money_or_null, hex_color, number(min,max,error).
 const SCHEMA = {
   rider_sections: { rides: 'bool', shipping: 'bool', orders: 'bool',
     shared: 'bool', travel: 'bool', metro: 'bool', voice_order: 'bool',
@@ -183,6 +198,16 @@ const SCHEMA = {
     subscription_amount_egp: 'money_or_null',
     verified_only_dispatch: 'bool' },
   rider: { voice_order_enabled: 'bool' },
+  ui: {
+    rider: { quick_chips: 'bool', fare_estimate: 'bool',
+      free_trip_toggle: 'bool', discount_code: 'bool', scheduled: 'bool',
+      sos: 'bool', rating: 'bool', search_mic: 'bool' },
+    captain: { weekly_report: 'bool', peak_alerts: 'bool',
+      battery_saver: 'bool', mode_rides: 'bool', mode_orders: 'bool',
+      mode_shipping: 'bool', mode_shared: 'bool' },
+    theme: { accent_color: 'hex_color', gold_color: 'hex_color',
+      font_scale: ['number', 0.85, 1.3, 'invalid_font_scale'] },
+  },
   server_migration: { new_address: 'server_address' },
   pricing: {
     orders: {
@@ -276,6 +301,10 @@ function validateLeaf(kind, value, path) {
   switch (kind) {
     case 'bool':
       return typeof value === 'boolean' ? { value } : bad('invalid_boolean');
+    case 'hex_color':
+      // #rrggbb only (no shorthand, alpha, names or rgb()); stored lowercase.
+      return typeof value === 'string' && /^#[0-9a-fA-F]{6}$/.test(value)
+        ? { value: value.toLowerCase() } : bad('invalid_color');
     case 'whatsapp': {
       const n = normalizeWhatsapp(value);
       return n === null ? bad('invalid_whatsapp_number') : { value: n };

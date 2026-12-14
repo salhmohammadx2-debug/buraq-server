@@ -166,6 +166,9 @@ async function main() {
       stats: qa('.bq-stat').map(b => b.innerText.replace(/\\s+/g,' ')),
       statGo: qa('.bq-stat').map(b => b.getAttribute('data-go')),
       quick: qa('.bq-quick button').map(b => b.innerText.replace(/\\s+/g,' ')),
+      controlCard: !!q('.bq-control-card'),
+      subtitle: q('.hdr-sub') ? q('.hdr-sub').innerText : '',
+      mapPill: q('.bq-mappill') ? q('.bq-mappill').innerText.replace(/\\s+/g,' ') : '',
       map: !!q('#homeMap'),
       mapPins: qa('#homeMap .bmap-pin').length,
       pinLabels: qa('#homeMap .bmap-label').map(e => e.innerText),
@@ -182,7 +185,7 @@ async function main() {
     home.identity.includes('المدير وصاحب الشركة'), home.header + ' | ' + home.identity);
   check('header bell/gear/account present', home.bell && home.gear && home.account);
   check('bottom tabs most-used only, no notifications/account',
-    JSON.stringify(home.tabs) === JSON.stringify(['الرئيسية', 'المشاوير', 'الكباتن', 'العملاء', 'المزيد']) &&
+    JSON.stringify(home.tabs) === JSON.stringify(['الرئيسية', 'المشاوير', 'الكباتن', 'العملاء', 'التحكم']) &&
     !home.tabGo.includes('myNotifications') && !home.tabGo.includes('account'),
     JSON.stringify(home.tabs));
   check('three clickable stat cards with real counts',
@@ -196,22 +199,24 @@ async function main() {
     home.map && home.mapPins >= 2 &&
     home.pinLabels.some((l) => l.includes('كابتن حي')),
     JSON.stringify(home.pinLabels));
-  check('four quick entries', home.quick.length === 4 &&
-    home.quick[0].includes('تنبيهات الأمان') &&
-    home.quick[1].includes('التقارير والإحصائيات') &&
-    home.quick[2].includes('تتبع مباشر') &&
-    home.quick[3].includes('إدارة المركبات'), JSON.stringify(home.quick));
-  check('home scrolls to remaining options',
-    home.bodyText.includes('باقي الخيارات') && home.bodyText.includes('طلبات الكباتن'));
+  check('home basics only: stats+map+one التحكم card, no crowding',
+    home.quick.length === 0 && home.controlCard &&
+    !home.bodyText.includes('باقي الخيارات') && !home.bodyText.includes('إدارة سريعة'),
+    JSON.stringify(home.quick));
+  check('header red subtitle + map pill real counts',
+    home.subtitle.includes('لوحة التحكم') && home.mapPill.includes('مشاوير جارية'),
+    home.subtitle + ' | ' + home.mapPill);
 
   const shot = await cdp('Page.captureScreenshot', { format: 'png' });
   if (shot.result?.data) {
     writeFileSync(join(tmp, 'admin-home.png'), Buffer.from(shot.result.data, 'base64'));
     console.log('  screenshot:', join(tmp, 'admin-home.png'));
+    if (process.env.SHOT_HOME) writeFileSync(process.env.SHOT_HOME, Buffer.from(shot.result.data, 'base64'));
   }
 
   // ---- navigate every new + old page, assert it renders ----
-  const pages = ['liveTrips', 'liveCaptains', 'liveClients', 'alerts', 'reports',
+  const pages = ['control', 'controlCenter', 'ctrlRider', 'ctrlCaptain', 'ctrlGeneral',
+    'liveTrips', 'liveCaptains', 'liveClients', 'alerts', 'reports',
     'tracking', 'vehiclesAdmin', 'myNotifications', 'more', 'settings', 'account',
     'about', 'captains', 'riders', 'trips', 'applications', 'regions', 'fares',
     'places', 'inbox', 'notify', 'rider', 'captain', 'portRider', 'portCaptain',
@@ -228,6 +233,25 @@ async function main() {
     check(`page ${page} renders`, r.current === page && r.len > 30,
       JSON.stringify(r));
   }
+
+  const cc = await ev(`(async () => {
+    go('controlCenter', true); await new Promise(r => setTimeout(r, 900));
+    return { cards: [...document.querySelectorAll('.bq-card-btn')].map(b => b.getAttribute('data-go')),
+      text: document.querySelector('#main').innerText };
+  })()`);
+  check('control center cards: rider/captain/general + pricing/offers/regions',
+    ['ctrlRider','ctrlCaptain','ctrlGeneral','fares','regions','notify'].every(id => cc.cards.includes(id)) &&
+    cc.text.includes('مركز التحكم الكامل'), JSON.stringify(cc.cards));
+  const ccShot = await cdp('Page.captureScreenshot', { format: 'png' });
+  if (ccShot.result?.data && process.env.SHOT_CC)
+    writeFileSync(process.env.SHOT_CC, Buffer.from(ccShot.result.data, 'base64'));
+  const ctrlPage = await ev(`(async () => {
+    go('control', true); await new Promise(r => setTimeout(r, 900));
+    return [...document.querySelectorAll('.bq-card-btn')].map(b => b.getAttribute('data-go'));
+  })()`);
+  check('control page lists option cards incl. security/reports/vehicles',
+    ['controlCenter','alerts','reports','tracking','vehiclesAdmin','applications','serverctl']
+      .every(id => ctrlPage.includes(id)), JSON.stringify(ctrlPage));
 
   // ---- detail content checks ----
   const tripsPage = await ev(`(async () => {

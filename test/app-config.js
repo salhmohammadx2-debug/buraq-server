@@ -86,6 +86,20 @@ async function main() {
       cfg.captain?.verified_only_dispatch === false);
     check('defaults: voice order on, updated_at null',
       cfg.rider?.voice_order_enabled === true && pub.data.updated_at === null);
+    check('defaults: ui rider features all on',
+      ['quick_chips', 'fare_estimate', 'free_trip_toggle', 'discount_code',
+        'scheduled', 'sos', 'rating', 'search_mic']
+        .every((k) => cfg.ui?.rider?.[k] === true) &&
+      Object.keys(cfg.ui?.rider || {}).length === 8);
+    check('defaults: ui captain features all on',
+      ['weekly_report', 'peak_alerts', 'battery_saver', 'mode_rides',
+        'mode_orders', 'mode_shipping', 'mode_shared']
+        .every((k) => cfg.ui?.captain?.[k] === true) &&
+      Object.keys(cfg.ui?.captain || {}).length === 7);
+    check('defaults: ui theme red/gold, font_scale 1',
+      cfg.ui?.theme?.accent_color === '#d8232a' &&
+      cfg.ui?.theme?.gold_color === '#c9a227' &&
+      cfg.ui?.theme?.font_scale === 1);
 
     // ---- auth ----
     const riderReg = await j('POST', '/api/v1/auth/register',
@@ -129,6 +143,18 @@ async function main() {
       ['timeout fractional', { captain: { offer_timeout_seconds: 10.5 } }, 'invalid_offer_timeout_seconds'],
       ['subscription negative', { captain: { subscription_amount_egp: -5 } }, 'invalid_subscription_amount_egp'],
       ['text too long', { texts: { greeting: 'x'.repeat(201) } }, 'text_too_long'],
+      ['unknown ui key', { ui: { rider: { wallet: true } } }, 'unknown_config_key'],
+      ['unknown ui section', { ui: { admin: { sos: true } } }, 'unknown_config_key'],
+      ['unknown ui theme key', { ui: { theme: { bg_color: '#000000' } } }, 'unknown_config_key'],
+      ['ui bool as string', { ui: { captain: { peak_alerts: 'yes' } } }, 'invalid_boolean'],
+      ['ui color name', { ui: { theme: { accent_color: 'red' } } }, 'invalid_color'],
+      ['ui color shorthand', { ui: { theme: { accent_color: '#f00' } } }, 'invalid_color'],
+      ['ui color alpha', { ui: { theme: { gold_color: '#c9a227ff' } } }, 'invalid_color'],
+      ['ui color no hash', { ui: { theme: { gold_color: 'c9a227' } } }, 'invalid_color'],
+      ['ui color bad hex', { ui: { theme: { accent_color: '#gggggg' } } }, 'invalid_color'],
+      ['ui font_scale too small', { ui: { theme: { font_scale: 0.84 } } }, 'invalid_font_scale'],
+      ['ui font_scale too big', { ui: { theme: { font_scale: 1.31 } } }, 'invalid_font_scale'],
+      ['ui font_scale not number', { ui: { theme: { font_scale: 'big' } } }, 'invalid_font_scale'],
     ];
     for (const [name, body, error] of rejects) {
       const r = await j('PUT', '/api/v1/admin/app-config', body, adminH);
@@ -389,6 +415,39 @@ async function main() {
       putFields.data.config.min_version.captain === '1.3.1' &&
       putFields.data.config.support.whatsapp_number === '442079460958' &&
       putFields.data.config.announcement.captain.text === 'تنبيه للكباتن');
+    // ui section: partial update merges, untouched ui keys keep defaults.
+    const putUi = await j('PUT', '/api/v1/admin/app-config', {
+      ui: {
+        rider: { sos: false, search_mic: false },
+        captain: { mode_shipping: false },
+        theme: { accent_color: '#00AA55', gold_color: '#123abc', font_scale: 1.15 },
+      },
+    }, adminH);
+    check('ui partial PUT ok, colors normalised, scale stored',
+      putUi.status === 200 && putUi.data.updated.includes('ui') &&
+      putUi.data.config.ui.rider.sos === false &&
+      putUi.data.config.ui.rider.search_mic === false &&
+      putUi.data.config.ui.captain.mode_shipping === false &&
+      putUi.data.config.ui.theme.accent_color === '#00aa55' &&
+      putUi.data.config.ui.theme.gold_color === '#123abc' &&
+      putUi.data.config.ui.theme.font_scale === 1.15,
+      JSON.stringify(putUi.data).slice(0, 300));
+    check('ui partial merge keeps other ui defaults',
+      putUi.data.config.ui.rider.quick_chips === true &&
+      putUi.data.config.ui.rider.rating === true &&
+      putUi.data.config.ui.captain.weekly_report === true &&
+      putUi.data.config.ui.captain.mode_rides === true);
+    const putUiBounds = await j('PUT', '/api/v1/admin/app-config',
+      { ui: { theme: { font_scale: 0.85 } } }, adminH);
+    check('ui font_scale lower bound 0.85 accepted',
+      putUiBounds.status === 200 &&
+      putUiBounds.data.config.ui.theme.font_scale === 0.85 &&
+      putUiBounds.data.config.ui.theme.accent_color === '#00aa55');
+    const putUiBounds2 = await j('PUT', '/api/v1/admin/app-config',
+      { ui: { theme: { font_scale: 1.3 } } }, adminH);
+    check('ui font_scale upper bound 1.3 accepted',
+      putUiBounds2.status === 200 &&
+      putUiBounds2.data.config.ui.theme.font_scale === 1.3);
     const clearSub = await j('PUT', '/api/v1/admin/app-config',
       { captain: { subscription_amount_egp: null },
         support: { whatsapp_number: '', website_url: '' } }, adminH);
@@ -417,6 +476,9 @@ async function main() {
     check('config persists across restart',
       pub.data.config.texts.greeting === 'أهلاً بيك يا بطل' &&
       pub.data.config.min_version.rider === '1.2.0' &&
+      pub.data.config.ui.rider.sos === false &&
+      pub.data.config.ui.theme.accent_color === '#00aa55' &&
+      pub.data.config.ui.theme.font_scale === 1.3 &&
       pub.data.config.maintenance.captain.enabled === false &&
       !!pub.data.updated_at);
     const audit = await j('GET', '/api/v1/admin/audit?limit=5', undefined, adminH);
