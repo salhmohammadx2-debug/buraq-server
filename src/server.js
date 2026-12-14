@@ -57,9 +57,11 @@ import { authenticate, requireRole, ensureAdminToken, issueToken, issueSession, 
   hashPassword, verifyPassword, validatePassword, burnPasswordTime, auditAuth,
   lockState, recordAuthFailure, recordAuthSuccess, revokeSession, revokeAllSessions,
   listSessions, rotateRefresh, isOwner, tokenHash as requireHash } from './auth.js';
-import { requestOtp, verifyOtp } from './otp.js';
+import { requestOtp, verifyOtp, otpStatus } from './otp.js';
+import { gpsAnomalies, recordGpsAlerts, listSecurityAlerts } from './gps-guard.js';
+import { setSmsConfig, sendSms } from './sms.js';
 import { sendPush, notifyTripEvent } from './notify.js';
-import { fcmConfigured } from './fcm.js';
+import { fcmConfigured, fcmStatus } from './fcm.js';
 import { ticketPriceAutoUpdateStatus, fetchMetroFares, METRO_FARE_SOURCE_NAME } from './ticket-price-source.js';
 import { getAppConfig, appConfigPayload, updateAppConfig, offerTimeoutMs,
   listAdminAudit, logAdminAudit, MAINTENANCE_DEFAULT_MESSAGE } from './app-config.js';
@@ -78,6 +80,29 @@ import { parseDeviceId, bindDevice, ensureRiderOffer, ensureCaptainOffer,
   auditOffer, addMonths, monthlyPriceEgp } from './offers.js';
 import { validAppType, deviceSeen, deviceMigrated, resetMigrationRound,
   migrationStats } from './devices.js';
+import { createRateLimiter, envLimit } from './rate-limit.js';
+import { cancelPenaltyQuote, createPenaltyForCancelledTrip,
+  attachPendingPenalties, releaseAttachedPenalties, penaltiesForTrip,
+  penaltyTotalForTrip, pendingPenaltyTotal,
+  registerPenaltyRoutes } from './penalties.js';
+import { registerLedgerRoutes } from './ledger.js';
+// Flood limiters for surfaces the persisted auth lockout does not cover.
+// Generous defaults (real apps never hit them), env-tunable, 429 honest.
+const registerLimiter = createRateLimiter({
+  max: envLimit('REGISTER_MAX_PER_HOUR', 600), windowMs: 3600000 });
+const deviceReportLimiter = createRateLimiter({
+  max: envLimit('DEVICE_REPORT_MAX_PER_HOUR', 2000), windowMs: 3600000 });
+const chatLimiter = createRateLimiter({
+  max: envLimit('CHAT_MAX_PER_MIN', 120), windowMs: 60000 });
+const complaintLimiter = createRateLimiter({
+  max: envLimit('COMPLAINT_MAX_PER_HOUR', 60), windowMs: 3600000 });
+const captainFeedLimiter = createRateLimiter({
+  max: envLimit('CAPTAIN_FEED_MAX_PER_HOUR', 5), windowMs: 3600000 });
+function rateLimited(limiter, key) {
+  const r = limiter.hit(key);
+  return r.allowed ? null
+    : { status: 429, error: 'too_many_requests', retry_after_seconds: r.retry_after_seconds };
+}
 
 seedIfEmpty();
 runDemoCleanup(); // remove old seeded demo drivers/feed from existing DBs (once, exact-match)
@@ -156,19 +181,25 @@ function workModeView(d) {
 // ---------- helpers ----------
 function send(res, status, obj) {
   const body = JSON.stringify(obj);
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store' });
   res.end(body);
 }
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 function readBody(req) {
   return new Promise((resolve, reject) => {
-    let data = '', tooLarge = false;
+    // Byte-accurate cap (string length undercounts multibyte Arabic).
+    const chunks = []; let bytes = 0, tooLarge = false;
     req.on('data', (c) => {
       if (tooLarge) return; // drain without buffering
-      data += c;
-      if (data.length > MAX_BODY_BYTES) { tooLarge = true; data = ''; }
+      bytes += c.length;
+      if (bytes > MAX_BODY_BYTES) { tooLarge = true; chunks.length = 0; return; }
+      chunks.push(c);
     });
     req.on('end', () => {
+      const data = tooLarge ? '' : Buffer.concat(chunks).toString('utf8');
       if (tooLarge) return reject(new Error('body_too_large'));
       if (!data) {
         // Empty raw body is NOT the same as an explicit {}: destructive
@@ -195,13 +226,19 @@ function haversineKm(aLat, aLng, bLat, bLng) {
   const h = Math.sin(dLa / 2) ** 2 + Math.cos(aLat * Math.PI / 180) * Math.cos(bLat * Math.PI / 180) * Math.sin(dLn / 2) ** 2;
   return 2 * R * Math.asin(Math.sqrt(h));
 }
-function publicDriver(d) {
+function publicDriver(d, { location = false } = {}) {
   if (!d) return null;
-  // Rider-facing view: phone and documents NEVER leave the server toward riders.
+  // Rider-facing view: phone and documents NEVER leave the server toward
+  // riders. Exact live GPS + plate are also private by default: the
+  // public driver list must not be a stalking feed of every captain.
+  // Only the rider he is offered to / assigned to (and admin) gets
+  // location+plate, via { location: true } at those call sites.
   const { phone, documents_meta, is_demo, reject_reason, status_reason, held, password_hash,
     subscription_started_at, subscription_expires_at, subscription_amount_egp,
-    subscription_plan, device_hash, offer_conflict_identity_id, ...rest } = d;
+    subscription_plan, device_hash, offer_conflict_identity_id, password_updated_at,
+    lat, lng, plate, location_updated_at, ...rest } = d;
   return { ...rest, work_mode: driverWorkMode(d),
+    ...(location ? { lat, lng, plate, location_updated_at } : {}),
     verified: d.verified ? 1 : 0, online: d.online ? 1 : 0 };
 }
 function selfDriver(d) {
@@ -232,19 +269,44 @@ function adminAccountView(a) {
   const { password_hash, ...rest } = a;
   return { ...rest, has_password: !!password_hash };
 }
+// Africa/Cairo calendar-day start (as a UTC stamp) N days ago. The
+// captain's «النهاردة» is his Cairo day: a trip finished at 00:30 Cairo
+// (22:30 UTC yesterday) belongs to today, not yesterday — UTC buckets
+// silently moved his after-midnight earnings to the wrong day.
+function cairoDayStart(daysAgo = 0, now = Date.now()) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit',
+    day: '2-digit' }).formatToParts(new Date(now - daysAgo * 86400000))
+    .map((x) => [x.type, x.value]));
+  const date = `${parts.year}-${parts.month}-${parts.day}`;
+  const guess = Date.UTC(+parts.year, +parts.month - 1, +parts.day);
+  const seen = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit',
+    day: '2-digit', hour: '2-digit', minute: '2-digit',
+    second: '2-digit', hourCycle: 'h23' })
+    .formatToParts(new Date(guess)).map((x) => [x.type, x.value]));
+  const asUtc = Date.UTC(+seen.year, +seen.month - 1, +seen.day,
+    +seen.hour % 24, +seen.minute, +seen.second);
+  const startMs = guess - (asUtc - guess);
+  return { date, ms: startMs,
+    stamp: new Date(startMs).toISOString().replace('T', ' ').slice(0, 19) };
+}
 // Server-side account data: earnings from COMPLETED trips only (cash fares
-// actually earned), rating from trip_ratings. Periods are calendar-based
-// in UTC; the apps display them as-is.
+// actually earned), rating from trip_ratings. Day/week periods are
+// Africa/Cairo calendar days (like the monthly ledger).
 function driverEarnings(driverId) {
   const sum = (where, ...params) => {
     const r = row(`SELECT COUNT(*) AS trips, COALESCE(SUM(COALESCE(payable_egp, fare, agreed_price, 0)),0) AS total
                    FROM trips WHERE driver_id=? AND status='completed' ${where}`, driverId, ...params);
     return { trips: r.trips, total_egp: +Number(r.total).toFixed(2) };
   };
+  const inRange = (fromStamp, toStamp) => sum(
+    'AND datetime(updated_at)>=? AND datetime(updated_at)<?',
+    fromStamp, toStamp);
   return {
-    today: sum("AND date(updated_at)=date('now')"),
-    week: sum("AND updated_at>=datetime('now','-7 days')"),
-    month: sum("AND updated_at>=datetime('now','-30 days')"),
+    today: inRange(cairoDayStart(0).stamp, cairoDayStart(-1).stamp),
+    week: inRange(cairoDayStart(6).stamp, cairoDayStart(-1).stamp),
+    month: sum("AND datetime(updated_at)>=datetime('now','-30 days')"),
     total: sum(''),
     free_trips_completed: row(`SELECT COUNT(*) AS c FROM trips
       WHERE driver_id=? AND status='completed' AND free_trip_status='consumed'`,
@@ -273,27 +335,28 @@ function driverRatingSummary(driverId) {
 function subscriptionView(d, now = Date.now()) {
   return offerSubscriptionView(d, now);
 }
-// Weekly earnings report (Saleh): last 7 calendar days (UTC, like
-// driverEarnings), day-by-day breakdown, by-kind totals, previous-week
-// comparison, and his captain-cancel count for the week.
+// Weekly earnings report (Saleh): last 7 Africa/Cairo calendar days,
+// day-by-day breakdown, by-kind totals, previous-week comparison, and
+// his captain-cancel count for the week.
 function driverWeeklyReport(driverId) {
-  const dayKey = (offset) => new Date(Date.now() - offset * 86400000)
-    .toISOString().slice(0, 10);
+  const dayKey = (offset) => cairoDayStart(offset).date;
   const days = [];
   for (let i = 6; i >= 0; i--) {
-    const date = dayKey(i);
     const r = row(`SELECT COUNT(*) AS trips,
         COALESCE(SUM(COALESCE(payable_egp, fare, agreed_price, 0)),0) AS total
-      FROM trips WHERE driver_id=? AND status='completed' AND date(updated_at)=?`,
-      driverId, date);
-    days.push({ date, trips: r.trips, total_egp: +Number(r.total).toFixed(2) });
+      FROM trips WHERE driver_id=? AND status='completed'
+        AND datetime(updated_at)>=? AND datetime(updated_at)<?`,
+      driverId, cairoDayStart(i).stamp, cairoDayStart(i - 1).stamp);
+    days.push({ date: dayKey(i), trips: r.trips,
+      total_egp: +Number(r.total).toFixed(2) });
   }
   const sumRange = (fromDaysAgo, toDaysAgo) => {
     const r = row(`SELECT COUNT(*) AS trips,
         COALESCE(SUM(COALESCE(payable_egp, fare, agreed_price, 0)),0) AS total
       FROM trips WHERE driver_id=? AND status='completed'
-        AND date(updated_at) BETWEEN ? AND ?`,
-      driverId, dayKey(fromDaysAgo), dayKey(toDaysAgo));
+        AND datetime(updated_at)>=? AND datetime(updated_at)<?`,
+      driverId, cairoDayStart(fromDaysAgo).stamp,
+      cairoDayStart(toDaysAgo - 1).stamp);
     return { trips: r.trips, total_egp: +Number(r.total).toFixed(2) };
   };
   const week = sumRange(6, 0);
@@ -301,13 +364,13 @@ function driverWeeklyReport(driverId) {
   const byKind = all(`SELECT kind, COUNT(*) AS trips,
       COALESCE(SUM(COALESCE(payable_egp, fare, agreed_price, 0)),0) AS total
     FROM trips WHERE driver_id=? AND status='completed'
-      AND date(updated_at) BETWEEN ? AND ? GROUP BY kind ORDER BY total DESC`,
-    driverId, dayKey(6), dayKey(0))
+      AND datetime(updated_at)>=? AND datetime(updated_at)<? GROUP BY kind ORDER BY total DESC`,
+    driverId, cairoDayStart(6).stamp, cairoDayStart(-1).stamp)
     .map((r) => ({ kind: r.kind, trips: r.trips, total_egp: +Number(r.total).toFixed(2) }));
   const bestDay = days.reduce((best, d) => (d.total_egp > (best?.total_egp ?? -1) ? d : best), null);
   const cancels = row(`SELECT COUNT(*) AS c FROM trip_captain_cancels
-    WHERE driver_id=? AND date(created_at) BETWEEN ? AND ?`,
-    driverId, dayKey(6), dayKey(0)).c;
+    WHERE driver_id=? AND datetime(created_at)>=? AND datetime(created_at)<?`,
+    driverId, cairoDayStart(6).stamp, cairoDayStart(-1).stamp).c;
   return { period: 'week', period_start: dayKey(6), period_end: dayKey(0),
     days, trips: week.trips, total_egp: week.total_egp,
     avg_per_trip_egp: week.trips ? +(week.total_egp / week.trips).toFixed(2) : null,
@@ -389,7 +452,9 @@ function parseMoney(v) {
   if (v === null || v === undefined || v === '') return null;
   if (typeof v !== 'number' && typeof v !== 'string') return NaN;
   const str = String(v).replace(/[٠-٩]/g, (c) => '٠١٢٣٤٥٦٧٨٩'.indexOf(c))
-    .replace(/[۰-۹]/g, (c) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(c)).trim();
+    .replace(/[۰-۹]/g, (c) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(c))
+    // «٥٠٫٥» and «١٬٠٠٠» are how Arabic keyboards write 50.5 / 1000.
+    .replace(/٫/g, '.').replace(/٬/g, '').trim();
   if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(str)) return NaN;
   const n = Number(str);
   return Number.isFinite(n) ? n : NaN;
@@ -520,6 +585,15 @@ function eligibleDrivers({ vehicleTypeKey = null, regionId = null, forDispatch =
     sql += ` AND NOT EXISTS (SELECT 1 FROM trips WHERE trips.driver_id = drivers.id
       AND trips.kind <> 'shared'
       AND trips.status IN ('accepted','en_route','arrived','boarded'))`;
+    // Sequential dispatch means ONE pending offer per captain too: a
+    // captain already deciding on a trip is never offered a second one
+    // (he could accept both and double-book). Shared seats are the
+    // exception — one microbus fills with many passengers.
+    if (kind !== 'shared') {
+      sql += ` AND NOT EXISTS (SELECT 1 FROM trips
+        WHERE trips.current_offer_driver_id = drivers.id
+        AND trips.kind <> 'shared' AND trips.status = 'offered')`;
+    }
   }
   // Verified-only dispatch: only badge-verified captains are offered work.
   if (cfg.captain.verified_only_dispatch) sql += ' AND verified=1';
@@ -569,9 +643,31 @@ function validCoords(lat, lng) {
   const la = coordNum(lat), ln = coordNum(lng);
   return la !== null && ln !== null && Math.abs(la) <= 90 && Math.abs(ln) <= 180;
 }
+// Rider profile photo as stored/shown: a bounded image data URL or an
+// https URL only — never arbitrary markup. '' clears, null = invalid.
+function cleanRiderPhoto(v) {
+  if (typeof v !== 'string') return null;
+  v = v.trim();
+  if (v === '') return '';
+  if (v.length <= 400000 &&
+      /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(v)) return v;
+  if (v.length <= 500 && /^https:\/\/[^\s"'<>]+$/.test(v)) return v;
+  return null;
+}
 function publicTrip(t) {
   if (!t) return null;
   const out = { ...t, offered_driver_ids: JSON.parse(t.offered_driver_ids || '[]') };
+  // Captain rider card: name + photo only. The rider's phone NEVER joins
+  // a trip payload (privacy rule — in-app chat only).
+  out.rider_name = '';
+  out.rider_photo = null;
+  if (t.rider_id) {
+    const r = row('SELECT name, photo FROM riders WHERE id=?', t.rider_id);
+    if (r) {
+      out.rider_name = r.name || '';
+      out.rider_photo = cleanRiderPhoto(r.photo) || null;
+    }
+  }
   // Scheduled booking view: status stays 'requested' in storage; these
   // fields tell the apps honestly that dispatch has not started yet.
   out.is_scheduled = !!t.scheduled_at && !t.dispatched_at &&
@@ -628,7 +724,15 @@ function publicTrip(t) {
   out.payable_egp = coupon ? coupon.payable_egp
     : (t.free_trip ? 0 : grossFare);
   out.fare_after_discount_egp = out.payable_egp;
-  out.amount_due_egp = out.payable_egp;
+  // Scheduled-cancel penalty (Saleh): added on top of THIS trip's fare,
+  // collected in cash by its captain. amount_due is the full cash due.
+  out.penalty_egp = penaltyTotalForTrip(t);
+  out.penalties = out.penalty_egp ? penaltiesForTrip(t.id) : [];
+  out.penalty_collected = out.penalties.length > 0 &&
+    out.penalties.every((x) => x.status === 'collected');
+  out.amount_due_egp = out.payable_egp == null
+    ? (out.penalty_egp || null)
+    : round2(out.payable_egp + out.penalty_egp);
   return out;
 }
 function vehicleTypeFor(regionId, vehicleKey) {
@@ -654,7 +758,7 @@ function fareFor(regionId, vehicleKey, distanceKm, agreedPriceRaw = undefined) {
   const mode = vt.pricing_mode === 'conventional' ? 'conventional' : 'meter';
   const agreed = agreedPriceRaw === undefined || agreedPriceRaw === null || agreedPriceRaw === ''
     ? null : parseMoney(agreedPriceRaw);
-  if (agreed !== null && (!Number.isFinite(agreed) || agreed < 0)) {
+  if (agreed !== null && (!Number.isFinite(agreed) || agreed < 0 || agreed > 1000000)) {
     return { error: 'invalid_agreed_price', vehicleType: vt, pricing_mode: mode };
   }
   if (mode === 'conventional') {
@@ -675,7 +779,10 @@ function fareFor(regionId, vehicleKey, distanceKm, agreedPriceRaw = undefined) {
   }
   const meterFare = distanceKm == null ? null : +(vt.flag_fall + vt.per_km * distanceKm).toFixed(2);
   if (agreed !== null) {
-    if (meterFare !== null && agreed < meterFare) {
+    // No destination yet (voice order): the flag-fall is still a floor —
+    // a 0.01 EGP agreed price must never price a real trip.
+    const floor = meterFare !== null ? meterFare : Number(vt.flag_fall) || 0;
+    if (agreed < floor) {
       return { error: 'agreed_price_below_meter_floor', vehicleType: vt, pricing_mode: mode, meter_fare: meterFare };
     }
     return { fare: +agreed.toFixed(2), vehicleType: vt, pricing_mode: mode, agreed_price: +agreed.toFixed(2) };
@@ -757,7 +864,12 @@ function sharedSplit(t) {
   const count = Math.max(1, ended ? (stored || live) : Math.max(stored, live));
   const total = t.total_fare ?? (ended && t.fare != null && stored > 1
     ? round2(t.fare * count) : t.fare ?? null);
-  const perPassenger = total == null ? null : round2(total / count);
+  // The stored fare is THIS seat's exact share (refreshSharedGroup
+  // distributes the odd piastres so shares sum to the total); only a
+  // stale snapshot (count moved since) falls back to plain division.
+  const perPassenger = total == null ? null
+    : (stored === count && t.fare != null ? round2(t.fare)
+      : round2(total / count));
   return { total: round2(total), total_egp: round2(total),
     per_passenger: perPassenger, per_passenger_egp: perPassenger,
     passenger_count: count, capacity,
@@ -770,12 +882,33 @@ function sharedSplit(t) {
 function refreshSharedGroup(driverId) {
   if (!driverId) return null;
   const seats = all(`SELECT * FROM trips WHERE kind='shared' AND driver_id=?
-    AND status IN (${SHARED_ACTIVE.map(() => '?').join(',')}) ORDER BY created_at`,
+    AND status IN (${SHARED_ACTIVE.map(() => '?').join(',')}) ORDER BY created_at, rowid`,
     driverId, ...SHARED_ACTIVE);
   const count = seats.length;
+  // Exact shares: 100 EGP among 3 is 33.34+33.33+33.33, never
+  // 33.33x3=99.99 with a piastre vanishing from the captain's cash.
+  // Seats sharing one total split its odd piastres among themselves.
+  const shareOf = new Map();
+  const byTotal = new Map();
   for (const seat of seats) {
     const total = seat.total_fare ?? seat.fare ?? null;
-    const per = total == null || count === 0 ? null : round2(total / count);
+    if (total == null || count === 0) { shareOf.set(seat.id, null); continue; }
+    const key = round2(total);
+    if (!byTotal.has(key)) byTotal.set(key, []);
+    byTotal.get(key).push(seat);
+  }
+  for (const [total, group] of byTotal) {
+    const totalCents = Math.round(total * 100);
+    const baseCents = Math.floor(totalCents / count);
+    const targetCents = Math.round(group.length * totalCents / count);
+    let extra = targetCents - baseCents * group.length;
+    for (const seat of group) {
+      shareOf.set(seat.id, (baseCents + (extra-- > 0 ? 1 : 0)) / 100);
+    }
+  }
+  for (const seat of seats) {
+    const total = seat.total_fare ?? seat.fare ?? null;
+    const per = shareOf.get(seat.id) ?? null;
     run('UPDATE trips SET fare=?, passenger_count=?, total_fare=?, updated_at=? WHERE id=?',
       per, count || null, total, nowIso(), seat.id);
     // A seat's coupon discounts its (just changed) share, capped by it.
@@ -893,6 +1026,29 @@ function emitToAdmins(event) {
   const msg = JSON.stringify(event);
   for (const ws of adminSockets) { if (ws.readyState === 1) ws.send(msg); }
 }
+// Private delivery to ONE admin account's sockets only (owner -> one
+// helper notification / owner reply). ws._adminId is set from the session
+// token at connect time, never from a claimed subject_id.
+function emitToAdminAccount(adminId, event) {
+  const msg = JSON.stringify(event);
+  let sent = 0;
+  for (const ws of adminSockets) {
+    if (ws._adminId === adminId && ws.readyState === 1) { ws.send(msg); sent++; }
+  }
+  return sent;
+}
+// Owner disconnect: kill that helper's live admin-app sockets NOW (token
+// revocation alone leaves an open socket receiving events).
+function closeAdminSockets(adminId, reason = 'session_revoked') {
+  let closed = 0;
+  for (const ws of [...adminSockets]) {
+    if (ws._adminId === adminId) {
+      try { ws.close(4403, reason); } catch { try { ws.terminate(); } catch {} }
+      adminSockets.delete(ws); allSockets.delete(ws); closed++;
+    }
+  }
+  return closed;
+}
 // Sync broadcast: offices/prices/fares changed — every app refreshes in
 // seconds instead of waiting for its next poll.
 function broadcastAll(event) {
@@ -934,6 +1090,7 @@ function offerNextDriver(trip) {
       nowIso(), trip.id);
     syncCouponForTrip(getTrip(trip.id));
     settleFreeTrip(getTrip(trip.id), 'released');
+    releaseAttachedPenalties(trip.id);
     const t = getTrip(trip.id);
     broadcastTrip(t);
     notifyTripEvent(t, 'لا يوجد سواق متاح', 'لا يوجد سواق متاح من هذا النوع الآن. حاول مرة أخرى.');
@@ -963,6 +1120,7 @@ function offerNextDriver(trip) {
     // No captain took it: the reserved free trip goes back to the rider
     // (retry-offer re-reserves it if still available).
     settleFreeTrip(getTrip(trip.id), 'released');
+    releaseAttachedPenalties(trip.id);
     const t = getTrip(trip.id);
     broadcastTrip(t);
     notifyTripEvent(t, 'لا يوجد سواق متاح', 'لا يوجد سواق متاح من هذا النوع الآن. حاول مرة أخرى.');
@@ -978,13 +1136,14 @@ function offerNextDriver(trip) {
   run(`UPDATE trips SET status='offered', offer_status='pending', current_offer_driver_id=?,
       offered_driver_ids=?, driver_id=NULL, offered_at=?, offer_expires_at=?,
       quote_price=NULL, quote_status='', quote_driver_id=NULL,
-      quote_submitted_at=NULL, quote_responded_at=NULL, updated_at=? WHERE id=?`,
+      quote_submitted_at=NULL, quote_responded_at=NULL, accepted_at=NULL,
+      updated_at=? WHERE id=?`,
     next.id, JSON.stringify(offered), offeredAt.toISOString(), expiresAt.toISOString(), nowIso(), trip.id);
   const t = getTrip(trip.id);
   broadcastTrip(t);
-  emitToTrip(trip.id, { type: 'trip.offered', trip: publicTrip(t), driver: publicDriver(next), distance_km: +ranked[0].dist.toFixed(2) });
+  emitToTrip(trip.id, { type: 'trip.offered', trip: publicTrip(t), driver: publicDriver(next, { location: true }), distance_km: +ranked[0].dist.toFixed(2) });
   sendPush({ subjectRole: 'driver', subjectId: next.id, tripId: trip.id, title: 'طلب جديد', body: `طلب ${trip.kind} في منطقتك` });
-  return { offered: true, driver: publicDriver(next), offer_expires_at: expiresAt.toISOString(),
+  return { offered: true, driver: publicDriver(next, { location: true }), offer_expires_at: expiresAt.toISOString(),
     offer_timeout_seconds: Math.round(timeoutMs / 1000) };
 }
 
@@ -995,9 +1154,8 @@ function offerNextDriver(trip) {
 // advanced on the first sweep after boot.
 function expireOfferIfNeeded(trip) {
   if (!trip || trip.status !== 'offered' || !trip.offer_expires_at) return trip;
-  // Shipping quote already submitted: the ball is with the customer, the
-  // captain's offer clock does not run against him.
-  if (trip.quote_status === 'pending_customer') return trip;
+  // A pending shipping quote carries its own bounded decision expiry
+  // (set at quote submission); past it the request passes on.
   if (new Date(trip.offer_expires_at).getTime() > Date.now()) return trip;
   run("UPDATE trips SET offer_status='timeout', updated_at=? WHERE id=?", nowIso(), trip.id);
   offerNextDriver(getTrip(trip.id));
@@ -1017,8 +1175,8 @@ function dispatchTrip(trip) {
   const offered = offerNextDriver(trip);
   let t = getTrip(trip.id);
   if (t.voice_request && offered.offered && t.kind !== 'shipping' && t.kind !== 'shared') {
-    run(`UPDATE trips SET status='accepted', offer_status='accepted', driver_id=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
-      t.current_offer_driver_id, nowIso(), t.id);
+    run(`UPDATE trips SET status='accepted', offer_status='accepted', driver_id=?, accepted_at=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
+      t.current_offer_driver_id, nowIso(), nowIso(), t.id);
     t = getTrip(t.id);
     notifyTripEvent(t, 'السواق قبل طلبك الصوتي', 'السواق في الطريق إليك وسيحدد المكان من التسجيل.');
     broadcastTrip(t);
@@ -1271,14 +1429,19 @@ route('POST', '/api/v1/drivers', (req, params, body, auth) => {
   }
   const documents = body.documents || body.documents_meta || {};
   if (!validDocuments(documents)) return { status: 400, error: 'documents_invalid' };
+  if (body.password !== undefined) {
+    const badPw = validatePassword(body.password);
+    if (badPw) return { status: 400, error: badPw };
+  }
   if (phone && row('SELECT id FROM drivers WHERE phone=? AND vehicle_type_key=? AND is_demo=0',
       phone, body.vehicle_type_key)) {
     return { status: 409, error: 'driver_already_exists' };
   }
   const id = randomUUID();
   run(`INSERT INTO drivers (id, name, phone, verified, rating, trips_count, vehicle_type_key, vehicle_model, plate,
-       region_id, lat, lng, online, work_mode, is_demo, tier, status, documents_meta, location_updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+       region_id, lat, lng, online, work_mode, is_demo, tier, status, documents_meta, location_updated_at,
+       password_hash, password_updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     id, name, phone, verified, rating, tripsCount,
     body.vehicle_type_key, model, plate, body.region_id || qusRegionId(),
     hasCoords ? Number(body.lat) : null, hasCoords ? Number(body.lng) : null, online,
@@ -1286,7 +1449,11 @@ route('POST', '/api/v1/drivers', (req, params, body, auth) => {
     body.tier === 'verified' ? 'verified' : 'unverified',
     body.status === 'suspended' ? 'suspended' : 'approved', // admin-created = approved
     JSON.stringify(documents),
-    hasCoords ? nowIso() : null);
+    hasCoords ? nowIso() : null,
+    // Without a password here the captain cannot log in by phone alone;
+    // the owner sets one from admin (reset-password) — never a claim.
+    body.password !== undefined ? hashPassword(body.password) : null,
+    body.password !== undefined ? nowIso() : null);
   const createdDriver = bindOfferDevice('driver',
     row('SELECT * FROM drivers WHERE id=?', id), req, body).account;
   return { status: 201, driver: adminDriver(createdDriver) };
@@ -1299,11 +1466,23 @@ route('POST', '/api/v1/drivers', (req, params, body, auth) => {
 // same application (re-login / reapply), never a second row. The verified
 // BADGE (verified=1) is separate from approval to work and is granted only
 // by the admin verify action, whatever tier was chosen.
+// Honest Arabic shown to the person when a legacy passwordless account
+// cannot be claimed by phone alone (Saleh: no fake/silent lockout — the
+// owner sets the password from admin after verifying the person).
+const PASSWORD_CLAIM_MESSAGE =
+  'الحساب ده موجود من قبل ولسه ما ليهوش كلمة سر. عشان محدش ياخد حسابك ' +
+  'برقم التليفون لوحده، تعيين كلمة السر بيكون من إدارة بُراق (المالك) ' +
+  'بعد ما تتأكد منك — تواصل مع الإدارة وهي تعيّن لك كلمة سر تدخل بيها.';
+const PASSWORD_REQUIRED_MESSAGE =
+  'لازم تكتب كلمة سر (٨ حروف أو أرقام على الأقل) عشان حسابك ما يفتحش ' +
+  'برقم التليفون لوحده.';
 // Password gate for re-register / re-login of an EXISTING account.
 // Returns null when access is allowed, or an error result. An account
 // WITH a password can only be re-entered with that password (or its own
 // live session token) — knowing the phone number is no longer enough.
-// A legacy passwordless account may claim a password here (migration).
+// A legacy passwordless account may NOT claim a password here while
+// REQUIRE_PASSWORD is on (the default): only its own live session, or
+// an owner reset from admin, can set its first password.
 function passwordGate(existing, body, auth, role, identifier, meta) {
   if (body.password !== undefined) {
     const bad = validatePassword(body.password);
@@ -1311,26 +1490,37 @@ function passwordGate(existing, body, auth, role, identifier, meta) {
   }
   if (!existing) {
     if (config.requirePassword && body.password === undefined) {
-      return { status: 400, error: 'password_required' };
+      return { status: 400, error: 'password_required',
+        message: PASSWORD_REQUIRED_MESSAGE };
     }
     return null;
   }
   if (existing.password_hash) {
     if (auth && auth.role === role && auth.subjectId === existing.id) return null;
-    const lock = lockState('login', identifier, meta.ip);
+    // Same identifier shape as /auth/login: guessing via register and via
+    // login share ONE lockout counter (no alternating bypass).
+    const lock = lockState('login', `${role}:${identifier}`, meta.ip);
     if (lock.locked) return { status: 429, error: 'too_many_attempts', retry_after_seconds: lock.retry_after_seconds };
     if (body.password === undefined) return { status: 401, error: 'password_required' };
     if (!verifyPassword(body.password, existing.password_hash)) {
-      const f = recordAuthFailure('login', identifier, meta.ip);
+      const f = recordAuthFailure('login', `${role}:${identifier}`, meta.ip);
       auditAuth('login', { role, subjectId: existing.id, identifier, success: false,
         reason: 'wrong_password', ...meta });
       return { status: f.locked ? 429 : 401, error: f.locked ? 'too_many_attempts' : 'invalid_credentials' };
     }
-    recordAuthSuccess('login', identifier, meta.ip);
+    recordAuthSuccess('login', `${role}:${identifier}`, meta.ip);
     return null;
   }
-  if (config.requirePassword && body.password === undefined) {
-    return { status: 400, error: 'password_required' };
+  if (config.requirePassword) {
+    // Secure deployment mode: a legacy passwordless account can no longer
+    // be claimed by anyone who merely knows the phone number. The owner
+    // resets it from admin (or the account's own live session sets one).
+    if (auth && auth.role === role && auth.subjectId === existing.id) return null;
+    auditAuth('password_claim_refused', { role, subjectId: existing.id,
+      identifier, success: false, reason: 'passwordless_claim_by_phone', ...meta });
+    return { status: 409, error: 'password_claim_requires_admin',
+      message: PASSWORD_CLAIM_MESSAGE,
+      note: 'This account has no password yet. The owner must set/reset it from admin.' };
   }
   return null;
 }
@@ -1345,6 +1535,8 @@ function applyPasswordClaim(table, existing, body, role, identifier, meta) {
   return false;
 }
 function registerDriver(req, params, body, auth) {
+  const rl = rateLimited(registerLimiter, req.ip || '');
+  if (rl) return rl;
   const devParsed = parseDeviceId(req, body);
   if (devParsed.error) return { status: 400, error: devParsed.error };
   const name = cleanText(body.name, 120) || '';
@@ -1362,6 +1554,23 @@ function registerDriver(req, params, body, auth) {
   const existingAccount = row(
     'SELECT * FROM drivers WHERE phone=? AND vehicle_type_key=? AND is_demo=0',
     phone, vehicleType);
+  // One phone = one working captain identity: a suspended/rejected (or
+  // already approved) captain cannot evade that state by registering the
+  // same phone under a different vehicle type and getting a fresh
+  // account approved. Vehicle changes go through the admin-reviewed
+  // vehicle-change request. (Pending+pending stays allowed: nothing is
+  // decided yet and the admin sees the same phone on both.)
+  if (!existingAccount) {
+    const otherVehicle = row(
+      `SELECT status FROM drivers WHERE phone=? AND vehicle_type_key<>?
+       AND is_demo=0 AND status IN ('approved','suspended','rejected') LIMIT 1`,
+      phone, vehicleType);
+    if (otherVehicle) {
+      return { status: 409, error: 'phone_registered_other_vehicle',
+        account_status: otherVehicle.status,
+        message: 'الرقم ده متسجل كابتن بمركبة تانية. تغيير المركبة بيكون بطلب للإدارة من حسابك.' };
+    }
+  }
   if (!activeVehicleTypeRow(vehicleType) && !existingAccount) {
     return { status: 400, error: 'bad_vehicle_type' };
   }
@@ -1455,13 +1664,23 @@ route('POST', '/drivers/register', registerDriver);
 // Driver self-service (online / location). Requires the driver's own token
 // (Authorization: Bearer <token> from registration) or an admin token.
 function authorizeDriverSelf(auth, driverId) {
-  if (requireRole(auth, 'admin')) return true;
+  // Owner (bootstrap token / owner account) may act for a captain in
+  // support/testing; a HELPER may not impersonate one (presence, accept,
+  // quote, cancel as the captain = fraud with someone else's identity).
+  if (isOwner(auth)) return true;
   return auth && auth.role === 'driver' && auth.subjectId === driverId;
 }
 // Work the captain is committed to right now: a pending offer (incl. a
 // shipping quote waiting on the customer), an accepted/in-progress trip,
 // or shared seats already reserved on his vehicle. While any of these
 // exists his work mode is LOCKED — switching would strand the rider.
+// A captain already carrying a non-shared trip can never accept/quote
+// another one (double-booking), whatever stale offer he still holds.
+function driverBusyWithOtherTrip(driverId, tripId) {
+  return !!row(`SELECT 1 AS x FROM trips WHERE driver_id=? AND id<>?
+    AND kind<>'shared' AND status IN ('accepted','en_route','arrived','boarded')
+    LIMIT 1`, driverId, tripId);
+}
 function driverActiveTrip(driverId) {
   return row(`SELECT * FROM trips WHERE
       (current_offer_driver_id=? AND status='offered')
@@ -1503,7 +1722,7 @@ function setDriverWorkMode(d, mode) {
   }
   const updated = row('SELECT * FROM drivers WHERE id=?', d.id);
   if (!v.unchanged) {
-    emitToAdmins({ type: 'driver.work_mode_changed', driver: publicDriver(updated) });
+    emitToAdmins({ type: 'driver.work_mode_changed', driver: publicDriver(updated, { location: true }) });
   }
   return { driver: selfDriver(updated), ...workModeView(updated),
     work_mode_changed: !v.unchanged };
@@ -1566,13 +1785,30 @@ function updateDriverPresence(params, body, auth, req = null) {
   // without this an approved captain online in Cairo stayed registered
   // to Qus and never appeared in Cairo availability/dispatch.
   const regionId = hasCoords ? (regionForCoords(lat, lng) || d.region_id) : d.region_id;
+  // Fake-GPS mitigation: plausibility vs the previous fix. Alerts only
+  // (admin review in تنبيهات الأمان) — never reject, never auto-ban.
+  if (hasCoords) {
+    try {
+      const anomalies = gpsAnomalies(
+        d.lat != null && d.location_updated_at
+          ? { lat: d.lat, lng: d.lng, atMs: Date.parse(d.location_updated_at) }
+          : null,
+        { lat, lng,
+          accuracy: body.accuracy == null ? null : Number(body.accuracy),
+          mock: body.mock === true || body.mock_location === true ||
+            body.is_mock === true });
+      for (const alert of recordGpsAlerts(d, anomalies)) {
+        emitToAdmins({ type: 'security.alert', alert });
+      }
+    } catch { /* guard must never break presence */ }
+  }
   run('UPDATE drivers SET lat=?, lng=?, online=?, region_id=?, work_mode=?, location_updated_at=?, updated_at=? WHERE id=?',
     lat, lng, wantOnline ? 1 : 0, regionId, nextWorkMode,
     hasCoords ? nowIso() : d.location_updated_at, nowIso(), d.id);
   const updated = row('SELECT * FROM drivers WHERE id=?', d.id);
-  emitToAdmins({ type: 'driver.location', driver: publicDriver(updated) });
+  emitToAdmins({ type: 'driver.location', driver: publicDriver(updated, { location: true }) });
   if (nextWorkMode !== driverWorkMode(d)) {
-    emitToAdmins({ type: 'driver.work_mode_changed', driver: publicDriver(updated) });
+    emitToAdmins({ type: 'driver.work_mode_changed', driver: publicDriver(updated, { location: true }) });
   }
   return { driver: selfDriver(updated) };
 }
@@ -1778,14 +2014,22 @@ function availability(req, params, body, auth) {
 route('GET', '/api/v1/availability', availability);
 route('GET', '/availability', availability);
 
-// Auth / registration (OTP stubbed — see src/otp.js)
-route('POST', '/api/v1/auth/register', (req, params, body, auth) => {
+// Auth / registration (OTP: real SMS when the owner configured a
+// provider, explicit dev stub otherwise — see src/otp.js + src/sms.js)
+route('POST', '/api/v1/auth/register', async (req, params, body, auth) => {
+  const rl = rateLimited(registerLimiter, req.ip || '');
+  if (rl) return rl;
   const devParsed = parseDeviceId(req, body);
   if (devParsed.error) return { status: 400, error: devParsed.error };
   const name = cleanText(body.name, 120);
   const phone = normalizeEgyptianPhone(body.phone);
   if (!name) return { status: 400, error: 'name_required' };
   if (!phone) return { status: 400, error: 'invalid_phone' };
+  const photoProvided = body.photo !== undefined || body.photo_url !== undefined;
+  const photo = photoProvided
+    ? cleanRiderPhoto(body.photo !== undefined ? body.photo : body.photo_url)
+    : null;
+  if (photoProvided && photo === null) return { status: 400, error: 'photo_invalid' };
   const meta = { ...reqMeta(req), deviceLabel: cleanText(body.device_label, 120) || '' };
   // Phone ban list: a delete+banned rider phone never re-registers, in any
   // written form (+20 / Arabic digits normalise to the banned number).
@@ -1801,18 +2045,24 @@ route('POST', '/api/v1/auth/register', (req, params, body, auth) => {
   const isNew = !rider;
   if (!rider) {
     const id = randomUUID();
-    run('INSERT INTO riders (id, name, phone, password_hash, password_updated_at, last_login_at) VALUES (?,?,?,?,?,?)',
-      id, name, phone,
+    run('INSERT INTO riders (id, name, phone, photo, password_hash, password_updated_at, last_login_at) VALUES (?,?,?,?,?,?,?)',
+      id, name, phone, photo || null,
       body.password !== undefined ? hashPassword(body.password) : null,
       body.password !== undefined ? nowIso() : null, nowIso());
     rider = row('SELECT * FROM riders WHERE id=?', id);
   } else {
     applyPasswordClaim('riders', rider, body, 'rider', phone, meta);
-    run('UPDATE riders SET last_login_at=? WHERE id=?', nowIso(), rider.id);
+    // Name/photo refresh only after the password gate above has passed.
+    if (photoProvided)
+      run('UPDATE riders SET name=?, photo=?, last_login_at=? WHERE id=?',
+        name, photo || null, nowIso(), rider.id);
+    else
+      run('UPDATE riders SET name=?, last_login_at=? WHERE id=?',
+        name, nowIso(), rider.id);
     rider = row('SELECT * FROM riders WHERE id=?', rider.id);
   }
   rider = bindOfferDevice('rider', rider, req, body).account;
-  const otp = isNew ? requestOtp(phone, meta) : { stub: true, error: undefined };
+  const otp = isNew ? await requestOtp(phone, meta) : { stub: true, error: undefined };
   const session = issueSession('rider', rider.id, meta);
   auditAuth(isNew ? 'register' : 'login', { role: 'rider', subjectId: rider.id,
     identifier: phone, reason: isNew ? '' : 're_register', ...meta });
@@ -1823,9 +2073,12 @@ route('POST', '/api/v1/auth/register', (req, params, body, auth) => {
     existing: !isNew, account_status: rider.status || 'active',
     status_reason: rider.status_reason || '', otp_required: !otp.error, otp_available: !otp.error,
     otp_stub: otp.stub, otp_error: otp.error || undefined,
+    sms_sent: otp.sms_sent || false,
     note: otp.error
       ? 'Phone verification unavailable: no SMS provider connected and dev OTP is off. Account created, phone NOT verified.'
-      : 'Phone verification is STUBBED: no SMS is sent until a real provider is connected.' };
+      : (otp.sms_sent
+        ? 'Verification code sent by SMS.'
+        : 'Phone verification is STUBBED: no SMS is sent until a real provider is connected.') };
 });
 // Rider own account status (own token only): lets the app tell a deleted
 // account (401, token dead) from a suspended/held one with its reason,
@@ -1880,7 +2133,7 @@ route('GET', '/api/v1/offers/mine', (req, params, body, auth) => {
 route('GET', '/api/v1/riders/me/status', riderMeStatus);
 route('GET', '/riders/me/status', riderMeStatus);
 
-route('POST', '/api/v1/auth/otp/request', (req, params, body) => {
+route('POST', '/api/v1/auth/otp/request', async (req, params, body) => {
   const phone = normalizeEgyptianPhone(body.phone);
   if (!phone) return { status: 400, error: 'invalid_phone' };
   const ban = riderPhoneBan(phone);
@@ -1889,10 +2142,10 @@ route('POST', '/api/v1/auth/otp/request', (req, params, body) => {
       reason: 'phone_banned', ...reqMeta(req) });
     return phoneBannedResult(ban);
   }
-  const otp = requestOtp(phone, reqMeta(req));
+  const otp = await requestOtp(phone, reqMeta(req));
   if (otp.error) {
     return { status: otp.error === 'too_many_requests' ? 429 : 503,
-      error: otp.error, sms_sent: false, stub: true, phone };
+      error: otp.error, sms_sent: false, stub: otp.stub, phone };
   }
   return { ...otp, phone };
 });
@@ -1916,13 +2169,14 @@ route('POST', '/api/v1/auth/otp/verify', (req, params, body) => {
     if (devBound.errorResult) return devBound.errorResult;
     rider = devBound.account;
   }
-  // OTP proves phone possession only. While SMS is a dev stub with a known
-  // code, it must NEVER bypass an account password: password accounts are
-  // verified but get no session here (login with password instead).
-  const passwordProtected = !!(rider && rider.password_hash);
+  // OTP proves phone possession only. While SMS is a dev stub with a
+  // KNOWN code, it must NEVER log anyone in — not a password account
+  // (bypass) and not a legacy passwordless account (claim by phone +
+  // known code). Verified only; entry is phone + password, and a
+  // passwordless account's first password comes from the owner (admin).
   return { verified: true, rider: riderView(rider),
-    ...(rider && !passwordProtected ? issueSession('rider', rider.id, meta) : {}),
-    password_required: passwordProtected || undefined,
+    password_required: rider ? true : undefined,
+    message: rider && !rider.password_hash ? PASSWORD_CLAIM_MESSAGE : undefined,
     account_status: rider ? (rider.status || 'active') : undefined,
     status_reason: rider ? (rider.status_reason || '') : undefined, dev_stub: v.dev_stub };
 });
@@ -1953,6 +2207,7 @@ route('POST', '/api/v1/auth/login', (req, params, body) => {
   if (typeof body.password !== 'string' || !body.password) {
     return { status: 400, error: 'password_required' };
   }
+  if (body.password.length > 128) return { status: 401, error: 'invalid_credentials' };
   const meta = { ...reqMeta(req), deviceLabel: cleanText(body.device_label, 120) || '' };
   const identifier = `${role}:${phone}`;
   const lock = lockState('login', identifier, meta.ip);
@@ -1984,7 +2239,8 @@ route('POST', '/api/v1/auth/login', (req, params, body) => {
     auditAuth('login', { role, subjectId: candidates[0].id, identifier: phone,
       success: false, reason: 'password_not_set', ...meta });
     return { status: 409, error: 'password_not_set',
-      note: 'This account has no password yet. Set one via register (same phone + password) or ask the admin.' };
+      message: PASSWORD_CLAIM_MESSAGE,
+      note: 'This account has no password yet. The owner must set/reset it from admin.' };
   }
   const acct = withPassword.find((c) => verifyPassword(body.password, c.password_hash));
   if (!acct) return loginFailure(role, identifier, meta);
@@ -1998,9 +2254,11 @@ route('POST', '/api/v1/auth/login', (req, params, body) => {
 });
 route('POST', '/api/v1/auth/admin/login', (req, params, body) => {
   const username = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
-  if (!username || typeof body.password !== 'string' || !body.password) {
+  if (!username || username.length > 64 ||
+      typeof body.password !== 'string' || !body.password) {
     return { status: 400, error: 'username_and_password_required' };
   }
+  if (body.password.length > 128) return { status: 401, error: 'invalid_credentials' };
   const meta = { ...reqMeta(req), deviceLabel: cleanText(body.device_label, 120) || '' };
   const identifier = `admin:${username}`;
   const lock = lockState('login', identifier, meta.ip);
@@ -2189,6 +2447,9 @@ function setOwnPassword(req, params, body, auth) {
   if (!acct) return { status: 404, error: 'account_not_found' };
   const meta = reqMeta(req);
   if (acct.password_hash) {
+    const lock = lockState('password_change', `${auth.role}:${auth.subjectId}`, meta.ip);
+    if (lock.locked) return { status: 429, error: 'too_many_attempts',
+      retry_after_seconds: lock.retry_after_seconds };
     if (!verifyPassword(body.current_password || '', acct.password_hash)) {
       const f = recordAuthFailure('password_change', `${auth.role}:${auth.subjectId}`, meta.ip);
       auditAuth('password_change', { role: auth.role, subjectId: auth.subjectId,
@@ -2205,21 +2466,28 @@ function setOwnPassword(req, params, body, auth) {
 }
 route('POST', '/api/v1/auth/password/set', setOwnPassword);
 route('POST', '/api/v1/auth/password/change', setOwnPassword);
-// Password reset via OTP. Until a real SMS provider exists this only works
-// in explicit dev-OTP mode and says so; the admin reset endpoints below
-// are the honest recovery path in the pilot.
-route('POST', '/api/v1/auth/password/reset/request', (req, params, body) => {
+// Password reset via OTP: real SMS when a provider is configured,
+// explicit dev-OTP mode otherwise (and it says so); the admin reset
+// endpoints below are the honest recovery path while neither exists.
+route('POST', '/api/v1/auth/password/reset/request', async (req, params, body) => {
   const phone = normalizeEgyptianPhone(body.phone);
   if (!phone) return { status: 400, error: 'invalid_phone' };
-  const otp = requestOtp(phone, reqMeta(req));
+  const otp = await requestOtp(phone, reqMeta(req));
   if (otp.error) {
     return { status: otp.error === 'too_many_requests' ? 429 : 503, error: otp.error,
-      sms_sent: false, stub: true,
-      note: 'No SMS provider connected: ask the admin to reset your password.' };
+      sms_sent: false, stub: otp.stub,
+      message: PASSWORD_CLAIM_MESSAGE,
+      note: 'No SMS provider connected: the owner resets the password from admin.' };
   }
-  return { ...otp, phone, note: 'Dev stub: no SMS was sent.' };
+  return { ...otp, phone,
+    note: otp.sms_sent ? 'Verification code sent by SMS.' : 'Dev stub: no SMS was sent.' };
 });
 route('POST', '/api/v1/auth/password/reset/verify', (req, params, body) => {
+  // Password reset by SMS code is allowed ONLY with a real provider
+  // code (dev_stub:false from verifyOtp). The publicly known dev-stub
+  // code must never set a password — anyone who knows a phone number
+  // could claim the account. Without real SMS, recovery is the OWNER
+  // reset from admin (below), and the refusal says so in Arabic.
   const role = body.role === 'captain' ? 'driver' : (body.role || 'rider');
   if (!['rider', 'driver'].includes(role)) return { status: 400, error: 'bad_role' };
   const phone = normalizeEgyptianPhone(body.phone);
@@ -2228,16 +2496,31 @@ route('POST', '/api/v1/auth/password/reset/verify', (req, params, body) => {
   if (bad) return { status: 400, error: bad };
   const meta = reqMeta(req);
   const v = verifyOtp(phone, body.code, meta);
-  if (!v.ok) return { status: v.reason === 'too_many_attempts' ? 429 : 400, error: v.reason, ...v };
+  if (!v.ok) {
+    const noProvider = v.reason === 'otp_provider_not_connected';
+    return { status: v.reason === 'too_many_attempts' ? 429 : noProvider ? 503 : 400,
+      error: v.reason, ...(noProvider ? { message: PASSWORD_CLAIM_MESSAGE } : {}), ...v };
+  }
+  if (v.dev_stub) {
+    auditAuth('password_reset', { role, identifier: phone, success: false,
+      reason: 'dev_stub_code_refused', ...meta });
+    return { status: 503, error: 'otp_provider_not_connected', sms_sent: false,
+      stub: true, message: PASSWORD_CLAIM_MESSAGE,
+      note: 'Dev-stub code cannot reset a password: the owner resets it from admin.' };
+  }
   const table = role === 'rider' ? 'riders' : 'drivers';
-  const acct = row(`SELECT * FROM ${table} WHERE phone=? ORDER BY created_at LIMIT 1`, phone);
+  const vehicle = body.vehicle_type || body.vehicle_type_key;
+  const acct = role === 'driver' && vehicle
+    ? row('SELECT * FROM drivers WHERE phone=? AND vehicle_type_key=? AND is_demo=0', phone, vehicle)
+    : row(`SELECT * FROM ${table} WHERE phone=? ORDER BY created_at LIMIT 1`, phone);
   if (!acct) return { status: 404, error: 'account_not_found' };
   run(`UPDATE ${table} SET password_hash=?, password_updated_at=?, updated_at=? WHERE id=?`,
     hashPassword(body.new_password), nowIso(), nowIso(), acct.id);
   revokeAllSessions(role, acct.id);
   auditAuth('password_reset', { role, subjectId: acct.id, identifier: phone,
-    reason: 'otp_dev_stub', ...meta });
-  return { password_reset: true, dev_stub: true, note: 'All sessions revoked; log in with the new password.' };
+    reason: 'sms_otp', ...meta });
+  return { password_reset: true, dev_stub: false,
+    note: 'All sessions revoked; log in with the new password.' };
 });
 // Rider rates the captain after a completed trip (server-side, one rating
 // per trip, editable). Driver rating = average of real ratings.
@@ -2414,6 +2697,25 @@ function createTrip(req, params, body, auth) {
   if (distanceKm !== null && (!Number.isFinite(distanceKm) || distanceKm < 0 || distanceKm > 2000)) {
     return { status: 400, error: 'distance_invalid' };
   }
+  // A priced trip needs a destination or a distance. Only a voice ride
+  // (captain determines the place from the recording) may start without
+  // one; otherwise fare=null/tiny-agreed trips slip past the meter floor.
+  if (distanceKm === null && kind !== 'shared' && kind !== 'shipping' &&
+      !(kind === 'ride' && body.voice_request)) {
+    return { status: 400, error: 'destination_required' };
+  }
+  // Active-trip spam cap: one rider cannot flood every captain with
+  // parallel dispatches (orders may run several at once — cap is generous).
+  if (gate.riderId && auth && auth.role === 'rider') {
+    const activeMax = envLimit('ACTIVE_TRIP_MAX_PER_RIDER', 10);
+    const active = row(`SELECT COUNT(*) AS c FROM trips WHERE rider_id=?
+      AND status IN ('requested','offered','accepted','en_route','arrived','boarded')
+      AND (scheduled_at IS NULL OR dispatched_at IS NOT NULL)`, gate.riderId).c;
+    if (active >= activeMax) {
+      return { status: 429, error: 'too_many_active_trips', active_trips: active,
+        max_active_trips: activeMax };
+    }
+  }
   // Pricing by kind (Saleh 2026-12-13):
   //  - shipping: owner-quote only. The customer describes the cargo
   //    (type/description + weight + distance); the captain quotes; fare
@@ -2499,9 +2801,16 @@ function createTrip(req, params, body, auth) {
   // one passenger's starting share; shipping defers min-fare to the
   // accepted quote). An invalid code fails the order honestly — never
   // silently dropped, never silently full-price.
+  // Benefits (coupon / free trip) belong to the rider himself: an admin
+  // creating a trip for someone else may only spend them as the OWNER,
+  // never as a helper burning a rider's balance.
+  const benefitActorOk = (auth && auth.role === 'rider' &&
+      auth.subjectId === gate.riderId) || isOwner(auth) ||
+    (auth && auth.via === 'permissive-pilot');
   let couponCheck = null;
   if (body.coupon_code !== undefined && body.coupon_code !== null &&
       body.coupon_code !== '') {
+    if (!benefitActorOk) return { status: 403, error: 'coupon_requires_rider' };
     const basisFare = kind === 'shared' ? (priced.total ?? null) : fare;
     couponCheck = validateCoupon({ code: body.coupon_code,
       riderId: gate.riderId, kind, vehicleTypeKey: body.vehicle_type_key,
@@ -2521,7 +2830,12 @@ function createTrip(req, params, body, auth) {
   } else if (riderAcct) {
     riderAcct = ensureRiderOffer(riderAcct);
   }
-  let freePlan = planFreeTrip(riderAcct, kind, fare, useFreeTrip);
+  if (useFreeTrip === true && !benefitActorOk) {
+    return { status: 403, error: 'free_trip_requires_rider' };
+  }
+  let freePlan = benefitActorOk
+    ? planFreeTrip(riderAcct, kind, fare, useFreeTrip)
+    : { apply: false, view: riderAcct ? freeTripsView(riderAcct) : null };
   if (freePlan.error) {
     return { status: freePlan.error === 'free_trip_unavailable' ? 409 : 400,
       error: freePlan.error, reason: freePlan.reason || '',
@@ -2562,6 +2876,9 @@ function createTrip(req, params, body, auth) {
     freePlan.apply ? 0 : null);
   if (freePlan.apply) markFreeTripReserved(getTrip(id));
   if (couponCheck) reserveCouponForTrip(getTrip(id), couponCheck.coupon);
+  // A pending scheduled-cancel penalty rides on this next trip's fare
+  // (server-attached; released back to pending if it never completes).
+  const penaltyAttachedEgp = attachPendingPenalties(getTrip(id));
   // Dispatch now — or, for a scheduled booking, offerNextDriver honestly
   // holds it until its time and the sweeper dispatches it then. The
   // coupon hold rides along either way (released if it ends no_driver).
@@ -2572,7 +2889,8 @@ function createTrip(req, params, body, auth) {
   const view = publicTrip(trip);
   return { status: 201, trip: view, offer: offered,
     coupon: view.coupon, discount_egp: view.discount_egp,
-    payable_egp: view.payable_egp,
+    payable_egp: view.payable_egp, penalty_egp: view.penalty_egp,
+    amount_due_egp: view.amount_due_egp,
     peak_alerts: peakAlertsPayload({ regionId, kind,
       vehicleTypeKey: body.vehicle_type_key,
       qusRegionId: qusRegionId() }).active_alerts,
@@ -2632,8 +2950,8 @@ route('GET', '/api/v1/trips/:id', (req, params, body, auth) => {
       !tripParticipant(t, auth)) {
     return { status: 403, error: 'not_your_trip' };
   }
-  const driver = t.driver_id ? publicDriver(row('SELECT * FROM drivers WHERE id=?', t.driver_id)) : null;
-  const offeredDriver = t.current_offer_driver_id ? publicDriver(row('SELECT * FROM drivers WHERE id=?', t.current_offer_driver_id)) : null;
+  const driver = t.driver_id ? publicDriver(row('SELECT * FROM drivers WHERE id=?', t.driver_id), { location: true }) : null;
+  const offeredDriver = t.current_offer_driver_id ? publicDriver(row('SELECT * FROM drivers WHERE id=?', t.current_offer_driver_id), { location: true }) : null;
   return { trip: publicTrip(t), driver, offered_driver: offeredDriver,
     confirmations: all('SELECT * FROM trip_confirmations WHERE trip_id=? ORDER BY created_at', t.id) };
 });
@@ -2676,15 +2994,27 @@ function submitShippingQuote(trip, driverId, body, auth) {
   if (maint) return { ...maint, trip: publicTrip(trip) };
   const raw = body.quote_price ?? body.price_egp ?? body.amount_egp ?? body.price;
   const price = parseMoney(raw);
-  if (!Number.isFinite(price) || price <= 0 || price > 1000000) {
+  if (!Number.isFinite(price) || price < 1 || price > 1000000) {
     return { status: 400, error: 'quote_price_invalid', trip: publicTrip(trip) };
   }
+  if (trip.quote_status === 'pending_customer') {
+    // The customer is deciding on THIS price; the captain cannot
+    // bait-switch it under him. A destination move invalidates the
+    // quote first (quote_status=''), and only then may he re-quote.
+    return { status: 409, error: 'quote_already_submitted', trip: publicTrip(trip),
+      quote: shippingQuoteView(trip) };
+  }
   const ts = nowIso();
+  // Bounded decision window (never held forever): at least the offer
+  // timeout, at most 5 minutes for the customer to decide; on expiry
+  // the request passes to the next captain like any stale offer.
+  const quoteExpires = new Date(Date.now() +
+    Math.min(5 * 60 * 1000, Math.max(offerTimeoutMs(), 60 * 1000))).toISOString();
   run(`UPDATE trips SET quote_price=?, quote_status='pending_customer',
       quote_driver_id=?, quote_submitted_at=?, quote_responded_at=NULL,
-      offer_status='quote_pending_customer', offer_expires_at=NULL,
+      offer_status='quote_pending_customer', offer_expires_at=?,
       fare=NULL, pricing_mode='owner_quote', updated_at=? WHERE id=?`,
-    round2(price), driverId, ts, ts, trip.id);
+    round2(price), driverId, ts, quoteExpires, ts, trip.id);
   const t = getTrip(trip.id);
   const view = publicTrip(t);
   emitToTrip(t.id, { type: 'trip.quote_submitted', trip: view, quote: view.quote });
@@ -2710,6 +3040,11 @@ route('POST', '/api/v1/trips/:id/quote', (req, params, body, auth) => {
       isRetiredVehicleType(trip.vehicle_type_key)) {
     return { status: 409, error: 'driver_unavailable', trip: publicTrip(trip) };
   }
+  if (driverBusyWithOtherTrip(driverId, trip.id)) {
+    run("UPDATE trips SET offer_status='driver_busy', updated_at=? WHERE id=?", nowIso(), trip.id);
+    const next = offerNextDriver(getTrip(trip.id));
+    return { status: 409, error: 'driver_busy', trip: publicTrip(getTrip(trip.id)), next_offer: next };
+  }
   if (driverWorkMode(driver) !== WORK_MODE_BY_KIND[trip.kind]) {
     // Mode is locked while an offer is pending, so this is only a stale/
     // manual row: pass the request on instead of quoting out of mode.
@@ -2720,7 +3055,7 @@ route('POST', '/api/v1/trips/:id/quote', (req, params, body, auth) => {
   return submitShippingQuote(trip, driverId, body, auth);
 });
 route('POST', '/api/v1/trips/:id/quote/respond', (req, params, body, auth) => {
-  const trip = getTrip(params.id);
+  const trip = expireOfferIfNeeded(getTrip(params.id));
   if (!trip) return { status: 404, error: 'trip_not_found' };
   if (trip.kind !== 'shipping') {
     return { status: 400, error: 'quote_only_for_shipping', trip: publicTrip(trip) };
@@ -2736,11 +3071,16 @@ route('POST', '/api/v1/trips/:id/quote/respond', (req, params, body, auth) => {
   const decision = body.decision === 'accepted' ? 'accept'
     : body.decision === 'rejected' ? 'reject' : body.decision;
   if (decision === 'accept') {
+    if (driverBusyWithOtherTrip(trip.quote_driver_id, trip.id)) {
+      run("UPDATE trips SET offer_status='driver_busy', updated_at=? WHERE id=?", nowIso(), trip.id);
+      const next = offerNextDriver(getTrip(trip.id));
+      return { status: 409, error: 'driver_busy', trip: publicTrip(getTrip(trip.id)), next_offer: next };
+    }
     const ts = nowIso();
     run(`UPDATE trips SET status='accepted', offer_status='accepted',
         driver_id=?, fare=?, agreed_price=?, quote_status='accepted',
-        quote_responded_at=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
-      trip.quote_driver_id, trip.quote_price, trip.quote_price, ts, ts, trip.id);
+        quote_responded_at=?, accepted_at=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
+      trip.quote_driver_id, trip.quote_price, trip.quote_price, ts, ts, ts, trip.id);
     if (trip.coupon_code) refreshTripDiscount(trip.id);
     const t = getTrip(trip.id);
     const view = publicTrip(t);
@@ -2825,6 +3165,12 @@ route('POST', '/api/v1/trips/:id/offer/respond', (req, params, body, auth) => {
     return { status: 403, error: sub.enforcement.reason, subscription: sub,
       trip: publicTrip(getTrip(trip.id)), next_offer: next };
   }
+  if ((body.decision === 'accept' || body.decision === 'quote') &&
+      trip.kind !== 'shared' && driverBusyWithOtherTrip(body.driver_id, trip.id)) {
+    run("UPDATE trips SET offer_status='driver_busy', updated_at=? WHERE id=?", nowIso(), trip.id);
+    const next = offerNextDriver(getTrip(trip.id));
+    return { status: 409, error: 'driver_busy', trip: publicTrip(getTrip(trip.id)), next_offer: next };
+  }
   if (body.decision === 'quote') {
     return submitShippingQuote(trip, body.driver_id, body, auth);
   }
@@ -2838,8 +3184,8 @@ route('POST', '/api/v1/trips/:id/offer/respond', (req, params, body, auth) => {
           ? 'quote_pending_customer' : 'owner_quote_required',
         trip: publicTrip(trip), quote: shippingQuoteView(trip) };
     }
-    run(`UPDATE trips SET status='accepted', offer_status='accepted', driver_id=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
-      body.driver_id, nowIso(), trip.id);
+    run(`UPDATE trips SET status='accepted', offer_status='accepted', driver_id=?, accepted_at=?, offer_expires_at=NULL, updated_at=? WHERE id=?`,
+      body.driver_id, nowIso(), nowIso(), trip.id);
     const t = getTrip(trip.id);
     notifyTripEvent(t, 'السواق قبل طلبك', 'السواق في الطريق إليك.');
     broadcastTrip(t);
@@ -2874,7 +3220,7 @@ route('POST', '/api/v1/trips/:id/retry-offer', (req, params, body, auth) => {
   if (trip.free_trip && trip.free_trip_status === 'released' && trip.rider_id &&
       !trip.coupon_code) {
     const riderAcct = ensureRiderOffer(row('SELECT * FROM riders WHERE id=?', trip.rider_id));
-    const plan = planFreeTrip(riderAcct, trip.kind, trip.original_fare_egp, undefined);
+    const plan = planFreeTrip(riderAcct, trip.kind, trip.original_fare_egp, true); // rider already chose it
     if (plan.apply) {
       run(`UPDATE trips SET fare=0, discount_egp=?, payable_egp=0,
            free_trip_status='reserved',
@@ -2892,6 +3238,7 @@ route('POST', '/api/v1/trips/:id/retry-offer', (req, params, body, auth) => {
   const afterFree = getTrip(trip.id);
   const couponRetry = afterFree.free_trip_status === 'reserved'
     ? null : reactivateCouponForTrip(afterFree);
+  attachPendingPenalties(getTrip(trip.id)); // penalty rides the retry too
   const next = offerNextDriver(getTrip(trip.id));
   const retryRider = trip.rider_id
     ? row('SELECT * FROM riders WHERE id=?', trip.rider_id) : null;
@@ -2912,7 +3259,7 @@ route('POST', '/api/v1/trips/:id/progress', (req, params, body, auth) => {
   // while the rider is already boarded may still complete that one trip.
   const isAssignedDriver = auth && auth.role === 'driver' &&
     trip.driver_id && auth.subjectId === trip.driver_id;
-  if (!isAssignedDriver && !(auth && auth.role === 'admin') &&
+  if (!isAssignedDriver && !isOwner(auth) &&
       !(auth && auth.via === 'permissive-pilot' && trip.driver_id)) {
     return { status: 403, error: 'not_your_trip' };
   }
@@ -2921,6 +3268,14 @@ route('POST', '/api/v1/trips/:id/progress', (req, params, body, auth) => {
   const nextIdx = PROGRESS_ORDER.indexOf(body.status);
   if (nextIdx < curIdx) return { status: 409, error: 'progress_backwards', trip: publicTrip(trip) };
   if (nextIdx === curIdx) return { trip: publicTrip(trip), idempotent: true };
+  // No skipping: accepted -> completed would fake a finished trip
+  // (earnings, trips_count, free-trip consumption) without the rider
+  // ever boarding. Each step is taken in order; the captain app queues
+  // every step offline and replays them in order.
+  if (nextIdx > curIdx + 1) {
+    return { status: 409, error: 'progress_skip', trip: publicTrip(trip),
+      expected_status: PROGRESS_ORDER[curIdx + 1] || null };
+  }
   run('UPDATE trips SET status=?, updated_at=? WHERE id=?', body.status, nowIso(), trip.id);
   if (body.status === 'completed') syncCouponForTrip(getTrip(trip.id));
   if (body.status === 'completed' && trip.driver_id) {
@@ -2941,6 +3296,12 @@ route('POST', '/api/v1/trips/:id/cancel', (req, params, body, auth) => {
   if (!trip) return { status: 404, error: 'trip_not_found' };
   if (!tripParticipant(trip, auth)) return { status: 403, error: 'not_your_trip' };
   if (trip.status === 'completed' || trip.status === 'cancelled') return { status: 409, error: 'trip_ended', trip: publicTrip(trip) };
+  // A captain never kills the rider's trip through the generic cancel:
+  // an offered captain rejects (offer/respond), an assigned captain
+  // captain-cancels (recorded + re-dispatched). Only rider/admin end it.
+  if (auth && auth.role === 'driver') {
+    return { status: 409, error: 'use_captain_cancel', trip: publicTrip(trip) };
+  }
   // Rider already in the vehicle: the captain cannot cancel mid-ride and
   // strand him; the rider's own cancel right stays (settled rule).
   if (trip.status === 'boarded' && auth && auth.role === 'driver') {
@@ -2948,9 +3309,31 @@ route('POST', '/api/v1/trips/:id/cancel', (req, params, body, auth) => {
   }
   const cancelledBy = auth && auth.role === 'admin' ? 'admin'
     : auth && auth.role === 'driver' ? 'driver' : 'rider';
+  // Cancel penalties (Saleh): scheduled booking free within 1h after
+  // booking then 25%; immediate trip free before captain acceptance
+  // and within 10 minutes after it, then 5%. Paid on the NEXT trip.
+  // The cancel is refused until the app shows the amount and he
+  // confirms it; admin cancels never penalize the rider.
+  const penaltyQuote = cancelledBy === 'rider'
+    ? cancelPenaltyQuote(trip) : null;
+  if (penaltyQuote && body?.confirm_penalty !== true) {
+    return { status: 409, error: 'penalty_confirmation_required',
+      penalty: penaltyQuote, penalty_egp: penaltyQuote.amount_egp,
+      message: penaltyQuote.kind === 'immediate_cancel'
+        ? `عدّت ١٠ دقائق على قبول الكابتن وانت مستنيه، فإلغاء المشوار دلوقتي عليه غرامة ${String(penaltyQuote.amount_egp).replace(/[0-9]/g,(d)=>'٠١٢٣٤٥٦٧٨٩'[Number(d)])} جنيه (٥٪ من الأجرة)، هتتضاف على مشوارك الجاي.`
+        : `عدّت ساعة على حجزك، فإلغاء الحجز دلوقتي عليه غرامة ${String(penaltyQuote.amount_egp).replace(/[0-9]/g,(d)=>'٠١٢٣٤٥٦٧٨٩'[Number(d)])} جنيه (ربع الأجرة)، هتتضاف على مشوارك الجاي.`,
+      trip: publicTrip(trip) };
+  }
   run(`UPDATE trips SET status='cancelled', cancelled_by=?, current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`, cancelledBy, nowIso(), trip.id);
   syncCouponForTrip(getTrip(trip.id)); // coupon hold released, eligibility kept
   settleFreeTrip(getTrip(trip.id), 'released'); // free trip back to the rider
+  releaseAttachedPenalties(trip.id); // carried penalty back to pending
+  const penalty = penaltyQuote
+    ? createPenaltyForCancelledTrip(getTrip(trip.id), penaltyQuote) : null;
+  if (penalty) {
+    emitToAdmins({ type: 'penalty.created', penalty,
+      trip: publicTrip(getTrip(trip.id)) });
+  }
   const t = getTrip(trip.id);
   notifyTripEvent(t, 'تم إلغاء المشوار', 'ألغيت المشوار بنفسك.');
   broadcastTrip(t);
@@ -2958,7 +3341,10 @@ route('POST', '/api/v1/trips/:id/cancel', (req, params, body, auth) => {
   if (t.kind === 'shared' && t.driver_id) refreshSharedGroup(t.driver_id);
   const cancelRider = t.rider_id
     ? row('SELECT * FROM riders WHERE id=?', t.rider_id) : null;
-  return { trip: publicTrip(getTrip(trip.id)),
+  return { trip: publicTrip(getTrip(trip.id)), penalty,
+    penalty_egp: penalty ? penalty.amount_egp : 0,
+    pending_penalty_total_egp: cancelRider
+      ? pendingPenaltyTotal(cancelRider.id) : 0,
     ...(cancelRider ? { free_trips: freeTripsView(cancelRider) } : {}) };
 });
 // Captain cancel (Saleh): the ASSIGNED captain cancels his acceptance —
@@ -2996,7 +3382,7 @@ function captainCancelTrip(req, params, body, auth) {
        offer_status='captain_cancelled', offered_driver_ids=?,
        captain_cancel_count=COALESCE(captain_cancel_count,0)+1,
        quote_price=NULL, quote_status='', quote_driver_id=NULL,
-       quote_submitted_at=NULL, quote_responded_at=NULL,
+       quote_submitted_at=NULL, quote_responded_at=NULL, accepted_at=NULL,
        fare=CASE WHEN kind='shipping' THEN NULL ELSE fare END,
        updated_at=? WHERE id=?`,
     JSON.stringify(offered), nowIso(), trip.id);
@@ -3241,6 +3627,8 @@ route('POST', '/api/v1/trips/:id/messages/read', chatReceiptRoute(true));
 route('POST', '/api/v1/trips/:id/messages/:messageId/delivered', chatReceiptRoute(false));
 route('POST', '/api/v1/trips/:id/messages/:messageId/read', chatReceiptRoute(true));
 route('POST', '/api/v1/trips/:id/messages', (req, params, body, auth) => {
+  const rl = rateLimited(chatLimiter, `${auth?.subjectId || 'anon'}:${req.ip || ''}`);
+  if (rl) return rl;
   const trip = getTrip(params.id);
   if (!trip) return { status: 404, error: 'trip_not_found' };
   if (!['text', 'voice', 'photo'].includes(body.kind)) return { status: 400, error: 'bad_kind' };
@@ -3361,10 +3749,19 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
   if (body.driver_id !== undefined && body.driver_id !== null && body.driver_id !== '') {
     sharedDriver = typeof body.driver_id === 'string'
       ? row('SELECT * FROM drivers WHERE id=? AND is_demo=0', body.driver_id) : null;
+    const sharedEligible = sharedDriver && eligibleDrivers({
+      vehicleTypeKey: sharedType, regionId: body.region_id || qusRegionId(),
+      kind: 'shared', riderId: gate.riderId })
+      .some((d) => d.id === sharedDriver.id);
     if (!sharedDriver || sharedDriver.status !== 'approved' ||
         sharedDriver.vehicle_type_key !== sharedType ||
         driverWorkMode(sharedDriver) !== 'microbus_trips' ||
-        isBlockedPair(gate.riderId, sharedDriver.id)) {
+        complaintPairBlocked(sharedDriver.id, gate.riderId) ||
+        isBlockedPair(gate.riderId, sharedDriver.id) ||
+        // Offline / stale-GPS / subscription-blocked captains take no
+        // seats (subscription bypass via the shared path is closed).
+        // Admin-created seat for support stays possible for the owner.
+        (!sharedEligible && !isOwner(auth))) {
       // Blocked pair answers exactly like any unavailable captain —
       // neither side learns from this who blocked whom.
       return { status: 400, error: 'driver_not_available' };
@@ -3398,6 +3795,8 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
   }
   const sharedDistance = clientKm === null ? straightKm
     : straightKm === null ? clientKm : Math.max(clientKm, straightKm);
+  // Shared seats may start without a destination (route fills later);
+  // an agreed total is still floored at flag-fall by fareFor.
   // The vehicle TOTAL: meter total for the distance, or an agreed_price
   // understood as the total (validated as a total). Nobody is charged the
   // total alone — fare is total/passenger_count, refreshed on every join.
@@ -3411,6 +3810,10 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
   let sharedCouponCheck = null;
   if (body.coupon_code !== undefined && body.coupon_code !== null &&
       body.coupon_code !== '') {
+    if (!((auth && auth.role === 'rider' && auth.subjectId === gate.riderId) ||
+        isOwner(auth) || (auth && auth.via === 'permissive-pilot'))) {
+      return { status: 403, error: 'coupon_requires_rider' };
+    }
     sharedCouponCheck = validateCoupon({ code: body.coupon_code,
       riderId: gate.riderId, kind: 'shared', vehicleTypeKey: sharedType,
       regionId, fare: priced.total ?? null });
@@ -3432,12 +3835,14 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
   if (sharedCouponCheck) {
     reserveCouponForTrip(getTrip(id), sharedCouponCheck.coupon);
   }
+  attachPendingPenalties(getTrip(id)); // penalty rides any next transaction
   // Joining the vehicle re-splits the total for everyone already seated
   // (and re-caps this seat's coupon discount to its new share).
   if (sharedDriver) refreshSharedGroup(sharedDriver.id);
   const view = publicTrip(getTrip(id));
   return { status: 201, trip: view, coupon: view.coupon,
     discount_egp: view.discount_egp, payable_egp: view.payable_egp,
+    penalty_egp: view.penalty_egp, amount_due_egp: view.amount_due_egp,
     total: view.total,
     per_passenger: view.per_passenger, passenger_count: view.passenger_count,
     fare_split: view.fare_split };
@@ -4200,6 +4605,8 @@ function insertComplaint({ sourceRole, sourceId, sourceName, sourcePhone, riderI
 function captainComplaint(req, params, body, auth) {
   const d = driverFromAuth(auth);
   if (!d) return { status: 403, error: 'driver_token_required' };
+  const rl = rateLimited(complaintLimiter, `driver:${d.id}:${req.ip || ''}`);
+  if (rl) return rl;
   const type = cleanText(body.type, 40);
   const description = cleanLongText(body.description, 2000);
   if (!CAPTAIN_COMPLAINT_TYPES.includes(type)) {
@@ -4279,14 +4686,28 @@ route('POST', '/api/v1/complaints', (req, params, body, auth) => {
   if (!type || !description || !phone) {
     return { status: 400, error: 'type_description_and_phone_required' };
   }
+  const rl = rateLimited(complaintLimiter,
+    `${auth?.role || 'anon'}:${auth?.subjectId || ''}:${req.ip || ''}`);
+  if (rl) return rl;
+  // An admin filing AS a named rider is impersonation: owner only.
+  if (auth && auth.role === 'admin' && body.rider_id && !isOwner(auth)) {
+    return { status: 403, error: 'owner_only' };
+  }
   const riderId = auth && auth.role === 'rider' ? auth.subjectId
     : (typeof body.rider_id === 'string' && body.rider_id.length <= 80 ? body.rider_id : null);
-  const rider = riderId ? row('SELECT id, name FROM riders WHERE id=?', riderId) : null;
+  const rider = riderId ? row('SELECT id, name, phone FROM riders WHERE id=?', riderId) : null;
   if (riderId && !rider) {
     return { status: 400, error: 'rider_not_found' };
   }
+  // Source phone comes from the account, never a body claim: a rider
+  // cannot file a complaint under someone else's number.
+  const sourcePhone = auth && auth.role === 'rider' && rider
+    ? (normalizeEgyptianPhone(rider.phone) || phone) : phone;
+  if (auth && auth.role === 'rider' && rider && phone !== sourcePhone) {
+    return { status: 400, error: 'phone_mismatch' };
+  }
   return insertComplaint({ sourceRole: 'rider', sourceId: riderId,
-    sourceName: rider ? rider.name || '' : '', sourcePhone: phone,
+    sourceName: rider ? rider.name || '' : '', sourcePhone,
     riderId, type, description });
 });
 route('GET', '/api/v1/complaints', (req, params, body, auth) => {
@@ -4334,7 +4755,7 @@ function likedPostIds(auth) {
 }
 route('GET', '/api/v1/feed/posts', (req, params, body, auth) => {
   const liked = likedPostIds(auth);
-  return { posts: all('SELECT * FROM feed_posts ORDER BY created_at DESC')
+  return { posts: all('SELECT * FROM feed_posts ORDER BY created_at DESC LIMIT 100')
     .map((post) => feedPostView(post, auth, liked)) };
 });
 function insertFeedPost({ authorRole, authorId, authorName, kind, title, postBody, photoMeta }) {
@@ -4369,6 +4790,8 @@ function captainFeedPost(req, params, body, auth) {
   if (!title || !postBody || photoMeta === null) {
     return { status: 400, error: 'title_and_body_required' };
   }
+  const rl = rateLimited(captainFeedLimiter, `driver:${d.id}`);
+  if (rl) return rl;
   const out = insertFeedPost({ authorRole: 'captain', authorId: d.id,
     authorName: d.name || '', kind, title, postBody, photoMeta });
   if (out.error) return out;
@@ -4653,6 +5076,16 @@ function adminSetSubscription(req, params, body, auth) {
   } else if (body.months !== undefined && monthlyPriceEgp() !== null) {
     amount = monthlyPriceEgp(); // snapshot of the admin-set monthly price
   }
+  // Penalty cash the captain collected for the admin credits his
+  // subscription: consume the balance against this renewal's amount.
+  const creditBalance = round2(d.subscription_credit_egp || 0);
+  const creditApplied = amount && amount > 0
+    ? Math.min(creditBalance, amount) : 0;
+  if (creditApplied > 0) {
+    run(`UPDATE drivers SET subscription_credit_egp=
+        COALESCE(subscription_credit_egp,0)-?, updated_at=? WHERE id=?`,
+      creditApplied, nowIso(), d.id);
+  }
   const plan = amount && amount > 0 ? 'paid' : 'admin_grant';
   const startedAt = d.subscription_expires_at &&
       new Date(d.subscription_expires_at).getTime() > Date.now()
@@ -4666,7 +5099,9 @@ function adminSetSubscription(req, params, body, auth) {
     days: body.days ?? null, reason });
   emitToAdmins({ type: 'driver.subscription_updated', driver_id: d.id,
     subscription: subscriptionView(updated) });
-  return { driver: adminDriver(updated), subscription: subscriptionView(updated) };
+  return { driver: adminDriver(updated), subscription: subscriptionView(updated),
+    subscription_credit_applied_egp: creditApplied,
+    amount_due_egp: amount == null ? null : round2(amount - creditApplied) };
 }
 route('POST', '/api/v1/admin/drivers/:id/subscription', adminSetSubscription);
 route('POST', '/admin/drivers/:id/subscription', adminSetSubscription);
@@ -4896,7 +5331,9 @@ route('GET', '/api/v1/admin/accounts', (req, params, body, auth) => {
 route('POST', '/api/v1/admin/accounts', (req, params, body, auth) => {
   if (!isOwner(auth)) return { status: 403, error: 'owner_only' };
   const role = body.role === undefined ? 'helper' : body.role;
-  if (!['owner', 'helper'].includes(role)) return { status: 400, error: 'bad_role' };
+  // One owner only (Saleh): new accounts are helpers; a second owner can
+  // never be minted through account management.
+  if (role !== 'helper') return { status: 400, error: 'bad_role' };
   return createAdminAccount(body, role, auth.subjectId, reqMeta(req));
 });
 function adminAccountAction(action) {
@@ -4905,20 +5342,45 @@ function adminAccountAction(action) {
     const acct = row('SELECT * FROM admin_accounts WHERE id=?', params.id);
     if (!acct) return { status: 404, error: 'admin_account_not_found' };
     const meta = reqMeta(req);
-    const owners = row("SELECT COUNT(*) AS c FROM admin_accounts WHERE role='owner' AND status='active'").c;
-    if (action === 'suspend' || action === 'delete') {
-      if (acct.id === auth.subjectId) return { status: 403, error: 'cannot_touch_own_account' };
-      if (acct.role === 'owner' && owners <= 1) return { status: 403, error: 'last_owner_protected' };
+    // The owner account is untouchable through account management — by a
+    // helper (owner_only above) and by anyone else too: no suspend /
+    // delete / kick / reset-password / edit on the owner. He changes his
+    // own password through the self-service password route.
+    if (acct.role === 'owner') return { status: 403, error: 'owner_protected' };
+    if ((action === 'suspend' || action === 'delete') && acct.id === auth.subjectId) {
+      return { status: 403, error: 'cannot_touch_own_account' };
     }
     if (action === 'suspend') {
       run("UPDATE admin_accounts SET status='suspended', updated_at=? WHERE id=?", nowIso(), acct.id);
       revokeAllSessions('admin', acct.id); // kick: sessions die now
+      closeAdminSockets(acct.id, 'account_suspended');
     } else if (action === 'activate') {
       run("UPDATE admin_accounts SET status='active', updated_at=? WHERE id=?", nowIso(), acct.id);
-    } else if (action === 'kick') {
+    } else if (action === 'kick' || action === 'disconnect') {
+      // Disconnect his admin app from the server: every session token
+      // revoked AND every live socket closed, account itself untouched.
       revokeAllSessions('admin', acct.id);
+      closeAdminSockets(acct.id, 'disconnected_by_owner');
+    } else if (action === 'edit') {
+      const name = body.name === undefined ? acct.name : cleanText(body.name, 120);
+      if (!name) return { status: 400, error: 'name_required' };
+      let username = acct.username;
+      if (body.username !== undefined) {
+        username = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+        if (!validUsername(username)) return { status: 400, error: 'username_invalid' };
+        const taken = row('SELECT id FROM admin_accounts WHERE username=? AND id<>?', username, acct.id);
+        if (taken) return { status: 409, error: 'username_taken' };
+      }
+      let phone = acct.phone;
+      if (body.phone !== undefined) {
+        phone = body.phone ? normalizeEgyptianPhone(body.phone) : null;
+        if (body.phone && !phone) return { status: 400, error: 'invalid_phone' };
+      }
+      run('UPDATE admin_accounts SET name=?, username=?, phone=?, updated_at=? WHERE id=?',
+        name, username, phone, nowIso(), acct.id);
     } else if (action === 'delete') {
       revokeAllSessions('admin', acct.id);
+      closeAdminSockets(acct.id, 'account_deleted');
       run('DELETE FROM auth_tokens WHERE role=? AND subject_id=?', 'admin', acct.id);
       run('DELETE FROM admin_accounts WHERE id=?', acct.id);
       auditAuth('admin_account_delete', { role: 'admin', subjectId: acct.id,
@@ -4930,15 +5392,283 @@ function adminAccountAction(action) {
       run('UPDATE admin_accounts SET password_hash=?, password_updated_at=?, updated_at=? WHERE id=?',
         hashPassword(body.new_password || body.password), nowIso(), nowIso(), acct.id);
       revokeAllSessions('admin', acct.id);
+      closeAdminSockets(acct.id, 'password_reset_by_owner');
     }
     auditAuth(`admin_account_${action.replace('-', '_')}`, { role: 'admin',
       subjectId: acct.id, identifier: acct.username, reason: `by=${auth.subjectId}`, ...meta });
     return { admin: adminAccountView(row('SELECT * FROM admin_accounts WHERE id=?', acct.id)) };
   };
 }
-for (const action of ['suspend', 'activate', 'delete', 'kick', 'reset-password']) {
+for (const action of ['suspend', 'activate', 'delete', 'kick', 'disconnect', 'edit', 'reset-password']) {
   route('POST', `/api/v1/admin/accounts/:id/${action}`, adminAccountAction(action));
 }
+// ---------- owner powers: private notifications + helper<->owner messages ----------
+// Rules (Saleh, server-enforced): the owner controls helper accounts and
+// may send a private notification to ONE helper individually. Nobody —
+// helper or owner — sends a notification TO the owner, and nobody edits /
+// disables / deletes / disconnects the owner (adminAccountAction above).
+// Helpers reach the owner only through complaints/contact messages; the
+// owner replies to that helper. A helper sees only his own notifications
+// and his own message thread.
+function ownerAdminId() {
+  const o = row("SELECT id FROM admin_accounts WHERE role='owner' ORDER BY created_at LIMIT 1");
+  return o ? o.id : 'admin'; // bootstrap-token owner identity
+}
+function adminDisplayName(auth) {
+  if (!auth) return '';
+  if (auth.subjectId === 'admin') return 'المالك';
+  const a = row('SELECT name FROM admin_accounts WHERE id=?', auth.subjectId);
+  return a ? a.name : '';
+}
+function adminNotificationView(n) { return n ? { ...n } : null; }
+function adminMessageView(m) { return m ? { ...m } : null; }
+// Owner -> ONE helper, private. Targeting the owner (or 'admin') is refused
+// for everyone, including the owner himself.
+route('POST', '/api/v1/admin/accounts/:id/notify', (req, params, body, auth) => {
+  if (!isOwner(auth)) return { status: 403, error: 'owner_only' };
+  if (params.id === 'admin' || params.id === 'owner') {
+    return { status: 403, error: 'owner_protected' };
+  }
+  const acct = row('SELECT * FROM admin_accounts WHERE id=?', params.id);
+  if (!acct) return { status: 404, error: 'admin_account_not_found' };
+  if (acct.role === 'owner') return { status: 403, error: 'owner_protected' };
+  const title = cleanText(body.title, 160);
+  const text = body.body === undefined ? '' : cleanLongText(body.body, 2000);
+  if (!title) return { status: 400, error: 'title_required' };
+  if (text === null) return { status: 400, error: 'body_invalid' };
+  const id = randomUUID();
+  run(`INSERT INTO admin_notifications
+         (id, recipient_admin_id, sender_admin_id, sender_name, title, body)
+       VALUES (?,?,?,?,?,?)`,
+    id, acct.id, auth.subjectId, adminDisplayName(auth), title, text);
+  const notification = adminNotificationView(
+    row('SELECT * FROM admin_notifications WHERE id=?', id));
+  const delivered = emitToAdminAccount(acct.id,
+    { type: 'admin.notification', notification });
+  auditAuth('admin_notification_send', { role: 'admin', subjectId: acct.id,
+    identifier: acct.username, reason: `by=${auth.subjectId}`, ...reqMeta(req) });
+  return { status: 201, notification, delivered_live: delivered };
+});
+// Own inbox only: a helper reads notifications addressed to him; the owner
+// reads back what he sent (never anything addressed to him — none exists).
+route('GET', '/api/v1/admin/security-alerts', (req, params, body, auth) => {
+  if (!auth || auth.role !== 'admin') return { status: 403, error: 'admin_required' };
+  return { security_alerts: listSecurityAlerts(Number(req.query.limit) || 100) };
+});
+route('GET', '/api/v1/admin/notifications', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
+  const rows = isOwner(auth)
+    ? all(`SELECT * FROM admin_notifications WHERE sender_admin_id IN (?, 'admin')
+           ORDER BY created_at DESC, rowid DESC LIMIT ?`, auth.subjectId, limit)
+    : all(`SELECT * FROM admin_notifications WHERE recipient_admin_id=?
+           ORDER BY created_at DESC, rowid DESC LIMIT ?`, auth.subjectId, limit);
+  const unread = isOwner(auth) ? 0
+    : row(`SELECT COUNT(*) AS c FROM admin_notifications
+           WHERE recipient_admin_id=? AND read_at IS NULL`, auth.subjectId).c;
+  return { notifications: rows.map(adminNotificationView), unread };
+});
+route('POST', '/api/v1/admin/notifications/:id/read', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const n = row('SELECT * FROM admin_notifications WHERE id=?', params.id);
+  if (!n || n.recipient_admin_id !== auth.subjectId) {
+    return { status: 404, error: 'notification_not_found' };
+  }
+  if (!n.read_at) {
+    run('UPDATE admin_notifications SET read_at=? WHERE id=?', nowIso(), n.id);
+  }
+  return { notification: adminNotificationView(
+    row('SELECT * FROM admin_notifications WHERE id=?', n.id)) };
+});
+// Helper -> owner complaint/contact. The recipient is ALWAYS the owner,
+// derived server-side; a body-supplied recipient is never trusted.
+route('POST', '/api/v1/admin/messages', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  if (isOwner(auth)) {
+    return { status: 400, error: 'owner_replies_instead',
+      note: 'Owner replies to a helper message via /admin/messages/:id/reply.' };
+  }
+  const kind = body.kind === undefined ? 'contact' : body.kind;
+  if (!['complaint', 'contact'].includes(kind)) {
+    return { status: 400, error: 'bad_kind' };
+  }
+  const subject = body.subject === undefined ? '' : cleanText(body.subject, 160);
+  const text = cleanLongText(body.body, 4000);
+  if (subject === null) return { status: 400, error: 'subject_invalid' };
+  if (!text) return { status: 400, error: 'body_required' };
+  const to = ownerAdminId();
+  const id = randomUUID();
+  run(`INSERT INTO admin_messages
+         (id, from_admin_id, to_admin_id, from_name, kind, subject, body)
+       VALUES (?,?,?,?,?,?,?)`,
+    id, auth.subjectId, to, adminDisplayName(auth), kind, subject || '', text);
+  const message = adminMessageView(row('SELECT * FROM admin_messages WHERE id=?', id));
+  // Live to the owner's sockets (account id and/or bootstrap identity).
+  emitToAdminAccount(to, { type: 'admin.message', message });
+  if (to !== 'admin') emitToAdminAccount('admin', { type: 'admin.message', message });
+  auditAuth('admin_message_send', { role: 'admin', subjectId: auth.subjectId,
+    reason: `kind=${kind} to=owner`, ...reqMeta(req) });
+  return { status: 201, message };
+});
+// Owner reply -> that one helper (parent must be a helper->owner message).
+route('POST', '/api/v1/admin/messages/:id/reply', (req, params, body, auth) => {
+  if (!isOwner(auth)) return { status: 403, error: 'owner_only' };
+  const parent = row('SELECT * FROM admin_messages WHERE id=?', params.id);
+  if (!parent) return { status: 404, error: 'message_not_found' };
+  const helper = row('SELECT * FROM admin_accounts WHERE id=?', parent.from_admin_id);
+  if (!helper || helper.role === 'owner') {
+    return { status: 400, error: 'not_a_helper_message' };
+  }
+  const text = cleanLongText(body.body, 4000);
+  if (!text) return { status: 400, error: 'body_required' };
+  const id = randomUUID();
+  run(`INSERT INTO admin_messages
+         (id, from_admin_id, to_admin_id, from_name, kind, subject, body, parent_id)
+       VALUES (?,?,?,?,?,?,?,?)`,
+    id, auth.subjectId, helper.id, adminDisplayName(auth), 'reply',
+    parent.subject || '', text, parent.id);
+  if (!parent.read_at) {
+    run('UPDATE admin_messages SET read_at=? WHERE id=?', nowIso(), parent.id);
+  }
+  const message = adminMessageView(row('SELECT * FROM admin_messages WHERE id=?', id));
+  emitToAdminAccount(helper.id, { type: 'admin.message', message });
+  auditAuth('admin_message_reply', { role: 'admin', subjectId: helper.id,
+    identifier: helper.username, reason: `by=${auth.subjectId}`, ...reqMeta(req) });
+  return { status: 201, message };
+});
+// Inbox: owner sees helper messages + his replies; a helper sees only his
+// own sent messages and the owner's replies to him.
+route('GET', '/api/v1/admin/messages', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
+  let rows; let unread = 0;
+  if (isOwner(auth)) {
+    rows = all(`SELECT * FROM admin_messages
+                ORDER BY created_at DESC, rowid DESC LIMIT ?`, limit);
+    unread = row(`SELECT COUNT(*) AS c FROM admin_messages
+                  WHERE kind IN ('complaint','contact') AND read_at IS NULL`).c;
+  } else {
+    rows = all(`SELECT * FROM admin_messages
+                WHERE from_admin_id=? OR to_admin_id=?
+                ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      auth.subjectId, auth.subjectId, limit);
+    unread = row(`SELECT COUNT(*) AS c FROM admin_messages
+                  WHERE to_admin_id=? AND kind='reply' AND read_at IS NULL`,
+      auth.subjectId).c;
+  }
+  return { messages: rows.map(adminMessageView), unread };
+});
+route('POST', '/api/v1/admin/messages/:id/read', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const m = row('SELECT * FROM admin_messages WHERE id=?', params.id);
+  const mine = m && (isOwner(auth)
+    ? ['complaint', 'contact'].includes(m.kind)
+    : m.to_admin_id === auth.subjectId);
+  if (!mine) return { status: 404, error: 'message_not_found' };
+  if (!m.read_at) run('UPDATE admin_messages SET read_at=? WHERE id=?', nowIso(), m.id);
+  return { message: adminMessageView(row('SELECT * FROM admin_messages WHERE id=?', m.id)) };
+});
+
+// ---------- admin live overview (home stat cards + live map + detail pages) ----------
+// One admin-scoped payload: active trips (from/to, amounts, who, progress),
+// captains (online/offline/in-trip, location, current request), clients
+// (ordered or not, online by live socket / recent session, amounts).
+// Client GPS is NOT stored anywhere: a client's map position is his active
+// trip's pickup point, labelled as such — never an invented location.
+const ACTIVE_TRIP_STATUSES = ['requested', 'offered', 'accepted', 'en_route', 'arrived', 'boarded'];
+function tripProgress(t) {
+  const steps = { requested: 1, offered: 2, accepted: 3, en_route: 4, arrived: 5, boarded: 6 };
+  const step = steps[t.status] || (t.status === 'completed' ? 7 : 0);
+  return { step, of: 7, percent: Math.round((step / 7) * 100) };
+}
+function liveSocketSubjects(role) {
+  const out = new Set();
+  for (const ws of allSockets) {
+    if (ws.readyState === 1 && ws._role === role && ws._subject) out.add(ws._subject);
+  }
+  return out;
+}
+route('GET', '/api/v1/admin/live', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const today = "date('now')";
+  const activeTrips = all(
+    `SELECT * FROM trips WHERE status IN (${ACTIVE_TRIP_STATUSES.map(() => '?').join(',')})
+       AND NOT (scheduled_at IS NOT NULL AND dispatched_at IS NULL AND status='requested')
+     ORDER BY created_at DESC LIMIT 200`, ...ACTIVE_TRIP_STATUSES);
+  const tripByDriver = new Map(); const tripByRider = new Map();
+  for (const t of activeTrips) {
+    if (t.driver_id && !tripByDriver.has(t.driver_id)) tripByDriver.set(t.driver_id, t);
+    if (t.current_offer_driver_id && !tripByDriver.has(t.current_offer_driver_id)) {
+      tripByDriver.set(t.current_offer_driver_id, t);
+    }
+    if (t.rider_id && !tripByRider.has(t.rider_id)) tripByRider.set(t.rider_id, t);
+  }
+  const trips = activeTrips.map((t) => {
+    const v = publicTrip(t);
+    const driver = t.driver_id ? row('SELECT id, name, vehicle_type_key, vehicle_model, plate, lat, lng, online FROM drivers WHERE id=?', t.driver_id) : null;
+    const offered = t.current_offer_driver_id ? row('SELECT id, name, vehicle_type_key, vehicle_model, plate, lat, lng, online FROM drivers WHERE id=?', t.current_offer_driver_id) : null;
+    return { ...v, progress: tripProgress(t),
+      driver: driver ? { ...driver, online: !!driver.online } : null,
+      offered_driver: offered ? { ...offered, online: !!offered.online } : null };
+  });
+  const drivers = all('SELECT * FROM drivers WHERE is_demo=0 ORDER BY created_at');
+  const captains = drivers.map((d) => {
+    const t = tripByDriver.get(d.id) || null;
+    const earned = row(`SELECT COUNT(*) AS c,
+        COALESCE(SUM(COALESCE(payable_egp, fare, agreed_price, 0)),0) AS total
+      FROM trips WHERE driver_id=? AND status='completed' AND date(updated_at)=${today}`, d.id);
+    return { ...adminDriver(d),
+      in_trip: !!(t && t.driver_id === d.id),
+      has_offer: !!(t && t.current_offer_driver_id === d.id && t.driver_id !== d.id),
+      current_trip: t ? { id: t.id, kind: t.kind, status: t.status,
+        from_name: t.from_name, to_name: t.to_name,
+        from_lat: t.from_lat, from_lng: t.from_lng,
+        to_lat: t.to_lat, to_lng: t.to_lng,
+        amount_due_egp: publicTrip(t).amount_due_egp,
+        rider_name: publicTrip(t).rider_name } : null,
+      today_completed: earned.c, today_earned_egp: +Number(earned.total).toFixed(2) };
+  });
+  const riderSockets = liveSocketSubjects('rider');
+  const riders = all('SELECT * FROM riders ORDER BY created_at');
+  const clients = riders.map((r) => {
+    const t = tripByRider.get(r.id) || null;
+    const spent = row(`SELECT COUNT(*) AS c,
+        COALESCE(SUM(COALESCE(payable_egp, fare, agreed_price, 0)),0) AS total
+      FROM trips WHERE rider_id=? AND status='completed' AND date(updated_at)=${today}`, r.id);
+    const lastSeen = row(`SELECT MAX(last_seen_at) AS s FROM auth_tokens
+      WHERE role='rider' AND subject_id=? AND kind='access' AND revoked_at IS NULL`, r.id)?.s || null;
+    const online = riderSockets.has(r.id) ||
+      !!(lastSeen && Date.now() - new Date(lastSeen).getTime() < 15 * 60 * 1000);
+    return { ...adminRiderView(r), online, last_seen_at: lastSeen,
+      has_active_trip: !!t,
+      current_trip: t ? { id: t.id, kind: t.kind, status: t.status,
+        from_name: t.from_name, to_name: t.to_name,
+        from_lat: t.from_lat, from_lng: t.from_lng,
+        to_lat: t.to_lat, to_lng: t.to_lng,
+        amount_due_egp: publicTrip(t).amount_due_egp,
+        driver_id: t.driver_id } : null,
+      today_completed: spent.c, today_spent_egp: +Number(spent.total).toFixed(2) };
+  });
+  const counts = {
+    active_trips: trips.length,
+    trips_today: row(`SELECT COUNT(*) AS c FROM trips WHERE date(created_at)=${today}`).c,
+    completed_today: row(`SELECT COUNT(*) AS c FROM trips WHERE status='completed' AND date(updated_at)=${today}`).c,
+    captains_total: captains.length,
+    captains_online: captains.filter((c) => c.online).length,
+    captains_offline: captains.filter((c) => !c.online).length,
+    captains_in_trip: captains.filter((c) => c.in_trip).length,
+    captains_available: captains.filter((c) => c.online && !c.in_trip).length,
+    clients_total: clients.length,
+    clients_online: clients.filter((c) => c.online).length,
+    clients_offline: clients.filter((c) => !c.online).length,
+    clients_ordered: clients.filter((c) => c.has_active_trip).length,
+    clients_new_today: row(`SELECT COUNT(*) AS c FROM riders WHERE date(created_at)=${today}`).c,
+    amount_active_egp: +trips.reduce((sum, t) => sum + (Number(t.amount_due_egp) || 0), 0).toFixed(2),
+    earned_today_egp: +captains.reduce((sum, c) => sum + c.today_earned_egp, 0).toFixed(2),
+  };
+  return { counts, trips, captains, clients, server_time: nowIso() };
+});
+
 // Auth audit trail (owner only — it contains identifiers).
 route('GET', '/api/v1/admin/auth-audit', (req, params, body, auth) => {
   if (!isOwner(auth)) return { status: 403, error: 'owner_only' };
@@ -4949,7 +5679,14 @@ route('GET', '/api/v1/admin/auth-audit', (req, params, body, auth) => {
 // not exist). Revokes all their sessions; audited with the admin's id.
 function adminResetPassword(role) {
   return (req, params, body, auth) => {
-    if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+    // Resetting a user's password = taking over their account. Owner only;
+    // a helper keeps operational control but not identity takeover.
+    if (!isOwner(auth)) {
+      auditAuth('password_reset', { role, subjectId: params.id, success: false,
+        reason: `owner_only_refused by=${auth?.subjectId || ''}`, ...reqMeta(req) });
+      return { status: 403, error: 'owner_only',
+        message: 'تعيين أو إعادة تعيين كلمة سر راكب أو كابتن للمالك فقط.' };
+    }
     if (isProtectedAccount(params.id)) return { status: 403, error: 'protected_account' };
     const table = role === 'rider' ? 'riders' : 'drivers';
     const acct = row(`SELECT * FROM ${table} WHERE id=?`, params.id);
@@ -4961,7 +5698,8 @@ function adminResetPassword(role) {
     revokeAllSessions(role, acct.id);
     auditAuth('password_reset', { role, subjectId: acct.id, identifier: acct.phone || '',
       reason: `by_admin=${auth.subjectId}`, ...reqMeta(req) });
-    return { password_reset: true, id: acct.id };
+    return { password_reset: true, id: acct.id,
+      message: 'اتعيّنت كلمة السر على السيرفر، وكل جلساته القديمة اتقفلت — يقدر يدخل دلوقتي برقم تليفونه وكلمة السر دي.' };
   };
 }
 route('POST', '/api/v1/admin/riders/:id/reset-password', adminResetPassword('rider'));
@@ -5010,6 +5748,7 @@ function endAssignedNotBoardedTrips(driverId) {
       offer_status='driver_suspended', updated_at=? WHERE id=?`, nowIso(), t.id);
     syncCouponForTrip(getTrip(t.id));
     settleFreeTrip(getTrip(t.id), 'released');
+    releaseAttachedPenalties(t.id);
     const fresh = getTrip(t.id);
     notifyTripEvent(fresh, 'الكابتن غير متاح',
       'الكابتن بقى غير متاح، اطلب تاني وهنوصّلك بأقرب كابتن.');
@@ -5038,6 +5777,7 @@ function deleteDriverAccount(d) {
       nowIso(), t.id);
     syncCouponForTrip(getTrip(t.id));
     settleFreeTrip(getTrip(t.id), 'released');
+    releaseAttachedPenalties(t.id);
     const updated = getTrip(t.id);
     broadcastTrip(updated);
     notifyTripEvent(updated, 'السواق ما بقاش متاح', 'حساب السواق اتحذف من الإدارة. اطلب مشوارك تاني وهنوصّلك بأقرب سواق.');
@@ -5088,6 +5828,7 @@ function deleteRiderAccount(r) {
            current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`, nowIso(), t.id);
     syncCouponForTrip(getTrip(t.id));
     settleFreeTrip(getTrip(t.id), 'released');
+    releaseAttachedPenalties(t.id);
     broadcastTrip(getTrip(t.id));
   }
   for (const driverId of sharedDriverIds) refreshSharedGroup(driverId);
@@ -5452,6 +6193,7 @@ function cancelRiderPreBoardedTrips(riderId, offerStatus) {
       offerStatus, nowIso(), t.id);
     syncCouponForTrip(getTrip(t.id));
     settleFreeTrip(getTrip(t.id), 'released');
+    releaseAttachedPenalties(t.id);
     const fresh = getTrip(t.id);
     notifyTripEvent(fresh, 'المشوار اتلغى', 'الإدارة لغت المشوار ده. تواصل مع الإدارة لو محتاج مساعدة.');
     broadcastTrip(fresh);
@@ -5614,12 +6356,12 @@ route('DELETE', '/api/v1/admin/rider-phone-bans/:phone', adminUnbanRiderPhone);
 // (maintenance banner, sections, support contacts, min version), even with
 // REQUIRE_AUTH=true. Writes are admin-token only, partial-merge, validated,
 // audited, and broadcast to every socket as app_config_updated.
-function appConfigWithOffers() {
+function appConfigWithOffers(publicView = false) {
   const payload = appConfigPayload();
-  return { ...payload, config: { ...payload.config, offers: getOfferControls() },
-    offers: getOfferControls() };
+  const offers = getOfferControls({ publicView });
+  return { ...payload, config: { ...payload.config, offers }, offers };
 }
-route('GET', '/api/v1/app-config', () => appConfigWithOffers());
+route('GET', '/api/v1/app-config', () => appConfigWithOffers(true));
 function adminGetAppConfig(req, params, body, auth) {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
   return appConfigWithOffers();
@@ -5628,6 +6370,11 @@ route('GET', '/api/v1/admin/app-config', adminGetAppConfig);
 route('GET', '/admin/app-config', adminGetAppConfig);
 function adminPutAppConfig(req, params, body, auth) {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  // Announcing a server migration redirects EVERY phone (and its tokens)
+  // to a new address: owner-only, a helper must never hijack the fleet.
+  if (body && body.server_migration !== undefined && !isOwner(auth)) {
+    return { status: 403, error: 'owner_only' };
+  }
   const captainMaintWas = getAppConfig().maintenance.captain.enabled;
   const migrationWas = getAppConfig().server_migration.new_address;
   const result = updateAppConfig(body, auth.subjectId || 'admin');
@@ -5649,7 +6396,7 @@ function adminPutAppConfig(req, params, body, auth) {
     }
   }
   broadcastAll({ type: 'app_config_updated',
-    config: { ...result.config, offers: getOfferControls() },
+    config: { ...result.config, offers: getOfferControls({ publicView: true }) },
     updated_at: result.updated_at });
   if (result.updated.includes('pricing')) {
     broadcastAll({ type: 'fares_updated', pricing: result.config.pricing,
@@ -5668,6 +6415,10 @@ route('PUT', '/admin/app-config', adminPutAppConfig);
 // probe, before switching. No address field/UI in rider/captain — these
 // are silent reports. Stats are admin-only, counts only.
 function deviceReport(req, params, body, migrated) {
+  // Public by design (pre-login migration stats): rate-limit per IP so
+  // fake-device floods cannot pollute the counts or fill the registry.
+  const rl = rateLimited(deviceReportLimiter, req.ip || '');
+  if (rl) return rl;
   const parsed = parseDeviceId(req, body || {});
   if (parsed.error) return { status: 400, error: parsed.error };
   if (!parsed.deviceId) return { status: 400, error: 'device_id_required' };
@@ -5702,7 +6453,9 @@ route('GET', '/api/v1/admin/audit', adminAuditList);
 route('GET', '/admin/audit', adminAuditList);
 route('GET', '/api/v1/admin/settings', (req, params, body, auth) => {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
-  const rows = all('SELECT * FROM admin_settings');
+  // sms_provider holds the owner's gateway API key: never in this dump,
+  // only through the owner-only push-sms endpoints (masked) below.
+  const rows = all("SELECT * FROM admin_settings WHERE key <> 'sms_provider'");
   return { settings: Object.fromEntries(rows.map((r) => [r.key, r.value])) };
 });
 route('PUT', '/api/v1/admin/settings', (req, params, body, auth) => {
@@ -5730,6 +6483,37 @@ route('PUT', '/api/v1/admin/settings', (req, params, body, auth) => {
   }
   emitToAdmins({ type: 'admin.settings_changed', keys });
   return { updated: keys };
+});
+// ---------- Push (FCM) + SMS provider: honest status, owner config ----
+// Status is admin-visible and says exactly what is missing; changing the
+// SMS gateway (endpoint/key/sender) is OWNER-only, the key is stored
+// server-side and only ever returned masked, and a test send reports the
+// provider's real answer. FCM credentials come from the server
+// environment only (FCM_* — never entered here, never shown).
+function pushSmsStatus() {
+  const tokens = row('SELECT COUNT(*) AS c FROM push_tokens').c;
+  return { fcm: { ...fcmStatus(), registered_devices: tokens }, otp: otpStatus() };
+}
+route('GET', '/api/v1/admin/push-sms/status', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  return pushSmsStatus();
+});
+route('PUT', '/api/v1/admin/push-sms/sms', (req, params, body, auth) => {
+  if (!isOwner(auth)) return { status: 403, error: 'owner_only' };
+  const r = setSmsConfig(body || {});
+  if (r.error) return { status: 400, error: r.error };
+  logAdminAudit('owner', 'sms_provider.update',
+    { endpoint: r.status.endpoint, sender: r.status.sender,
+      enabled: r.status.enabled, key_set: r.status.key_set });
+  return pushSmsStatus();
+});
+route('POST', '/api/v1/admin/push-sms/sms/test', async (req, params, body, auth) => {
+  if (!isOwner(auth)) return { status: 403, error: 'owner_only' };
+  const phone = normalizeEgyptianPhone(body.phone);
+  if (!phone) return { status: 400, error: 'invalid_phone' };
+  const r = await sendSms(phone, 'رسالة تجربة من بُراق — لو وصلتك، بوابة الرسائل شغالة.');
+  logAdminAudit('owner', 'sms_provider.test', { phone, sent: r.sent, reason: r.reason || '' });
+  return r.sent ? { sent: true, phone } : { status: 503, error: r.reason, sent: false, phone };
 });
 route('PUT', '/api/v1/admin/regions/:id', (req, params, body, auth) => {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
@@ -5924,12 +6708,20 @@ route('POST', '/api/v1/admin/vehicle-types', (req, params, body, auth) => {
 registerGrowthRoutes(route, { adminOnly, cleanText, cleanLongText, parseMoney,
   boolField, broadcastAll, emitToAdmins, getTrip, offerNextDriver,
   refreshSharedGroup, qusRegionId });
+// Scheduled-cancel penalties: admin list/waive, rider's own, captain
+// collection confirmation (credits his subscription).
+registerPenaltyRoutes(route, { adminOnly, getTrip, publicTrip,
+  authorizeDriverSelf, broadcastTrip, emitToAdmins });
+// Captain monthly earnings ledger: own token only, archive months +
+// fresh current month, penalty lines + subscription offset. No
+// delete/reset endpoint — local view hiding never touches this truth.
+registerLedgerRoutes(route, { driverFromAuth, subscriptionView });
 
 // ---------- HTTP server ----------
 const server = createServer(async (req, res) => {
   try {
     if (req.method === 'OPTIONS') {
-      res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'authorization, content-type, x-device-id', 'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS' });
+      res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'authorization, content-type, x-device-id', 'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS', 'X-Content-Type-Options': 'nosniff' });
       return res.end();
     }
     const url = new URL(req.url, 'http://x');
@@ -5966,7 +6758,20 @@ const server = createServer(async (req, res) => {
 
 // ---------- WebSocket ----------
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 });
+// WS flood caps: connections per IP / per subject, messages per socket,
+// chat messages per socket. A phone app uses 1 socket and a few msgs/min.
+const wsMsgLimiter = createRateLimiter({
+  max: envLimit('WS_MAX_MESSAGES_PER_MIN', 300), windowMs: 60000 });
+const wsChatLimiter = createRateLimiter({
+  max: envLimit('WS_CHAT_MAX_PER_MIN', 60), windowMs: 60000 });
+let wsConnSeq = 0;
 wss.on('connection', (ws, req) => {
+  const wsIp = req.socket?.remoteAddress || '';
+  const maxPerIp = envLimit('WS_MAX_CONNECTIONS_PER_IP', 100);
+  let sameIp = 0;
+  for (const other of allSockets) if (other._ip === wsIp) sameIp++;
+  if (sameIp >= maxPerIp) { ws.close(4429, 'too_many_connections'); return; }
+  ws._ip = wsIp; ws._connId = ++wsConnSeq;
   const url = new URL(req.url, 'http://x');
   const role = url.searchParams.get('role') || 'rider';
   const subjectId = url.searchParams.get('subject_id') || 'anon';
@@ -6005,10 +6810,17 @@ wss.on('connection', (ws, req) => {
       row("SELECT id FROM admin_accounts WHERE id=? AND status='active'", rec.subject_id));
     const ok = (config.adminToken && given === config.adminToken) || acctOk;
     if (!ok) { ws.close(4403, 'admin_token_required'); return; }
+    // Identity from the token, never the claimed subject_id: private
+    // notifications/replies and owner disconnect target this id.
+    ws._adminId = acctOk ? rec.subject_id : 'admin';
+    ws._subject = ws._adminId;
     adminSockets.add(ws);
   }
   allSockets.add(ws);
   ws.on('message', (raw) => {
+    if (!wsMsgLimiter.hit(`conn:${ws._connId}`).allowed) {
+      ws.close(4429, 'message_flood'); return;
+    }
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
@@ -6023,6 +6835,7 @@ wss.on('connection', (ws, req) => {
         ws.send(JSON.stringify({ type: 'error', error: 'not_your_trip' }));
         return;
       }
+      if (ws._trips.size >= 20 && !ws._trips.has(msg.trip_id)) return;
       if (!tripRooms.has(msg.trip_id)) tripRooms.set(msg.trip_id, new Set());
       tripRooms.get(msg.trip_id).add(ws);
       ws._trips.add(msg.trip_id);
@@ -6062,6 +6875,7 @@ wss.on('connection', (ws, req) => {
         lat: Number(msg.lat), lng: Number(msg.lng), driver_id: msg.driver_id });
     }
     if (msg.type === 'chat' && msg.trip_id && msg.kind) {
+      if (!wsChatLimiter.hit(`chat:${ws._connId}`).allowed) return;
       const chatTrip = getTrip(msg.trip_id);
       if (!chatTrip) return;
       if (!['text', 'voice', 'photo'].includes(msg.kind)) return;
@@ -6135,6 +6949,11 @@ if (process.env.METRO_PRICE_CHECK !== 'off') {
   setInterval(() => { checkMetroPrices('daily').catch(() => {}); }, DAY).unref();
 }
 
+// Slow-loris / idle-connection bounds (a phone on weak data still fits).
+server.headersTimeout = 15000;
+server.requestTimeout = 60000;
+server.keepAliveTimeout = 5000;
+server.maxConnections = 1000;
 server.listen(config.port, config.host, () => {
   console.log(`[buraq] server ${VERSION} listening on http://${config.host}:${config.port}`);
   console.log(`[buraq] public base URL: ${config.publicBaseUrl}`);

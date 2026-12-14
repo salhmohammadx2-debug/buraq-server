@@ -14,7 +14,7 @@ const PORT = 34567;
 const BASE = `http://127.0.0.1:${PORT}`;
 const tmp = mkdtempSync(join(tmpdir(), 'buraq-test-'));
 const DB_PATH = join(tmp, 'test.db');
-const env = { ...process.env, PORT: String(PORT), DB_PATH, REQUIRE_AUTH: 'false', ALLOW_DEV_OTP: 'true',
+const env = { ...process.env, PORT: String(PORT), DB_PATH, REQUIRE_AUTH: 'false', ALLOW_DEV_OTP: 'true', REQUIRE_PASSWORD: 'false',
   OFFER_TIMEOUT_MS: '1200', OFFER_SWEEP_MS: '200' };
 
 let pass = 0, fail = 0;

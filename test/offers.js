@@ -14,7 +14,7 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const tmp = mkdtempSync(join(tmpdir(), 'buraq-offers-test-'));
 const DB_PATH = join(tmp, 'test.db');
 const env = { ...process.env, PORT: String(PORT), DB_PATH,
-  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', ADMIN_TOKEN: 'test-admin-token' };
+  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', REQUIRE_PASSWORD: 'false', ADMIN_TOKEN: 'test-admin-token' };
 
 let pass = 0, fail = 0;
 function check(name, ok, extra = '') {
@@ -152,7 +152,7 @@ async function main() {
     check('period is ~6 calendar months', periodMs > 170 * 86400000 &&
       periodMs < 190 * 86400000, String(periodMs));
 
-    const t1 = await j('POST', '/api/v1/trips', tripBody(), rider1.h);
+    const t1 = await j('POST', '/api/v1/trips', tripBody({ use_free_trip: true }), rider1.h);
     check('free trip: fare honestly 0, original + discount kept, reserved',
       t1.status === 201 && t1.data.trip.fare === 0 &&
       t1.data.trip.amount_due_egp === 0 &&
@@ -168,6 +168,7 @@ async function main() {
       { driver_id: capA.id, decision: 'accept' }, capA.h);
     check('captain accepts free trip (fare 0 visible)',
       accept1.status === 200 && accept1.data.trip.fare === 0);
+    for (const s of ['en_route','arrived','boarded']) await j('POST', `/api/v1/trips/${t1.data.trip.id}/progress`, { status: s }, capA.h);
     const done1 = await j('POST', `/api/v1/trips/${t1.data.trip.id}/progress`,
       { status: 'completed' }, capA.h);
     check('completion consumes the free trip',
@@ -187,7 +188,7 @@ async function main() {
       t2.data.trip.fare > 0 && t2.data.trip.free_trip === 0 &&
       t2.data.free_trips.remaining === 2, JSON.stringify(t2.data.trip));
     await j('POST', `/api/v1/trips/${t2.data.trip.id}/cancel`, {}, rider1.h);
-    const t3 = await j('POST', '/api/v1/trips', tripBody(), rider1.h);
+    const t3 = await j('POST', '/api/v1/trips', tripBody({ use_free_trip: true }), rider1.h);
     check('second free trip reserved', t3.data.trip.fare === 0 &&
       t3.data.free_trips.remaining === 1);
     const cancel3 = await j('POST', `/api/v1/trips/${t3.data.trip.id}/cancel`, {}, rider1.h);
@@ -210,9 +211,9 @@ async function main() {
       sharedFree.data.error === 'free_trip_not_for_kind');
     const future = new Date(Date.now() + 3600000).toISOString();
     const s1 = await j('POST', '/api/v1/trips',
-      tripBody({ scheduled_at: future }), rider1.h);
+      tripBody({ scheduled_at: future, use_free_trip: true }), rider1.h);
     const s2 = await j('POST', '/api/v1/trips',
-      tripBody({ scheduled_at: new Date(Date.now() + 7200000).toISOString() }), rider1.h);
+      tripBody({ scheduled_at: new Date(Date.now() + 7200000).toISOString(), use_free_trip: true }), rider1.h);
     check('scheduled free trips reserve at booking',
       s1.data.trip.fare === 0 && s2.data.trip.fare === 0 &&
       s2.data.free_trips.remaining === 0, JSON.stringify(s2.data.free_trips));
@@ -220,7 +221,7 @@ async function main() {
       tripBody({ use_free_trip: true }), rider1.h);
     check('explicit free trip with none left refused honestly',
       exhausted.status === 409 && exhausted.data.error === 'free_trip_unavailable');
-    await j('POST', `/api/v1/trips/${s1.data.trip.id}/cancel`, {}, rider1.h);
+    await j('POST', `/api/v1/trips/${s1.data.trip.id}/cancel`, { confirm_penalty: true }, rider1.h); // s1 is inside the 1h penalty window
     const cancelS2 = await j('POST', `/api/v1/trips/${s2.data.trip.id}/cancel`, {}, rider1.h);
     check('scheduled cancels release both reservations',
       cancelS2.data.free_trips.remaining === 2);

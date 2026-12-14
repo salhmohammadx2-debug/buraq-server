@@ -11,7 +11,7 @@ const PORT = 34693;
 const BASE = `http://127.0.0.1:${PORT}`;
 const tmp = mkdtempSync(join(tmpdir(), 'buraq-growth-test-'));
 const env = { ...process.env, PORT: String(PORT), DB_PATH: join(tmp, 'test.db'),
-  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', ADMIN_TOKEN: 'test-admin-token' };
+  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', REQUIRE_PASSWORD: 'false', ADMIN_TOKEN: 'test-admin-token' };
 let pass = 0, fail = 0;
 function check(name, ok, extra = '') {
   if (ok) { pass++; console.log(`  PASS ${name}`); }
@@ -125,6 +125,7 @@ async function main() {
       JSON.stringify(t1.data.trip).slice(0, 300));
     await j('POST', `/api/v1/trips/${t1.data.trip.id}/offer/respond`,
       { driver_id: tuk.id, decision: 'accept' }, tuk.h);
+    for (const s of ['en_route','arrived','boarded']) await j('POST', `/api/v1/trips/${t1.data.trip.id}/progress`, { status: s }, tuk.h);
     const done1 = await j('POST', `/api/v1/trips/${t1.data.trip.id}/progress`,
       { status: 'completed' }, tuk.h);
     check('completion redeems the coupon',
@@ -232,8 +233,7 @@ async function main() {
       shipAccept.data.trip.discount_egp === 10 &&
       shipAccept.data.trip.payable_egp === 90,
       JSON.stringify(shipAccept.data.trip).slice(0, 250));
-    await j('POST', `/api/v1/trips/${ship.data.trip.id}/progress`,
-      { status: 'completed' }, tri.h);
+    for (const s of ['en_route','arrived','boarded','completed']) await j('POST', `/api/v1/trips/${ship.data.trip.id}/progress`, { status: s }, tri.h);
 
     // Shared coupon discounts one seat's share and re-caps on join.
     await j('POST', '/api/v1/admin/coupons', { code: 'SHARE20',
@@ -448,7 +448,8 @@ async function main() {
       sched.data.trip.coupon.status === 'reserved' &&
       sched.data.scheduled === true, JSON.stringify(sched.data).slice(0, 250));
     const schedCancel = await j('POST',
-      `/api/v1/trips/${sched.data.trip.id}/cancel`, {}, r2.h);
+      `/api/v1/trips/${sched.data.trip.id}/cancel`,
+      { confirm_penalty: true }, r2.h); // inside 1h: penalty confirmed
     check('cancelling a scheduled trip releases its coupon',
       schedCancel.data.trip.coupon.status === 'released');
     const ccTrip = await j('POST', '/api/v1/trips',

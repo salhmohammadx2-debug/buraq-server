@@ -21,7 +21,7 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const tmp = mkdtempSync(join(tmpdir(), 'buraq-suggestions-test-'));
 const DB_PATH = join(tmp, 'test.db');
 const env = { ...process.env, PORT: String(PORT), DB_PATH,
-  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', ADMIN_TOKEN: 'test-admin-token' };
+  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', REQUIRE_PASSWORD: 'false', ADMIN_TOKEN: 'test-admin-token' };
 
 let pass = 0, fail = 0;
 function check(name, ok, extra = '') {
@@ -116,7 +116,7 @@ async function main() {
       JSON.stringify(riderNotifs.data.notifications.map((n) => n.title)));
     await j('POST', `/api/v1/trips/${t1Id}/offer/respond`,
       { driver_id: capB.id, decision: 'accept' }, capB.h);
-    await j('POST', `/api/v1/trips/${t1Id}/progress`, { status: 'boarded' }, capB.h);
+    for (const s of ['en_route','arrived','boarded']) await j('POST', `/api/v1/trips/${t1Id}/progress`, { status: s }, capB.h);
     const boardedCancel = await j('POST', `/api/v1/trips/${t1Id}/captain-cancel`,
       {}, capB.h);
     check('1: boarded rider can never be captain-cancelled (409)',

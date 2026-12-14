@@ -19,7 +19,7 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const tmp = mkdtempSync(join(tmpdir(), 'buraq-work-modes-test-'));
 const DB_PATH = join(tmp, 'test.db');
 const env = { ...process.env, PORT: String(PORT), DB_PATH,
-  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', ADMIN_TOKEN: 'test-admin-token' };
+  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', REQUIRE_PASSWORD: 'false', ADMIN_TOKEN: 'test-admin-token' };
 
 let pass = 0, fail = 0;
 function check(name, ok, extra = '') {
@@ -241,8 +241,7 @@ async function main() {
     const hbSame = await j('PUT', `/api/v1/drivers/${motoOrders.id}/location`,
       { ...near(0.0006), online: true, work_mode: 'orders' }, motoOrders.h);
     check('heartbeat carrying current mode works mid-trip', hbSame.status === 200);
-    await j('POST', `/api/v1/trips/${order.data.trip.id}/progress`,
-      { status: 'completed' }, motoOrders.h);
+    for (const s of ['en_route','arrived','boarded','completed']) await j('POST', `/api/v1/trips/${order.data.trip.id}/progress`, { status: s }, motoOrders.h);
     const afterTrip = await j('PUT', '/api/v1/drivers/me/work-mode',
       { work_mode: 'passengers' }, motoOrders.h);
     check('mode change allowed again after trip completes',

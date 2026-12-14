@@ -19,7 +19,7 @@ const adminH = { Authorization: 'Bearer test-admin' };
 
 async function boot(dbPath) {
   const env = { ...process.env, PORT: String(PORT), DB_PATH: dbPath,
-    REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', ADMIN_TOKEN: 'test-admin' };
+    REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', REQUIRE_PASSWORD: 'false', ADMIN_TOKEN: 'test-admin' };
   const child = spawn('node', ['src/server.js'],
     { env, cwd: new URL('..', import.meta.url).pathname, stdio: ['ignore', 'pipe', 'pipe'] });
   let logs = '';

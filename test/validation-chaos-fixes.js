@@ -17,7 +17,7 @@ const PORT = 34992;
 const BASE = `http://127.0.0.1:${PORT}`;
 const tmp = mkdtempSync(join(tmpdir(), 'buraq-validation-test-'));
 const env = { ...process.env, PORT: String(PORT), DB_PATH: join(tmp, 'test.db'),
-  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', ADMIN_TOKEN: 'test-admin-token' };
+  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', REQUIRE_PASSWORD: 'false', ADMIN_TOKEN: 'test-admin-token' };
 const adminH = { Authorization: 'Bearer test-admin-token' };
 
 let pass = 0, fail = 0;

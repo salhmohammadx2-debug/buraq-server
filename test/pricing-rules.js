@@ -26,7 +26,7 @@ const QUS = { lat: 25.9157, lng: 32.7630 };
 
 async function boot(port, dbPath) {
   const env = { ...process.env, PORT: String(port), DB_PATH: dbPath,
-    REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true',
+    REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', REQUIRE_PASSWORD: 'false',
     ADMIN_TOKEN: 'pricing-test-admin', METRO_PRICE_CHECK: 'off',
     METRO_PRICE_SOURCE_URL: 'http://127.0.0.1:9/none' };
   delete env.TICKET_PRICE_SOURCE_URL;

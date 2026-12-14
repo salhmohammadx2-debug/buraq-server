@@ -37,6 +37,29 @@ export function fcmConfigured(env = process.env) {
   return fcmConfigFromEnv(env).configured;
 }
 
+// Admin-facing honest status: exactly which server-side pieces exist and
+// which are missing. Never includes the private key or client email.
+// Note: the server cannot see inside the installed APKs, so whether the
+// apps carry google-services.json is reported as a requirement, not a fact.
+export function fcmStatus(env = process.env) {
+  const cfg = fcmConfigFromEnv(env);
+  const missing = [];
+  if (!cfg.projectId) missing.push('firebase_project_id');
+  if (!cfg.clientEmail || !cfg.privateKey) missing.push('service_account');
+  return {
+    configured: cfg.configured,
+    project_id: cfg.projectId || '',
+    service_account_set: !!(cfg.clientEmail && cfg.privateKey),
+    missing,
+    app_requirements: [
+      'google-services.json (com.saleh.buraq) inside the rider APK',
+      'google-services.json (com.saleh.buraq.captain) inside the captain APK',
+      'google-services.json (com.saleh.buraq.admin) inside the admin APK',
+      '@capacitor/push-notifications plugin (already in all three APK projects)',
+    ],
+  };
+}
+
 function b64url(buf) {
   return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }

@@ -12,9 +12,10 @@
 //   restart does not reset an attacker's progress.
 // - Audit: every auth event lands in auth_audit (no passwords/tokens/raw IPs).
 // - Legacy: accounts created before passwords existed have password_hash
-//   NULL. They keep working during the migration window (REQUIRE_PASSWORD
-//   off) but the moment a password is set it is enforced everywhere —
-//   knowing a phone number alone no longer impersonates its owner.
+//   NULL. With REQUIRE_PASSWORD on (the default) they cannot be claimed
+//   or logged into by phone number alone — only their own live session
+//   may set a password, or the owner resets it from admin. The moment a
+//   password is set it is enforced everywhere.
 import {
   randomBytes, randomUUID, createHash, scryptSync, timingSafeEqual,
 } from 'node:crypto';
@@ -46,13 +47,22 @@ export function hashPassword(password) {
 }
 
 export function verifyPassword(password, stored) {
-  if (typeof password !== 'string' || !stored) return false;
+  // Length cap first: a multi-MB "password" must never reach scrypt
+  // (CPU/memory DoS). Real passwords are capped at 128 by validatePassword.
+  if (typeof password !== 'string' || password.length > 128 || !stored) return false;
   try {
     const [scheme, N, r, p, saltB64, hashB64] = String(stored).split('$');
     if (scheme !== 'scrypt') return false;
+    // Stored-parameter bounds: a tampered hash row must not turn verify
+    // into a memory bomb (huge N/r/p).
+    const nN = Number(N), nR = Number(r), nP = Number(p);
+    if (!Number.isInteger(nN) || nN < 1024 || nN > 65536 || (nN & (nN - 1)) !== 0 ||
+        !Number.isInteger(nR) || nR < 1 || nR > 16 ||
+        !Number.isInteger(nP) || nP < 1 || nP > 4) return false;
+    if (!saltB64 || saltB64.length > 64 || !hashB64 || hashB64.length > 128) return false;
     const expected = Buffer.from(hashB64, 'base64');
     const actual = scryptSync(password, Buffer.from(saltB64, 'base64'),
-      expected.length, { N: Number(N), r: Number(r), p: Number(p), maxmem: SCRYPT.maxmem });
+      expected.length, { N: nN, r: nR, p: nP, maxmem: SCRYPT.maxmem });
     return actual.length === expected.length && timingSafeEqual(actual, expected);
   } catch { return false; }
 }
@@ -82,9 +92,14 @@ export function auditAuth(event, { role = '', subjectId = '', identifier = '',
 
 // ---------- brute-force lockout (persisted) ----------
 function attemptRow(key) { return row('SELECT * FROM login_attempts WHERE key=?', key); }
+const ipFailKey = (ip) => `login:ip:${ipHash(ip)}:all-accounts`;
 export function lockState(scope, identifier, ip) {
   const now = Date.now();
-  for (const key of [`${scope}:${identifier}:ip:${ipHash(ip)}`, `${scope}:${identifier}:all`]) {
+  const keys = [`${scope}:${identifier}:ip:${ipHash(ip)}`, `${scope}:${identifier}:all`];
+  // Credential stuffing: many DIFFERENT accounts guessed from one IP.
+  // Per-account lockout alone never trips; the IP-wide bucket does.
+  if (scope === 'login') keys.push(ipFailKey(ip));
+  for (const key of keys) {
     const r = attemptRow(key);
     if (r?.locked_until && new Date(r.locked_until).getTime() > now) {
       return { locked: true, retry_after_seconds: Math.ceil((new Date(r.locked_until).getTime() - now) / 1000) };
@@ -110,7 +125,13 @@ export function recordAuthFailure(scope, identifier, ip) {
     Math.max(3, config.authMaxFails));
   const b = bumpAttempt(`${scope}:${identifier}:all`, scope, identifier,
     Math.max(10, config.authMaxFails * 3));
-  return { locked: a.locked || b.locked, fails: a.fails };
+  let ipLocked = false;
+  if (scope === 'login') {
+    const max = Number(process.env.AUTH_IP_MAX_FAILS) > 0
+      ? Number(process.env.AUTH_IP_MAX_FAILS) : 100;
+    ipLocked = bumpAttempt(ipFailKey(ip), scope, 'ip-wide', max).locked;
+  }
+  return { locked: a.locked || b.locked || ipLocked, fails: a.fails };
 }
 export function recordAuthSuccess(scope, identifier, ip) {
   run('DELETE FROM login_attempts WHERE key IN (?,?)',
@@ -222,6 +243,14 @@ export function rotateRefresh(refreshToken, { ip = '', userAgent = '', deviceLab
     const acct = row('SELECT status FROM admin_accounts WHERE id=?', rec.subject_id);
     if (!acct || acct.status !== 'active') return { error: 'account_suspended' };
   }
+  // Deleted rider/captain accounts get no new session from an old refresh.
+  if (rec.role === 'rider' && !row('SELECT id FROM riders WHERE id=?', rec.subject_id)) {
+    return { error: 'invalid_refresh_token' };
+  }
+  if (rec.role === 'driver' &&
+      !row('SELECT id FROM drivers WHERE id=? AND is_demo=0', rec.subject_id)) {
+    return { error: 'invalid_refresh_token' };
+  }
   revokeSession(rec.session_id);
   const session = issueSession(rec.role, rec.subject_id,
     { deviceLabel: deviceLabel || rec.device_label, familyId: rec.family_id });
@@ -244,6 +273,10 @@ export function authenticate(req) {
       return { role: 'admin', subjectId: 'admin', adminRole: 'owner', via: 'env-admin-token' };
     }
     const t = lookupToken(m[1]);
+    if (t && t.role === 'rider' &&
+        !row('SELECT id FROM riders WHERE id=?', t.subject_id)) return null;
+    if (t && t.role === 'driver' &&
+        !row('SELECT id FROM drivers WHERE id=? AND is_demo=0', t.subject_id)) return null;
     if (t) {
       const auth = { role: t.role, subjectId: t.subject_id, sessionId: t.session_id, via: 'db-token' };
       if (t.role === 'admin') {

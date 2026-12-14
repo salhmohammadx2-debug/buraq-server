@@ -19,7 +19,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function boot(port, dbPath) {
   const env = { ...process.env, PORT: String(port), DB_PATH: dbPath,
-    REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', ADMIN_TOKEN: 'travel-test-admin', METRO_PRICE_CHECK: 'off', METRO_PRICE_SOURCE_URL: 'http://127.0.0.1:9/none' };
+    REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', REQUIRE_PASSWORD: 'false', ADMIN_TOKEN: 'travel-test-admin', METRO_PRICE_CHECK: 'off', METRO_PRICE_SOURCE_URL: 'http://127.0.0.1:9/none' };
   delete env.TICKET_PRICE_SOURCE_URL;
   const child = spawn('node', ['src/server.js'],
     { env, cwd: new URL('..', import.meta.url).pathname, stdio: ['ignore', 'pipe', 'pipe'] });

@@ -74,6 +74,13 @@ export function addMonths(date, months) {
   return d;
 }
 const iso = (ms) => new Date(ms).toISOString();
+// User-facing Arabic messages use Arabic-Indic digits like the apps,
+// with honest 1/2 grammar («يوم واحد/يومين», not «١ أيام»).
+const arDigits = (v) => String(v).replace(/[0-9]/g,
+  (d) => '٠١٢٣٤٥٦٧٨٩'[Number(d)]);
+const arCount = (n, one, two, few, many) => n === 1 ? one
+  : n === 2 ? two
+  : `${arDigits(n)} ${n >= 3 && n <= 10 ? few : many}`;
 const round2 = (n) => (n == null ? null : +Number(n).toFixed(2));
 
 // ---------- audit ----------
@@ -115,15 +122,17 @@ function controlRow(kind) {
   return row('SELECT * FROM offer_controls WHERE offer_kind=?', kind);
 }
 export function offerEnabled(kind) { return controlRow(kind).enabled === 1; }
-export function getOfferControls() {
+export function getOfferControls({ publicView = false } = {}) {
   const out = {};
   for (const kind of OFFER_KINDS) {
     const c = controlRow(kind);
     out[kind] = {
       enabled: c.enabled === 1,
       stopped_at: c.stopped_at || null,
-      updated_by: c.updated_by || '',
-      reason: c.reason || '',
+      // Who stopped an offer and why is admin-internal: the public
+      // app-config must not leak admin ids / internal reasons.
+      ...(publicView ? {} : { updated_by: c.updated_by || '',
+        reason: c.reason || '' }),
       updated_at: c.updated_at,
       ...(kind === 'captain_free_month'
         ? { free_months: CAPTAIN_FREE_MONTHS,
@@ -148,8 +157,22 @@ function identityByKey(kind, keyType, keyHash) {
     JOIN offer_identities i ON i.id = k.identity_id
     WHERE k.offer_kind=? AND k.key_type=? AND k.key_hash=?`, kind, keyType, keyHash) || null;
 }
+const MAX_DEVICE_KEYS_PER_IDENTITY = 5;
 function addKey(identity, keyType, keyHash) {
   if (!keyHash) return;
+  // Device-key cap: binding unlimited device ids would let one account
+  // poison eligibility for every future user of those devices (griefing)
+  // and bloat the identity table. A family sharing a few phones fits in 5.
+  if (keyType === 'device') {
+    const existingKey = row(`SELECT identity_id FROM offer_identity_keys
+      WHERE offer_kind=? AND key_type='device' AND key_hash=?`,
+      identity.offer_kind, keyHash);
+    if (!existingKey) {
+      const n = row(`SELECT COUNT(*) AS c FROM offer_identity_keys
+        WHERE identity_id=? AND key_type='device'`, identity.id).c;
+      if (n >= MAX_DEVICE_KEYS_PER_IDENTITY) return;
+    }
+  }
   // A key held by ANOTHER identity is never stolen or silently merged.
   const existing = row(`SELECT identity_id FROM offer_identity_keys
     WHERE offer_kind=? AND key_type=? AND key_hash=?`,
@@ -381,7 +404,7 @@ export function freeTripsView(rider) {
     total, used, reserved, remaining,
     can_use_now: status === 'active' && remaining > 0,
     message_ar: status === 'active'
-      ? `عندك ${remaining} ${remaining === 1 ? 'مشوار مجاني' : 'مشاوير مجانية'} في الفترة دي.`
+      ? `عندك ${arCount(remaining, 'مشوار مجاني واحد', 'مشوارين مجانيين', 'مشاوير مجانية', 'مشوار مجاني')} في الفترة دي.`
       : status === 'pending_device'
         ? 'المشاوير المجانية بتتفعّل من التطبيق على تليفونك.'
         : status === 'offer_stopped'
@@ -430,12 +453,14 @@ function grantRiderPeriod(rider, identity, actor) {
   return accountRow('rider', rider.id);
 }
 
-// Decide whether this trip takes a free trip. Explicit use_free_trip=true
-// with none available is an honest refusal (the app promised 0 EGP);
-// absent/false just pays the normal fare.
+// Decide whether this trip takes a free trip. Saleh (2026-12-14): the
+// rider CHOSES per trip with the «مشوار مجاني» toggle — a free trip is
+// NEVER auto-consumed. Only explicit use_free_trip=true applies one
+// (with none available that is an honest refusal, the app promised
+// 0 EGP); absent/false pays the normal fare and preserves the balance.
 export function planFreeTrip(rider, kind, fare, useFreeTrip) {
   const view = rider ? freeTripsView(rider) : null;
-  if (useFreeTrip === false) return { apply: false, view };
+  if (useFreeTrip !== true) return { apply: false, view };
   if (kind !== 'ride') {
     return useFreeTrip === true
       ? { apply: false, error: 'free_trip_not_for_kind', view }
@@ -522,9 +547,9 @@ export function subscriptionView(d, now = Date.now()) {
     const message = status === 'expired'
       ? (monthly === null
           ? 'اشتراكك خلص، وسعر الاشتراك الشهري لسه ما اتحددش من الإدارة.'
-          : `اشتراكك خلص. جدّد الاشتراك الشهري (${monthly} جنيه) عشان تكمل شغل على بُراق.`)
+          : `اشتراكك خلص. جدّد الاشتراك الشهري (${arDigits(monthly)} جنيه) عشان تكمل شغل على بُراق.`)
       : status === 'expiring_soon'
-        ? `اشتراكك هيخلص كمان ${daysLeft} ${daysLeft === 1 ? 'يوم' : 'أيام'}. جدّده قبل ما يخلص.`
+        ? `اشتراكك هيخلص كمان ${arCount(daysLeft, 'يوم واحد', 'يومين', 'أيام', 'يوم')}. جدّده قبل ما يخلص.`
         : status === 'paused'
           ? 'الشهر المجاني واقف دلوقتي من الإدارة، ومدته محفوظة لما يرجع.'
           : '';
@@ -553,6 +578,10 @@ export function subscriptionView(d, now = Date.now()) {
     started_at: d.subscription_started_at || null,
     expires_at: expiresAt,
     amount_egp: d.subscription_amount_egp ?? null,
+    // Penalty cash this captain collected for the admin, credited
+    // against his monthly subscription (src/penalties.js).
+    subscription_credit_balance_egp:
+      round2(d.subscription_credit_egp || 0),
     monthly_amount_egp: monthly,
     price_set: monthly !== null,
     days_left: daysLeft,

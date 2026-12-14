@@ -14,7 +14,7 @@ const PORT = 34991;
 const BASE = `http://127.0.0.1:${PORT}`;
 const tmp = mkdtempSync(join(tmpdir(), 'buraq-mega-chaos-'));
 const env = { ...process.env, PORT: String(PORT), DB_PATH: join(tmp, 'test.db'),
-  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', ADMIN_TOKEN: 'mega-admin-token' };
+  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', REQUIRE_PASSWORD: 'false', ADMIN_TOKEN: 'mega-admin-token' };
 const adminH = { Authorization: 'Bearer mega-admin-token' };
 const QUS = { lat: 25.918, lng: 32.762 };
 
@@ -326,8 +326,9 @@ async function main() {
       (await j('POST', '/api/v1/auth/otp/verify', { phone: otpRider.phone, code: '111111' })).status === 400);
     const otpOk = await j('POST', '/api/v1/auth/otp/verify',
       { phone: '+20' + otpRider.phone.slice(1), code: '000000' });
-    check('otp verify +20 form -> 200 with token',
-      otpOk.status === 200 && !!otpOk.data.token && otpOk.data.rider.id === otpRider.id,
+    check('otp verify +20 form -> 200 verified, NO session (known dev code)',
+      otpOk.status === 200 && !otpOk.data.token && otpOk.data.password_required === true &&
+      otpOk.data.rider.id === otpRider.id,
       `${otpOk.status} ${JSON.stringify(otpOk.data).slice(0, 120)}`);
     check('otp code reuse -> 400',
       (await j('POST', '/api/v1/auth/otp/verify', { phone: otpRider.phone, code: '000000' })).status === 400);

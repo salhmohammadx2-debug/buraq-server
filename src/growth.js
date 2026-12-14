@@ -16,6 +16,11 @@
 import { randomUUID } from 'node:crypto';
 import { row, all, run, nowIso } from './db.js';
 import { config } from './config.js';
+import { createRateLimiter, envLimit } from './rate-limit.js';
+// Coupon-code enumeration: validate is an oracle (exists? discount?), so
+// guessing codes is rate-limited per rider+IP.
+const couponValidateLimiter = createRateLimiter({
+  max: envLimit('COUPON_VALIDATE_MAX_PER_MIN', 30), windowMs: 60000 });
 
 export const TRIP_KINDS = ['ride', 'shipping', 'order', 'shared'];
 export const SECTION_LABELS_AR = {
@@ -136,7 +141,7 @@ export function discountFor(rules, fare) {
   if (fare == null || !Number.isFinite(Number(fare))) {
     return { discount_egp: null, payable_egp: null, pending_fare: true };
   }
-  const gross = round2(fare);
+  const gross = Math.max(0, round2(fare));
   let discount = rules.discount_type === 'percent'
     ? gross * Number(rules.discount_value) / 100
     : Number(rules.discount_value);
@@ -530,15 +535,30 @@ function cairoDateToUtc(dateStr, endOfDay = false) {
     Number(parts.second));
   return new Date(guess - (asUtc - guess));
 }
+// A YYYY-MM-DD string naming a day that exists (leap years included).
+export function isRealDateOnly(v) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(v || ''));
+  if (!m) return false;
+  const [y, mo, d] = [+m[1], +m[2], +m[3]];
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 &&
+    dt.getUTCDate() === d;
+}
 export function adminStatistics(query = {}, qusRegionId = null) {
   const todayCairo = cairoParts().date;
   const fromRaw = query.from || null, toRaw = query.to || null;
   const dateOnly = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v || '');
   let from, to;
+  if (fromRaw && dateOnly(fromRaw) && !isRealDateOnly(fromRaw)) {
+    return { status: 400, error: 'from_invalid' };
+  }
   if (fromRaw && dateOnly(fromRaw)) from = cairoDateToUtc(fromRaw);
   else if (fromRaw) { from = parseTripDate(fromRaw); if (!from) return { status: 400, error: 'from_invalid' }; }
   else from = cairoDateToUtc(new Date(Date.now() - 29 * 86400000)
     .toISOString().slice(0, 10));
+  if (toRaw && dateOnly(toRaw) && !isRealDateOnly(toRaw)) {
+    return { status: 400, error: 'to_invalid' };
+  }
   if (toRaw && dateOnly(toRaw)) to = cairoDateToUtc(toRaw, true);
   else if (toRaw) { to = parseTripDate(toRaw); if (!to) return { status: 400, error: 'to_invalid' }; }
   else to = cairoDateToUtc(todayCairo, true);
@@ -726,7 +746,11 @@ export function registerGrowthRoutes(route, ctx) {
     }
     if (!existing || body.discount_value !== undefined) {
       const v = parseMoney(body.discount_value);
-      if (!Number.isFinite(v) || v <= 0) return { error: 'discount_value_invalid' };
+      // 0.001 rounds to a stored 0.00 discount — a coupon that discounts
+      // nothing must be refused at creation, not discovered by a rider.
+      if (!Number.isFinite(v) || round2(v) <= 0) {
+        return { error: 'discount_value_invalid' };
+      }
       out.discount_value = round2(v);
     }
     if (out.discount_type === 'percent' && out.discount_value > 100) {
@@ -750,6 +774,10 @@ export function registerGrowthRoutes(route, ctx) {
         if (body[key] === null || body[key] === '') out[key] = null;
         else if (typeof body[key] === 'string' &&
             /^\d{4}-\d{2}-\d{2}$/.test(body[key].trim())) {
+          // 2026-02-30 must not silently roll over to 2 March.
+          if (!isRealDateOnly(body[key].trim())) {
+            return { error: `${key}_invalid` };
+          }
           out[key] = cairoDateToUtc(body[key].trim(), key === 'ends_at').toISOString();
         } else {
           const d = parseTripDate(body[key]);
@@ -916,6 +944,10 @@ export function registerGrowthRoutes(route, ctx) {
     return null;
   }
   route('POST', '/api/v1/coupons/validate', (req, params, body, auth) => {
+    const rl = couponValidateLimiter.hit(
+      `${auth?.subjectId || 'anon'}:${req.ip || ''}`);
+    if (!rl.allowed) return { status: 429, error: 'too_many_requests',
+      retry_after_seconds: rl.retry_after_seconds };
     if (auth && auth.role === 'driver') {
       return { status: 403, error: 'rider_token_required' };
     }

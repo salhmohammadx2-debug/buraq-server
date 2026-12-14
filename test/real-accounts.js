@@ -145,18 +145,29 @@ async function main() {
     const refAfterOut = await j('POST', '/api/v1/auth/refresh', { refresh_token: login2.data.refresh_token });
     check('refresh dead after logout', refAfterOut.status === 401);
 
-    // ---- legacy passwordless account: claim flow ----
-    const legacy = await j('POST', '/api/v1/auth/register', { name: 'قديم', phone: '01055550003' });
-    check('legacy passwordless register still works (migration window)',
-      legacy.status === 201 && legacy.data.rider.has_password === false);
+    // ---- legacy passwordless account: claim hole closed (default ON) ----
+    const legacyNoPw = await j('POST', '/api/v1/auth/register', { name: 'قديم', phone: '01055550003' });
+    check('new registration without password refused (REQUIRE_PASSWORD default)',
+      legacyNoPw.status === 400 && legacyNoPw.data.error === 'password_required');
+    const legacy = await j('POST', '/api/v1/auth/register',
+      { name: 'قديم', phone: '01055550003', password: 'legacy-pass-1' });
+    // Simulate the pre-password account already on the server.
+    const dbLegacy = new DatabaseSync(DB_PATH);
+    dbLegacy.prepare('UPDATE riders SET password_hash=NULL WHERE id=?').run(legacy.data.rider.id);
+    dbLegacy.close();
     const legacyLogin = await j('POST', '/api/v1/auth/login',
       { role: 'rider', phone: '01055550003', password: 'whatever-1' });
-    check('login to passwordless account -> 409 password_not_set',
-      legacyLogin.status === 409 && legacyLogin.data.error === 'password_not_set');
+    check('login to passwordless account -> 409 password_not_set + Arabic',
+      legacyLogin.status === 409 && legacyLogin.data.error === 'password_not_set' &&
+      /[\u0600-\u06FF]/.test(legacyLogin.data.message || ''));
     const claim = await j('POST', '/api/v1/auth/register',
-      { name: 'قديم', phone: '01055550003', password: 'claimed-pass-1' });
-    check('legacy account claims a password on re-register',
-      claim.status === 200 && claim.data.rider.has_password === true);
+      { name: 'حرامي', phone: '01055550003', password: 'claimed-pass-1' });
+    check('passwordless account cannot be claimed by phone alone (409)',
+      claim.status === 409 && claim.data.error === 'password_claim_requires_admin' &&
+      !claim.data.token);
+    const ownSet = await j('POST', '/api/v1/auth/password/set',
+      { new_password: 'claimed-pass-1' }, bearer(legacy.data.token));
+    check('own live session sets the first password', ownSet.status === 200);
     const claimImp = await j('POST', '/api/v1/auth/register', { name: 'حرامي', phone: '01055550003' });
     check('claimed account now password-protected', claimImp.status === 401);
 

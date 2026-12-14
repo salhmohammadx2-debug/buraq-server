@@ -89,7 +89,7 @@ async function main() {
   const env = {
     ...process.env, PORT: String(PORT), SUPERVISOR_PORT: String(SUP_PORT),
     DB_PATH: join(work, 'data', 'test.db'), ADMIN_TOKEN,
-    REQUIRE_AUTH: 'false', ALLOW_DEV_OTP: 'true',
+    REQUIRE_AUTH: 'false', ALLOW_DEV_OTP: 'true', REQUIRE_PASSWORD: 'false',
   };
   let sup = spawn('node', ['src/supervisor.js'], { cwd: work, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let supLogs = '';

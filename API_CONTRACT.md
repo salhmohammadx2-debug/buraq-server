@@ -297,7 +297,7 @@ There is no `toyota` entry (retired type).
 ## Auth / registration (OTP STUBBED — no real SMS is sent)
 
 ### `POST /api/v1/auth/register`
-Body: `{ name, phone }` → `201 { rider, token, otp_required: true, otp_stub: true, note }`
+Body: `{ name, phone, password }` (password required) → `201 { rider, token, otp_required: true, otp_stub: true, note }`
 Creates the rider (phone unverified) and requests an OTP (stub).
 
 ### `GET /api/v1/riders/me/status` (alias `GET /riders/me/status`)
@@ -317,25 +317,65 @@ self_deleted: true }`. Registering again (same or new phone) creates a
 fresh active account.
 
 ### `POST /api/v1/auth/otp/request`
-Body: `{ phone }` → `{ id, expires_at, sms_sent: false, stub: true, phone }`
+Body: `{ phone }` → `{ id, expires_at, sms_sent, stub, phone }`.
+Real SMS when the owner configured a gateway (below): a random 6-digit
+code is sent, `sms_sent:true, stub:false` only when the provider accepted
+it; provider failure → `503 sms_send_failed` and the code is burned.
+Dev stub (`ALLOW_DEV_OTP=true`, explicit owner switch): `sms_sent:false,
+stub:true`, code `000000`. Neither configured →
+`503 otp_provider_not_connected`. Throttle: 5 requests/phone/10min → `429`.
 
 ### `POST /api/v1/auth/otp/verify`
-Body: `{ phone, code }` → `{ verified, rider, token, dev_stub }` or `400 { ok:false, reason }`.
-Dev only (`ALLOW_DEV_OTP=true`): accepts code `000000`. With a real provider
-connected, this endpoint verifies the provider's code instead.
+Body: `{ phone, code }` → `{ verified, rider, password_required, dev_stub }` or `400 { ok:false, reason }` (`wrong_code|expired|no_code_requested|otp_provider_not_connected`, `429 too_many_attempts`).
+Codes expire in 10 minutes, are single-use, and 5 wrong tries burn the
+code. `dev_stub:true` only in dev mode; a password account never gets a
+session from OTP alone.
+
+### Push (FCM) + SMS gateway — admin status / owner config
+- `GET /api/v1/admin/push-sms/status` (admin) → `{ fcm:{configured,
+  project_id, service_account_set, missing[], app_requirements[],
+  registered_devices}, otp:{active, mode:'sms'|'dev_stub'|'inactive',
+  dev_otp, sms:{configured, enabled, active, source, endpoint, sender,
+  key_set, key_masked, missing[]}} }` — exactly what is missing, never a
+  secret value.
+- `PUT /api/v1/admin/push-sms/sms` (OWNER only) `{ enabled?, endpoint?,
+  api_key?, sender?, key_header?, key_prefix?, body_template?,
+  to_format? }` — generic HTTP gateway: `POST endpoint`, header
+  `<key_header>: <key_prefix><api_key>` (default `Authorization: Bearer`),
+  JSON `{to:"+20…", sender, text}` (or `body_template` with
+  `{{to}} {{sender}} {{text}} {{code}}`). HTTPS required (http only for
+  localhost). Empty `api_key` keeps the stored one, `null` clears it.
+  Stored server-side; returned masked only; never in `/admin/settings`.
+  Env alternative: `SMS_ENDPOINT/SMS_API_KEY/SMS_SENDER`.
+- `POST /api/v1/admin/push-sms/sms/test` (OWNER only) `{ phone }` →
+  `{sent:true}` only on the provider's real 2xx, else `503 {sent:false}`.
+- FCM credentials are environment-only (`FCM_PROJECT_ID` +
+  `FCM_SERVICE_ACCOUNT_JSON`/`_PATH`); each APK also needs its
+  `google-services.json` (`com.saleh.buraq[.captain|.admin]`).
 
 ## Real accounts (passwords, sessions, admin owner/helpers)
 
-Registration accepts an optional `password` (min 8 chars rider/captain,
-10 admin; weak/common rejected `password_too_short|password_too_weak`).
-During the migration window (`REQUIRE_PASSWORD=false`, default) accounts
-without a password keep working and may claim one by re-registering with
-the same phone + `password`, or via `POST /auth/password/set` with their
-session. Once an account HAS a password it is enforced everywhere:
-re-registering that phone without/with a wrong password is
-`401 password_required|invalid_credentials` — knowing a phone number no
-longer impersonates its owner. Flip `REQUIRE_PASSWORD=true` when the apps
-ship the password field so new registrations must set one.
+Registration REQUIRES `password` (min 8 chars rider/captain, 10 admin;
+weak/common rejected `password_too_short|password_too_weak`;
+`REQUIRE_PASSWORD` defaults ON — `false` is an explicit local-pilot
+relaxation only). A legacy passwordless account (password_hash NULL)
+cannot be claimed or logged into by phone number alone:
+re-registering its phone (with or without a new password) is
+`409 password_claim_requires_admin` with an Arabic `message`, and
+login is `409 password_not_set`. Only its own live session may set the
+first password (`POST /auth/password/set`), or the OWNER sets/resets
+it from admin: `POST /api/v1/admin/riders/:id/reset-password` /
+`POST /api/v1/admin/drivers/:id/reset-password` `{ new_password }`
+(owner-only — a helper gets `403 owner_only`; all the person's
+sessions are revoked and the reset is audited). Once an account HAS a
+password it is enforced everywhere: re-registering that phone
+without/with a wrong password is `401 password_required|
+invalid_credentials`. The dev-OTP stub never issues a session and
+never sets a password (known code): `otp/verify` only verifies, and
+`password/reset/verify` accepts ONLY a real-provider SMS code
+(`dev_stub:false`); the dev-stub code is
+`503 otp_provider_not_connected` — owner reset above is the recovery
+path while no real SMS provider is connected.
 
 Every register/login/refresh returns a session:
 `{ token, refresh_token, token_type:"Bearer", session_id, expires_at,

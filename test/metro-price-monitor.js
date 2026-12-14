@@ -52,7 +52,7 @@ const fixtureUrl = `http://127.0.0.1:${fixture.address().port}/metro-tickets/`;
 
 const tmp = mkdtempSync(join(tmpdir(), 'buraq-metro-test-'));
 const env = { ...process.env, PORT: '34579', DB_PATH: join(tmp, 'm.db'),
-  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', ADMIN_TOKEN: 'metro-test-admin',
+  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', REQUIRE_PASSWORD: 'false', ADMIN_TOKEN: 'metro-test-admin',
   METRO_PRICE_SOURCE_URL: fixtureUrl, METRO_PRICE_CHECK: 'off' };
 const child = spawn('node', ['src/server.js'],
   { env, cwd: new URL('..', import.meta.url).pathname, stdio: ['ignore', 'pipe', 'pipe'] });

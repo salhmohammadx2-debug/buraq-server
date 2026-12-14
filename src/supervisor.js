@@ -77,8 +77,12 @@ const state = {
 
 // ---------- logging (child stdout/stderr -> logs/server.log) ----------
 function redact(text) {
-  if (!state.adminToken) return text;
-  return text.split(state.adminToken).join('[redacted]');
+  let out = String(text);
+  if (state.adminToken) out = out.split(state.adminToken).join('[redacted]');
+  // The child may mint+print a bootstrap admin token the supervisor does
+  // not know (fresh DB): never persist it in the log file / logs endpoint.
+  out = out.replace(/(admin token[^:\n]*:)\s*\S+/gi, '$1 [redacted]');
+  return out;
 }
 function writeLog(chunk) {
   const text = redact(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk));
@@ -200,6 +204,8 @@ function send(res, status, obj) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
+    'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
+    'Cache-Control': 'no-store',
   });
   res.end(JSON.stringify(obj));
 }
@@ -430,6 +436,19 @@ async function actionConfig(body) {
 }
 
 // ---------- HTTP API (every endpoint requires the admin token) ----------
+// Online token-guessing against the supervisor is rate-limited per IP:
+// 20 failed auths in 15 minutes locks that IP out of the supervisor.
+const authFailures = new Map(); // ip -> { count, resetAt }
+function supervisorAuthLocked(ip) {
+  const b = authFailures.get(ip);
+  return !!b && b.resetAt > Date.now() && b.count >= 20;
+}
+function supervisorAuthFailed(ip) {
+  const now = Date.now();
+  let b = authFailures.get(ip);
+  if (!b || b.resetAt <= now) { b = { count: 0, resetAt: now + 15 * 60000 }; authFailures.set(ip, b); }
+  b.count++;
+}
 async function handle(req, res) {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -442,7 +461,13 @@ async function handle(req, res) {
   const url = new URL(req.url, 'http://x');
   const path = url.pathname;
   if (!path.startsWith('/supervisor/')) return send(res, 404, { error: 'not_found', path });
-  if (!isAuthorized(req)) return send(res, 403, { error: 'admin_only' });
+  const ip = req.socket?.remoteAddress || '';
+  // Authorized owner is never locked out by someone else's guessing from
+  // the same NAT/IP; guessing itself gets 429 once the budget is spent.
+  if (!isAuthorized(req)) {
+    if (supervisorAuthLocked(ip)) return send(res, 429, { error: 'too_many_requests' });
+    supervisorAuthFailed(ip); return send(res, 403, { error: 'admin_only' });
+  }
 
   try {
     if (req.method === 'GET' && path === '/supervisor/status') {

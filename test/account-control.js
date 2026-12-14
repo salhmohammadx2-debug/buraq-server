@@ -14,7 +14,7 @@ const PORT = 34572;
 const BASE = `http://127.0.0.1:${PORT}`;
 const tmp = mkdtempSync(join(tmpdir(), 'buraq-acct-test-'));
 const env = { ...process.env, PORT: String(PORT), DB_PATH: join(tmp, 'test.db'),
-  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'false', ADMIN_TOKEN: 'test-admin-token' };
+  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'false', REQUIRE_PASSWORD: 'false', ADMIN_TOKEN: 'test-admin-token' };
 
 let pass = 0, fail = 0;
 function check(name, ok, extra = '') {
@@ -84,7 +84,7 @@ async function main() {
     const accept = await j('POST', `/api/v1/trips/${trip1.data.trip.id}/offer/respond`,
       { driver_id: cap1.id, decision: 'accept' }, cap1.h);
     check('captain accepts', accept.status === 200 && accept.data.trip.status === 'accepted');
-    await j('POST', `/api/v1/trips/${trip1.data.trip.id}/progress`, { status: 'completed' }, cap1.h);
+    for (const s of ['en_route','arrived','boarded','completed']) await j('POST', `/api/v1/trips/${trip1.data.trip.id}/progress`, { status: s }, cap1.h);
 
     // --- admin-only + protected accounts ---
     const noAdmin = await j('POST', `/api/v1/admin/drivers/${cap1.id}/suspend`, {}, cap1.h);

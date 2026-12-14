@@ -12,7 +12,7 @@ const PORT = 34569;
 const BASE = `http://127.0.0.1:${PORT}`;
 const tmp = mkdtempSync(join(tmpdir(), 'buraq-auth-test-'));
 const env = { ...process.env, PORT: String(PORT), DB_PATH: join(tmp, 'test.db'),
-  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'false', ADMIN_TOKEN: 'test-admin-token' };
+  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'false', REQUIRE_PASSWORD: 'false', ADMIN_TOKEN: 'test-admin-token' };
 
 let pass = 0, fail = 0;
 function check(name, ok, extra = '') {

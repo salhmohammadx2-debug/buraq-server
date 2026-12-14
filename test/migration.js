@@ -14,7 +14,7 @@ const PORT = 34568;
 const BASE = `http://127.0.0.1:${PORT}`;
 const tmp = mkdtempSync(join(tmpdir(), 'buraq-migration-test-'));
 const DB_PATH = join(tmp, 'old.db');
-const env = { ...process.env, PORT: String(PORT), DB_PATH, REQUIRE_AUTH: 'false', ALLOW_DEV_OTP: 'true',
+const env = { ...process.env, PORT: String(PORT), DB_PATH, REQUIRE_AUTH: 'false', ALLOW_DEV_OTP: 'true', REQUIRE_PASSWORD: 'false',
   ADMIN_TOKEN: 'migration-test-admin' };
 
 let pass = 0, fail = 0;

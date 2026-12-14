@@ -99,7 +99,7 @@ async function integration() {
   const BASE = `http://127.0.0.1:${PORT}`;
   const tmp = mkdtempSync(join(tmpdir(), 'buraq-fcm-test-'));
   const env = { ...process.env, PORT: String(PORT), DB_PATH: join(tmp, 'test.db'),
-    REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'false', ADMIN_TOKEN: 'test-admin-token' };
+    REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'false', REQUIRE_PASSWORD: 'false', ADMIN_TOKEN: 'test-admin-token' };
   delete env.FCM_PROJECT_ID; delete env.FCM_SERVICE_ACCOUNT_JSON;
   delete env.FCM_SERVICE_ACCOUNT_PATH; delete env.FCM_CLIENT_EMAIL; delete env.FCM_PRIVATE_KEY;
   const child = spawn('node', ['src/server.js'],
@@ -124,10 +124,10 @@ async function integration() {
     }
     check('server starts', up, logs.slice(-300));
 
-    const rider = await j('POST', '/api/v1/auth/register', { name: 'راكب إشعارات', phone: '01022220001' });
+    const rider = await j('POST', '/api/v1/auth/register', { name: 'راكب إشعارات', phone: '01022220001', password: 'rider-pass-123' });
     const riderH = bearer(rider.data.token);
     const cap = await j('POST', '/api/v1/drivers/register',
-      { name: 'كابتن إشعارات', phone: '01022220002', vehicle_type: 'tuk-tuk', tier: 'unverified', documents: {} });
+      { name: 'كابتن إشعارات', phone: '01022220002', password: 'captain-pass-123', vehicle_type: 'tuk-tuk', tier: 'unverified', documents: {} });
     const capH = bearer(cap.data.token);
 
     const noAuth = await j('POST', '/api/v1/push/tokens', { token: 'dev-1' });

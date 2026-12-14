@@ -1,1 +1,1 @@
-{"allowDevOtp":false,"dbPath":"./data/buraq.db","host":"0.0.0.0","port":3000,"publicBaseUrl":"http://localhost:3000","requireAuth":true,"requirePassword":false}
+{"allowDevOtp":false,"dbPath":"./data/buraq.db","host":"0.0.0.0","port":3000,"publicBaseUrl":"http://localhost:3000","requireAuth":true,"requirePassword":true}

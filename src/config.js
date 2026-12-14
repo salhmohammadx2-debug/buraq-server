@@ -48,11 +48,14 @@ export const config = {
   // (REQUIRE_AUTH=false / ALLOW_DEV_OTP=true), never silently open.
   requireAuth: bool(process.env.REQUIRE_AUTH ?? fileCfg.requireAuth, true),
   allowDevOtp: bool(process.env.ALLOW_DEV_OTP ?? fileCfg.allowDevOtp, false),
-  // Passwords: optional during the migration window so existing app installs
-  // (which send no password yet) are not locked out; once an account HAS a
-  // password it is always enforced. REQUIRE_PASSWORD=true makes new
-  // registrations set one (flip it when the apps ship the password field).
-  requirePassword: bool(process.env.REQUIRE_PASSWORD ?? fileCfg.requirePassword, false),
+  // Passwords: REQUIRED by default (the apps ship the password field).
+  // A legacy passwordless account can no longer be claimed/logged into by
+  // phone number alone: only its own live session may set a password, or
+  // the OWNER resets it from admin (POST /admin/{riders,drivers}/:id/
+  // reset-password, owner-only) so real users are never locked out.
+  // REQUIRE_PASSWORD=false is an explicit local-pilot relaxation only,
+  // exactly like REQUIRE_AUTH=false — never a silent default.
+  requirePassword: bool(process.env.REQUIRE_PASSWORD ?? fileCfg.requirePassword, true),
   // Session lifetimes. Access token = what the apps already store as
   // `token` (long-lived so login persists); refresh token rotates and
   // revokes the old pair on every use. Admin sessions are shorter.

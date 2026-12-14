@@ -16,7 +16,7 @@ const PORT = 34573;
 const BASE = `http://127.0.0.1:${PORT}`;
 const tmp = mkdtempSync(join(tmpdir(), 'buraq-self-test-'));
 const env = { ...process.env, PORT: String(PORT), DB_PATH: join(tmp, 'test.db'),
-  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'false', ADMIN_TOKEN: 'test-admin-token' };
+  REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'false', REQUIRE_PASSWORD: 'false', ADMIN_TOKEN: 'test-admin-token' };
 
 let pass = 0, fail = 0;
 function check(name, ok, extra = '') {
@@ -131,8 +131,7 @@ async function main() {
     check('rider delete blocked during accepted trip (409)',
       riderDelActive.status === 409 &&
       riderDelActive.data.error === 'active_trip_in_progress');
-    await j('POST', `/api/v1/trips/${trip1.data.trip.id}/progress`,
-      { status: 'completed' }, cap1.h);
+    for (const s of ['en_route','arrived','boarded','completed']) await j('POST', `/api/v1/trips/${trip1.data.trip.id}/progress`, { status: s }, cap1.h);
 
     // --- captain self-delete after trip ends: gone, anonymized, re-register fresh ---
     const delCap = await j('DELETE', '/api/v1/drivers/me', { id: cap2.id }, cap1.h);

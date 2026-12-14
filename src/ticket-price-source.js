@@ -89,19 +89,69 @@ export function parseMetroFareTable(html) {
   throw new Error('metro_fare_table_not_found');
 }
 
+// SSRF guard: the ONLY fetchable source is the official Cairo Governorate
+// https page. An operator may override it via METRO_PRICE_SOURCE_URL
+// (fixture/local testing — host-level config, not request input), and
+// then exactly that URL is allowed. Redirects are followed manually and
+// only within the same origin, so a compromised/redirecting source can
+// never bounce the server into loopback/metadata/internal addresses.
+// The body is streamed with a hard cap (res.text() first would buffer an
+// unbounded response into memory before any size check).
+function allowedSourceUrl(sourceUrl) {
+  let u;
+  try { u = new URL(sourceUrl); } catch { return false; }
+  if (u.username || u.password) return false;
+  if (sourceUrl === METRO_FARE_SOURCE_URL) return true;
+  if (process.env.METRO_PRICE_SOURCE_URL &&
+      sourceUrl === process.env.METRO_PRICE_SOURCE_URL) {
+    return ['http:', 'https:'].includes(u.protocol);
+  }
+  return u.protocol === 'https:' && u.hostname === 'www.cairo.gov.eg';
+}
 export async function fetchMetroFares({ url, fetchImpl = fetch, timeoutMs = 15000 } = {}) {
   const sourceUrl = url || process.env.METRO_PRICE_SOURCE_URL || METRO_FARE_SOURCE_URL;
+  if (!allowedSourceUrl(sourceUrl)) throw new Error('source_url_not_allowed');
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetchImpl(sourceUrl, {
-      signal: ctrl.signal,
-      headers: { 'User-Agent': 'Buraq/1.0 (metro fare daily check; admin-approved publishing)' },
-      redirect: 'follow',
-    });
+    let current = sourceUrl;
+    let res = null;
+    for (let hop = 0; hop <= 3; hop++) {
+      res = await fetchImpl(current, {
+        signal: ctrl.signal,
+        headers: { 'User-Agent': 'Buraq/1.0 (metro fare daily check; admin-approved publishing)' },
+        redirect: 'manual',
+      });
+      if (![301, 302, 303, 307, 308].includes(res.status)) break;
+      const loc = res.headers?.get?.('location');
+      if (!loc || hop === 3) throw new Error('source_redirect_invalid');
+      const next = new URL(loc, current);
+      if (next.origin !== new URL(current).origin) {
+        throw new Error('source_redirect_cross_origin');
+      }
+      current = next.href;
+    }
     if (!res.ok) throw new Error(`source_http_${res.status}`);
-    const html = await res.text();
-    if (html.length > MAX_HTML_BYTES) throw new Error('source_too_large');
+    let html = '';
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let bytes = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > MAX_HTML_BYTES) {
+          try { await reader.cancel(); } catch {}
+          throw new Error('source_too_large');
+        }
+        html += decoder.decode(value, { stream: true });
+      }
+      html += decoder.decode();
+    } else {
+      html = await res.text();
+      if (html.length > MAX_HTML_BYTES) throw new Error('source_too_large');
+    }
     return { tiers: parseMetroFareTable(html), source_url: sourceUrl,
       fetched_at: new Date().toISOString() };
   } finally {

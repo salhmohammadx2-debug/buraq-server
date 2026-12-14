@@ -86,9 +86,11 @@ export function defaultAppConfig() {
 function isPlainObject(v) {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 function deepMerge(base, overlay) {
   const out = { ...base };
   for (const [k, v] of Object.entries(overlay || {})) {
+    if (DANGEROUS_KEYS.has(k)) continue; // never merge prototype keys
     out[k] = isPlainObject(v) && isPlainObject(base[k])
       ? deepMerge(base[k], v) : v;
   }
@@ -102,7 +104,7 @@ function storedSections() {
   for (const r of all('SELECT key, value FROM app_config')) {
     try {
       const v = JSON.parse(r.value);
-      if (isPlainObject(v)) out[r.key] = v;
+      if (isPlainObject(v) && !DANGEROUS_KEYS.has(r.key)) out[r.key] = v;
     } catch { /* ignore corrupt row */ }
   }
   return out;
@@ -215,6 +217,41 @@ function normalizeWhatsapp(raw) {
   return null;
 }
 
+// SSRF guard for admin-announced addresses / support URL: loopback,
+// link-local (cloud metadata 169.254.169.254), CGNAT, reserved and
+// internal-suffix hosts must never be announced to every phone (apps
+// probe the migration address and then send it their tokens). RFC1918
+// LAN stays allowed: the pilot server lives on Saleh's LAN and a LAN
+// migration target is the intended use — but only the OWNER may announce
+// one (enforced in server.js), never a helper.
+export function isBlockedHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h.endsWith('.localhost') ||
+      h.endsWith('.local') || h.endsWith('.internal') ||
+      h === 'metadata.google.internal' || h === 'instance-data' ||
+      h.startsWith('metadata.')) return true;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if (a === 0 || a === 127 || a >= 240) return true; // unspecified/loopback/reserved
+    if (a === 169 && b === 254) return true; // link-local + cloud metadata
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT (incl. metadata)
+    if (a === 192 && b === 0) return true;
+    if (a === 198 && (b === 18 || b === 19 || b === 51)) return true;
+    if (a === 203 && b === 0) return true; // TEST-NET-3
+    return false; // RFC1918 + public allowed
+  }
+  if (h.includes(':')) { // IPv6 literal
+    if (h === '::1' || h === '::') return true;
+    if (/^fe[89ab]/.test(h)) return true; // link-local fe80::/10
+    if (/^f[cd]/.test(h)) return true; // unique-local fc00::/7
+    if (h.startsWith('ff')) return true; // multicast
+    if (h.startsWith('2001:db8')) return true;
+    if (h.startsWith('::ffff:')) return isBlockedHost(h.slice(7));
+    return false;
+  }
+  return false;
+}
 function validateLeaf(kind, value, path) {
   const bad = (error) => ({ error, field: path });
   if (Array.isArray(kind) && kind[0] === 'number') {
@@ -279,7 +316,7 @@ function validateLeaf(kind, value, path) {
       let u;
       try { u = new URL(t); } catch { return bad('invalid_website_url'); }
       if (u.protocol !== 'https:' || u.username || u.password ||
-          !(u.hostname.includes('.') || u.hostname === 'localhost')) {
+          isBlockedHost(u.hostname) || !u.hostname.includes('.')) {
         return bad('invalid_website_url');
       }
       return { value: t };
@@ -295,8 +332,10 @@ function validateLeaf(kind, value, path) {
       try { u = new URL(t); } catch { return bad('invalid_server_address'); }
       if (!['http:', 'https:'].includes(u.protocol) || u.username ||
           u.password || u.pathname !== '/' || u.search || u.hash ||
-          !(u.hostname.includes('.') || u.hostname === 'localhost' ||
-            /^\d{1,3}(\.\d{1,3}){3}$/.test(u.hostname))) {
+          isBlockedHost(u.hostname) ||
+          !(u.hostname.includes('.') ||
+            /^\d{1,3}(\.\d{1,3}){3}$/.test(u.hostname) ||
+            u.hostname.includes(':'))) {
         return bad('invalid_server_address');
       }
       return { value: u.origin };

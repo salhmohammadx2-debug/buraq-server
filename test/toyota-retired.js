@@ -21,7 +21,7 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const tmp = mkdtempSync(join(tmpdir(), 'buraq-toyota-test-'));
 const DB_PATH = join(tmp, 'test.db');
 const env = { ...process.env, PORT: String(PORT), DB_PATH, REQUIRE_AUTH: 'true',
-  ALLOW_DEV_OTP: 'true', ADMIN_TOKEN: 'toyota-test-admin',
+  ALLOW_DEV_OTP: 'true', REQUIRE_PASSWORD: 'false', ADMIN_TOKEN: 'toyota-test-admin',
   METRO_PRICE_CHECK: 'off', METRO_PRICE_SOURCE_URL: 'http://127.0.0.1:9/none' };
 delete env.TICKET_PRICE_SOURCE_URL;
 const adminH = { Authorization: 'Bearer toyota-test-admin' };

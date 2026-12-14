@@ -93,7 +93,8 @@ CREATE TABLE IF NOT EXISTS drivers (
   documents_meta TEXT NOT NULL DEFAULT '{}',
   location_updated_at TEXT,
   -- Real account credential: scrypt hash only (src/auth.js), never plaintext.
-  -- NULL = legacy passwordless account (migration window; see REQUIRE_PASSWORD).
+  -- NULL = legacy passwordless account (unclaimable by phone alone while
+  -- REQUIRE_PASSWORD is on, the default; owner resets it from admin).
   password_hash TEXT,
   password_updated_at TEXT,
   phone_verified INTEGER NOT NULL DEFAULT 0,
@@ -641,6 +642,58 @@ CREATE TABLE IF NOT EXISTS notifications_log (
   channel TEXT NOT NULL DEFAULT 'stub',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- Fake-GPS / security alerts for admin review (never auto-ban).
+CREATE TABLE IF NOT EXISTS security_alerts (
+  id TEXT PRIMARY KEY,
+  driver_id TEXT NOT NULL,
+  driver_name TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL,
+  detail_ar TEXT NOT NULL DEFAULT '',
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_security_alerts_driver
+  ON security_alerts(driver_id, kind, created_at);
+
+-- Private admin notifications (Saleh): the OWNER sends one to ONE helper
+-- account individually; nobody may send one to the owner (enforced in
+-- src/server.js). recipient/sender are admin_accounts ids ('admin' =
+-- bootstrap owner token identity for the sender only).
+CREATE TABLE IF NOT EXISTS admin_notifications (
+  id TEXT PRIMARY KEY,
+  recipient_admin_id TEXT NOT NULL,
+  sender_admin_id TEXT NOT NULL,
+  sender_name TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  read_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_admin_notifications_recipient
+  ON admin_notifications(recipient_admin_id, created_at);
+
+-- Admin <-> owner messages (Saleh): helpers reach the owner ONLY through
+-- complaints/contact messages; the owner replies to that helper. This is
+-- deliberately separate from admin_notifications: a complaint/contact
+-- message to the owner is allowed, a notification to the owner is not.
+CREATE TABLE IF NOT EXISTS admin_messages (
+  id TEXT PRIMARY KEY,
+  from_admin_id TEXT NOT NULL,
+  to_admin_id TEXT NOT NULL,
+  from_name TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'contact'
+    CHECK (kind IN ('complaint','contact','reply')),
+  subject TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL,
+  parent_id TEXT,
+  read_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_admin_messages_to
+  ON admin_messages(to_admin_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_admin_messages_from
+  ON admin_messages(from_admin_id, created_at);
 `;
 
 db.exec(SCHEMA);
@@ -1138,6 +1191,7 @@ addColumnIfMissing('riders', 'free_trip_period_started_at', 'TEXT');
 addColumnIfMissing('riders', 'free_trip_period_ends_at', 'TEXT');
 addColumnIfMissing('riders', 'free_trips_total', 'INTEGER NOT NULL DEFAULT 0');
 addColumnIfMissing('riders', 'free_trips_used', 'INTEGER NOT NULL DEFAULT 0');
+addColumnIfMissing('riders', 'photo', 'TEXT'); // rider profile photo (data URL/https), shown to his captain
 addColumnIfMissing('trips', 'original_fare_egp', 'REAL');
 addColumnIfMissing('trips', 'discount_egp', 'REAL'); // shared with coupons; NULL = pending fare
 addColumnIfMissing('trips', 'free_trip', 'INTEGER NOT NULL DEFAULT 0');
@@ -1160,6 +1214,43 @@ db.exec(`UPDATE drivers SET subscription_plan = COALESCE(subscription_plan, '');
            ON offer_audit(account_role, account_id, created_at);
          CREATE INDEX IF NOT EXISTS idx_trips_free_reserved
            ON trips(rider_id, free_trip_status);`);
+
+// ---------- scheduled-cancellation penalties (Saleh, idempotent) ----------
+// Cancel a scheduled booking >1h after booking => 25% of the fare,
+// added to the rider's next trip; that captain collects cash, confirms,
+// and the amount credits his monthly subscription (src/penalties.js).
+db.exec(`
+CREATE TABLE IF NOT EXISTS rider_penalties (
+  id TEXT PRIMARY KEY,
+  rider_id TEXT NOT NULL,
+  source_trip_id TEXT NOT NULL UNIQUE,
+  attached_trip_id TEXT,
+  fare_egp REAL NOT NULL,
+  amount_egp REAL NOT NULL,
+  scheduled_at TEXT,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending','attached','collected','waived')),
+  collected_by_driver_id TEXT,
+  collected_at TEXT,
+  subscription_credit_egp REAL,
+  waived_by TEXT NOT NULL DEFAULT '',
+  waive_reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_penalties_rider
+  ON rider_penalties(rider_id, status);
+CREATE INDEX IF NOT EXISTS idx_penalties_attached
+  ON rider_penalties(attached_trip_id, status);`);
+addColumnIfMissing('trips', 'penalty_egp', 'REAL NOT NULL DEFAULT 0');
+addColumnIfMissing('trips', 'accepted_at', 'TEXT');
+addColumnIfMissing('rider_penalties', 'kind',
+  "TEXT NOT NULL DEFAULT 'scheduled_cancel'");
+addColumnIfMissing('drivers', 'subscription_credit_egp',
+  'REAL NOT NULL DEFAULT 0');
+db.exec(`UPDATE trips SET penalty_egp = COALESCE(penalty_egp, 0);
+         UPDATE drivers SET subscription_credit_egp =
+           COALESCE(subscription_credit_egp, 0);`);
 
 export function row(sql, ...params) { return db.prepare(sql).get(...params); }
 export function all(sql, ...params) { return db.prepare(sql).all(...params); }

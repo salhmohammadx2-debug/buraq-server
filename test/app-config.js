@@ -22,7 +22,7 @@ const QUS = { lat: 25.9157, lng: 32.7630 };
 
 async function boot(dbPath) {
   const env = { ...process.env, PORT: String(PORT), DB_PATH: dbPath,
-    REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true',
+    REQUIRE_AUTH: 'true', ALLOW_DEV_OTP: 'true', REQUIRE_PASSWORD: 'false',
     ADMIN_TOKEN: 'app-config-test-admin' };
   delete env.OFFER_TIMEOUT_MS;
   const child = spawn('node', ['src/server.js'],
