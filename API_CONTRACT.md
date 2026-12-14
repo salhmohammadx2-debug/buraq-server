@@ -1488,6 +1488,51 @@ fare). Changing destination re-prices the original/discount, fare stays
   device_fingerprint }`.
 
 
+## Microbus lines (Saleh's redesign — defined line, seat booking)
+
+A microbus is a vehicle with a DEFINED LINE (`src/microbus.js`), not a
+free-form shared ride. The captain (approved, microbus vehicle) or the
+admin for him defines: route from->to, named stops along the road
+(`stops:[{name,lat,lng}]`, endpoints are stops too), seat `capacity`
+(e.g. 14), and `departure_rule`: `when_full` | `time` | `either`
+(`departure_time` "HH:MM" Africa/Cairo for the timed rules). Each line
+has one current run: `boarding -> departed -> arrived` (or
+`cancelled`); `reopen` starts the next boarding run. A run departs
+automatically when its seats fill (when_full/either), at its time when
+it has riders (an empty timed run rolls to the next day), or by the
+captain/admin `depart`. On departure every booked rider gets WS
+`microbus.departed` with «الميكروباص اتحرك»; captain
+`POST .../location` emits `microbus.location` (live lat/lng +
+progress_km/pct + next_stop) to booked riders, the captain and admins.
+`microbus.line_updated` broadcasts seat changes; `microbus.arrived` /
+`microbus.cancelled` close the loop. Cash on boarding; no phones cross
+between rider and captain.
+
+Fare is PER PERSON by travelled distance from the admin fare table
+(`GET /api/v1/microbus/fares`, `PUT /api/v1/admin/microbus/fares`
+`{bands:[{min_km,max_km|null,fare_egp}]}` contiguous from 0, only the
+last band open-ended; seeded defaults include 4-6km=10 EGP/person).
+Distance is along the stop polyline between pickup and dropoff stops.
+
+- `GET /api/v1/microbus/lines?lat&lng&radius_km` — active
+  boarding/departed lines passing near the point, nearest first, with
+  stops, `seats_left` + «فاضل كام كرسي», nearest stop, expected pickup.
+- `GET /api/v1/microbus/lines/:id`, `GET .../:id/quote?pickup_stop_index&dropoff_stop_index`
+  — line view / distance + fare-per-person quote.
+- `POST /api/v1/microbus/lines` (captain own; admin + `captain_id`),
+  `PUT|DELETE /api/v1/microbus/lines/:id` (owner/admin; route edits
+  blocked while riders are booked, delete is soft + cancels bookings).
+- `POST /api/v1/microbus/lines/:id/book {seats,pickup_stop_index,dropoff_stop_index}`
+  (rider) — atomic seat booking (BEGIN IMMEDIATE; concurrent requests
+  can never overbook), one active booking per rider per run.
+- `POST /api/v1/microbus/bookings/:id/cancel`, `GET /api/v1/microbus/bookings/mine`
+  (rider; cancel only before departure).
+- `GET /api/v1/microbus/lines/mine` (captain, with rider names, no
+  phones), `GET /api/v1/admin/microbus/lines` (admin, all + fare bands).
+- `POST /api/v1/microbus/lines/:id/depart|arrive|reopen|cancel-run`
+  (owner/admin), `POST /api/v1/microbus/lines/:id/location {lat,lng}`
+  (owning captain only).
+
 ## What is NOT real yet (honest stubs)
 
 - **SMS/OTP**: `src/otp.js` logs only. No SMS is sent. Dev code `000000` works

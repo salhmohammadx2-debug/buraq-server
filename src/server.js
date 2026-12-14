@@ -88,6 +88,7 @@ import { cancelPenaltyQuote, createPenaltyForCancelledTrip,
 import { registerLedgerRoutes } from './ledger.js';
 import { registerPhotoRoutes, photoMetaList, deletePhotosFor,
   normalizeOwnedPhotoEntries } from './photos.js';
+import { registerMicrobusRoutes } from './microbus.js';
 // Flood limiters for surfaces the persisted auth lockout does not cover.
 // Generous defaults (real apps never hit them), env-tunable, 429 honest.
 const registerLimiter = createRateLimiter({
@@ -6836,6 +6837,20 @@ registerLedgerRoutes(route, { driverFromAuth, subscriptionView });
 // Real photos: authenticated upload (own photos only) + admin/uploader
 // -only byte serving. Never a public route.
 registerPhotoRoutes(route, { cleanText });
+// Microbus lines (Saleh's redesign): captain/admin-defined route +
+// stops, per-person distance fare, atomic seat booking, departure
+// state machine, live location/progress to booked riders.
+registerMicrobusRoutes(route, { adminOnly, cleanText, driverFromAuth,
+  riderFromAuth, broadcastAll, emitToAdmins,
+  emitToUser: (role, id, event) => {
+    const msg = JSON.stringify(event);
+    for (const ws of allSockets) {
+      const wsRole = ws._role === 'captain' ? 'driver' : ws._role;
+      if (wsRole === role && ws._subject === id && ws.readyState === 1) {
+        ws.send(msg);
+      }
+    }
+  } });
 
 // ---------- HTTP server ----------
 const server = createServer(async (req, res) => {
