@@ -188,7 +188,7 @@ async function main() {
   check('three clickable stat cards with real counts',
     home.stats.length === 3 && home.stats[0].includes('المشاوير الشغالة') &&
     home.stats[1].includes('الكباتن أونلاين') && home.stats[2].includes('العملاء') &&
-    home.stats.some((s) => s.includes('1')),
+    home.stats.some((s) => s.includes('1') || s.includes('١')),
     JSON.stringify(home.stats));
   check('stat cards go to detail pages',
     JSON.stringify(home.statGo) === JSON.stringify(['liveTrips', 'liveCaptains', 'liveClients']));
