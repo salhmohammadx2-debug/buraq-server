@@ -378,6 +378,14 @@ CREATE TABLE IF NOT EXISTS complaints (
   resolution_reason TEXT NOT NULL DEFAULT '',
   reviewed_by TEXT NOT NULL DEFAULT '',
   reviewed_at TEXT,
+  -- Admin reply delivered back to the sender's own app (rider/captain):
+  -- status lifecycle received (انتظار) -> in_progress (قيد المعالجة)
+  -- -> resolved (تم الحل); 'dismissed' is the legacy closed-no-action.
+  admin_reply TEXT NOT NULL DEFAULT '',
+  admin_reply_at TEXT,
+  admin_reply_by TEXT NOT NULL DEFAULT '',
+  admin_reply_by_name TEXT NOT NULL DEFAULT '',
+  updated_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -694,6 +702,39 @@ CREATE INDEX IF NOT EXISTS idx_admin_messages_to
   ON admin_messages(to_admin_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_admin_messages_from
   ON admin_messages(from_admin_id, created_at);
+
+-- Admin bell event feed (Saleh): EVERY operational event lands here with
+-- an Arabic who-did-what description + the exact admin page/item to open
+-- on tap (target_page/target_kind/target_id). Owner + helpers all read
+-- the same feed; read state is PER admin account (admin_event_reads),
+-- so one helper reading never clears the owner's badge. dedupe_key
+-- makes re-emitted transitions (trip.updated storms, backfill on every
+-- boot) land exactly once.
+CREATE TABLE IF NOT EXISTS admin_events (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  title_ar TEXT NOT NULL,
+  body_ar TEXT NOT NULL DEFAULT '',
+  actor_role TEXT NOT NULL DEFAULT '',
+  actor_id TEXT,
+  actor_name TEXT NOT NULL DEFAULT '',
+  target_page TEXT NOT NULL DEFAULT 'myNotifications',
+  target_kind TEXT NOT NULL DEFAULT '',
+  target_id TEXT,
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  dedupe_key TEXT UNIQUE,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_admin_events_created
+  ON admin_events(created_at DESC);
+CREATE TABLE IF NOT EXISTS admin_event_reads (
+  event_id TEXT NOT NULL REFERENCES admin_events(id),
+  admin_id TEXT NOT NULL,
+  read_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (event_id, admin_id)
+);
+CREATE INDEX IF NOT EXISTS idx_admin_event_reads_admin
+  ON admin_event_reads(admin_id);
 `;
 
 db.exec(SCHEMA);
@@ -1162,8 +1203,13 @@ addColumnIfMissing('complaints', 'resolution_action', "TEXT NOT NULL DEFAULT ''"
 addColumnIfMissing('complaints', 'resolution_reason', "TEXT NOT NULL DEFAULT ''");
 addColumnIfMissing('complaints', 'reviewed_by', "TEXT NOT NULL DEFAULT ''");
 addColumnIfMissing('complaints', 'reviewed_at', 'TEXT');
+addColumnIfMissing('complaints', 'admin_reply', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('complaints', 'admin_reply_at', 'TEXT');
+addColumnIfMissing('complaints', 'admin_reply_by', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('complaints', 'admin_reply_by_name', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('complaints', 'updated_at', 'TEXT');
 db.exec(`UPDATE complaints SET status='received'
-           WHERE status IS NULL OR status NOT IN ('received','resolved','dismissed');
+           WHERE status IS NULL OR status NOT IN ('received','in_progress','resolved','dismissed');
          UPDATE complaints SET
            target_rider_id = (SELECT t.rider_id FROM trips t WHERE t.id = complaints.trip_id),
            target_rider_name = COALESCE((SELECT r.name FROM trips t

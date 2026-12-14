@@ -835,11 +835,48 @@ Rider/admin token → `403 driver_token_required`; bad type → `400 bad_type`
 ### `GET /api/v1/captain/complaints` — captain token only
 → `{ complaints: [] }` — only his own, newest first, with queue status.
 
-### `GET /api/v1/complaints?source_role=rider|captain&status=received|resolved|dismissed|all&limit=N` — admin only
+### `GET /api/v1/complaints?source_role=rider|captain&status=received|in_progress|resolved|dismissed|all&limit=N` — admin only
 → `{ complaints: [] }` (both sources, newest first, default limit 100,
 max 500; bad `source_role` → `400 bad_source_role`, bad `status` →
 `400 bad_status`). Admin view includes `target_rider_phone`,
-`resolution_reason`, `reviewed_by`.
+`resolution_reason`, `reviewed_by`. Every complaint view carries
+`status_ar` (انتظار/قيد المعالجة/تم الحل) + `admin_reply`/`admin_reply_at`
+(the replier's identity is admin-only).
+
+### Complaints control — admin only (owner + helpers; delete owner-only)
+- `GET /api/v1/admin/complaints/:id` → `{ complaint, can_delete }`.
+- `POST /api/v1/admin/complaints/:id/reply` `{ reply, status? }` — stores
+  the reply, moves `received` → `in_progress` unless `status` is given,
+  notifies the sender in his app (WS `complaint.reply` + push log).
+- `POST /api/v1/admin/complaints/:id/status` `{ status }` — accepts
+  `received|in_progress|resolved|dismissed` or the Arabic labels;
+  notifies the sender (WS `complaint.status`).
+- `DELETE /api/v1/admin/complaints/:id` (alias `POST .../delete`) —
+  **owner only**; a helper gets `403 owner_only` (helpers may reply and
+  set status, never erase the record). All actions are audited
+  (`admin_audit`) and land in the bell feed.
+- `GET /api/v1/complaints/mine` — rider token; his own complaints with
+  reply + status (captains use `GET /api/v1/captain/complaints`).
+
+## Admin bell event feed — admin only (owner + helpers)
+Every operational event (rider/captain registrations and actions,
+complaints, captain applications, vehicle-change requests, SOS,
+security alerts, trips/orders/shipping/shared created/accepted/
+arrived/started/completed/cancelled/no-driver, shipping quotes,
+microbus bookings/runs, feed posts, penalties, admin decisions) is
+stored in `admin_events` with an Arabic who-did-what description
+(`title_ar`/`body_ar`), `actor_*`, `created_at`, and the exact tap
+target (`target_page`/`target_kind`/`target_id`, also nested as
+`target`). Admin sockets get a live WS `{ type: "admin.event", event }`.
+Read state is **per admin account** (owner bootstrap + owner account
+count as one identity); one helper reading never clears another badge.
+Recent complaints/applications/vehicle-changes/SOS/security alerts are
+backfilled on boot (dedupe keys make it idempotent).
+- `GET /api/v1/admin/events?limit=N&unread=1&before=ISO` →
+  `{ events: [...], unread }` (newest first, each with `read`).
+- `GET /api/v1/admin/events/unread-count` → `{ unread }` (bell badge).
+- `POST /api/v1/admin/events/:id/read` → `{ event, unread }`.
+- `POST /api/v1/admin/events/read-all` → `{ ok, marked, unread }`.
 
 ### Captain-complaint queue + admin actions — admin only
 `GET /api/v1/admin/captain-complaints?status=received|resolved|dismissed|all&limit=N`

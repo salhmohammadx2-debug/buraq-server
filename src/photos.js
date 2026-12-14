@@ -3,7 +3,10 @@
 // under a random id (no filesystem path is ever derived from user input,
 // so path traversal has nothing to traverse) and are served ONLY to an
 // admin (owner or helper) or to the uploader himself — never publicly,
-// never to another rider/captain. Type is decided by magic bytes, never
+// never to another rider/captain. The ONE exception is kind='chat'
+// (trip-chat photos): the other participant of the trip that message
+// belongs to (its rider / its assigned-or-offered captain) may fetch
+// that photo, and nobody else. Type is decided by magic bytes, never
 // by the claimed name/type: jpeg/png/webp only, <= 5 MB decoded.
 import { randomUUID, createHash } from 'node:crypto';
 import { row, all, run, nowIso } from './db.js';
@@ -13,9 +16,85 @@ export const PHOTO_MAX_BYTES = 5 * 1024 * 1024;
 // Base64 inflates by 4/3; the upload route gets this JSON body cap and
 // every other route keeps the small default cap.
 export const PHOTO_BODY_MAX_BYTES = Math.ceil(PHOTO_MAX_BYTES * 4 / 3) + 64 * 1024;
-const PHOTO_KINDS = ['personal', 'vehicle', 'document', 'vehicle_change'];
+const PHOTO_KINDS = ['personal', 'vehicle', 'document', 'vehicle_change', 'chat'];
 const MAX_PHOTOS_PER_OWNER = 100;
 const MAX_PHOTO_BYTES_PER_OWNER = 50 * 1024 * 1024;
+// Chat photos get their own quota so a chatty trip can never block a
+// captain's documents (and documents can never block chat): clients
+// downscale to ~1600px JPEG before upload, so this is generous.
+const MAX_CHAT_PHOTOS_PER_OWNER = 500;
+const MAX_CHAT_PHOTO_BYTES_PER_OWNER = 100 * 1024 * 1024;
+const PHOTO_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Trip-chat schema, migrated in place on existing DBs (Saleh's phone
+// DB included): trip_messages.photo_id links a chat message to its
+// stored photo, and photos.kind learns 'chat' (CHECK constraint, so
+// the table is rebuilt once, preserving every existing photo byte).
+let chatSchemaReady = false;
+export function ensureChatPhotoSchema() {
+  if (chatSchemaReady) return;
+  const tm = all('PRAGMA table_info(trip_messages)');
+  if (tm.length && !tm.some((c) => c.name === 'photo_id')) {
+    run('ALTER TABLE trip_messages ADD COLUMN photo_id TEXT');
+  }
+  if (tm.length) {
+    run(`CREATE INDEX IF NOT EXISTS idx_trip_messages_photo
+           ON trip_messages(photo_id)`);
+  }
+  const ph = row(`SELECT sql FROM sqlite_master
+                   WHERE type='table' AND name='photos'`);
+  if (ph && ph.sql && !ph.sql.includes("'chat'")) {
+    run('BEGIN IMMEDIATE');
+    try {
+      run('DROP TABLE IF EXISTS photos_chat_migration');
+      run(`CREATE TABLE photos_chat_migration (
+        id TEXT PRIMARY KEY,
+        owner_role TEXT NOT NULL CHECK (owner_role IN ('rider','driver')),
+        owner_id TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'document'
+          CHECK (kind IN ('personal','vehicle','document','vehicle_change','chat')),
+        category TEXT NOT NULL DEFAULT '',
+        mime TEXT NOT NULL CHECK (mime IN ('image/jpeg','image/png','image/webp')),
+        size INTEGER NOT NULL,
+        sha256 TEXT NOT NULL DEFAULT '',
+        original_name TEXT NOT NULL DEFAULT '',
+        data BLOB NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`);
+      run(`INSERT INTO photos_chat_migration
+             (id, owner_role, owner_id, kind, category, mime, size, sha256,
+              original_name, data, created_at)
+           SELECT id, owner_role, owner_id, kind, category, mime, size,
+                  sha256, original_name, data, created_at FROM photos`);
+      run('DROP TABLE photos');
+      run('ALTER TABLE photos_chat_migration RENAME TO photos');
+      run(`CREATE INDEX IF NOT EXISTS idx_photos_owner
+             ON photos(owner_role, owner_id, created_at)`);
+      run('COMMIT');
+    } catch (e) {
+      try { run('ROLLBACK'); } catch { /* already rolled back */ }
+      throw e;
+    }
+  }
+  chatSchemaReady = true;
+}
+
+// A chat message may only carry a photo the SENDER uploaded as
+// kind='chat'. Attaching a personal/document photo (or somebody
+// else's photo) is refused, so chat can never become a side door
+// that grants the counterpart access to identity documents.
+export function validateChatPhoto(ownerRole, ownerId, photoId) {
+  ensureChatPhotoSchema();
+  if (typeof photoId !== 'string' || !PHOTO_ID_RE.test(photoId)) {
+    return { status: 400, error: 'photo_id_invalid' };
+  }
+  const p = row('SELECT * FROM photos WHERE id=?', photoId);
+  if (!p) return { status: 404, error: 'photo_not_found' };
+  if (p.kind !== 'chat' || p.owner_role !== ownerRole || p.owner_id !== ownerId) {
+    return { status: 403, error: 'photo_not_owned' };
+  }
+  return { photo: photoMeta(p) };
+}
 const uploadLimiter = createRateLimiter({
   max: envLimit('PHOTO_UPLOAD_MAX_PER_HOUR', 120), windowMs: 3600000 });
 
@@ -43,7 +122,7 @@ function photoMeta(p) {
 export function photoMetaList(ownerRole, ownerId) {
   return all(`SELECT id, owner_role, owner_id, kind, category, mime, size,
                      original_name, created_at
-                FROM photos WHERE owner_role=? AND owner_id=?
+                FROM photos WHERE owner_role=? AND owner_id=? AND kind<>'chat'
                ORDER BY created_at, rowid`, ownerRole, ownerId).map(photoMeta);
 }
 
@@ -65,7 +144,7 @@ export function normalizeOwnedPhotoEntries(ownerRole, ownerId, photos) {
     if (!pid) { out.push(x); continue; }
     if (typeof pid !== 'string' || !/^[0-9a-f-]{36}$/i.test(pid)) return null;
     const p = row('SELECT * FROM photos WHERE id=?', pid);
-    if (!p || p.owner_role !== ownerRole || p.owner_id !== ownerId) return null;
+    if (!p || p.kind === 'chat' || p.owner_role !== ownerRole || p.owner_id !== ownerId) return null;
     out.push(photoMeta(p));
   }
   return out;
@@ -105,6 +184,7 @@ function decodeImageBody(body) {
 }
 
 export function registerPhotoRoutes(route, { cleanText }) {
+  ensureChatPhotoSchema();
   function uploadPhoto(req, params, body, auth) {
     // Authenticated rider/captain uploading HIS OWN photo. The owner is
     // the token subject, never a body field. Admins do not upload here.
@@ -123,7 +203,7 @@ export function registerPhotoRoutes(route, { cleanText }) {
     }
     const kind = body.kind === undefined ? 'document' : body.kind;
     if (!PHOTO_KINDS.includes(kind)) return { status: 400, error: 'photo_kind_invalid' };
-    if (ownerRole === 'rider' && kind !== 'personal') {
+    if (ownerRole === 'rider' && !['personal', 'chat'].includes(kind)) {
       return { status: 400, error: 'photo_kind_invalid' };
     }
     const category = body.category === undefined ? '' : cleanText(body.category, 80);
@@ -140,11 +220,14 @@ export function registerPhotoRoutes(route, { cleanText }) {
       return { status: decoded.status || 400, error: decoded.error,
         max_bytes: PHOTO_MAX_BYTES };
     }
+    const isChat = kind === 'chat';
     const usage = row(`SELECT COUNT(*) AS c, COALESCE(SUM(size),0) AS bytes
-                         FROM photos WHERE owner_role=? AND owner_id=?`,
+                         FROM photos WHERE owner_role=? AND owner_id=?
+                           AND ${isChat ? "kind='chat'" : "kind<>'chat'"}`,
       ownerRole, ownerId);
-    if (usage.c >= MAX_PHOTOS_PER_OWNER ||
-        usage.bytes + decoded.buf.length > MAX_PHOTO_BYTES_PER_OWNER) {
+    if (usage.c >= (isChat ? MAX_CHAT_PHOTOS_PER_OWNER : MAX_PHOTOS_PER_OWNER) ||
+        usage.bytes + decoded.buf.length >
+          (isChat ? MAX_CHAT_PHOTO_BYTES_PER_OWNER : MAX_PHOTO_BYTES_PER_OWNER)) {
       return { status: 409, error: 'photo_quota_exceeded' };
     }
     const id = randomUUID();
@@ -160,7 +243,7 @@ export function registerPhotoRoutes(route, { cleanText }) {
     // applications + person pages render them). Vehicle-change photos
     // are attached by id when he submits the request (validated there),
     // so they are not duplicated into his current documents.
-    if (ownerRole === 'driver' && kind !== 'vehicle_change') {
+    if (ownerRole === 'driver' && ['personal', 'vehicle', 'document'].includes(kind)) {
       let docs = {};
       try { docs = JSON.parse(acct.documents_meta || '{}'); } catch { docs = {}; }
       if (!Array.isArray(docs.uploaded_photos)) docs.uploaded_photos = [];
@@ -182,8 +265,10 @@ export function registerPhotoRoutes(route, { cleanText }) {
   route('POST', '/photos', uploadPhoto, { maxBodyBytes: PHOTO_BODY_MAX_BYTES });
 
   function getPhoto(req, params, body, auth) {
-    // Admin (owner/helper) or the uploader only. Anonymous and other
-    // riders/captains get nothing — there is no public photo URL.
+    // Admin (owner/helper) or the uploader only — plus, for a trip-chat
+    // photo, the other participant of the trip it was sent in (its
+    // rider / assigned-or-offered captain). Anonymous and everyone
+    // else get nothing — there is no public photo URL.
     if (!auth || !['rider', 'driver', 'admin'].includes(auth.role)) {
       return { status: 401, error: 'unauthorized' };
     }
@@ -196,7 +281,21 @@ export function registerPhotoRoutes(route, { cleanText }) {
     if (!p) return { status: 404, error: 'photo_not_found' };
     const isAdmin = auth.role === 'admin';
     const isOwner = auth.role === p.owner_role && auth.subjectId === p.owner_id;
-    if (!isAdmin && !isOwner) return { status: 403, error: 'photo_forbidden' };
+    let isTripParticipant = false;
+    if (!isAdmin && !isOwner && p.kind === 'chat') {
+      ensureChatPhotoSchema();
+      isTripParticipant = !!row(
+        `SELECT m.id FROM trip_messages m JOIN trips t ON t.id = m.trip_id
+          WHERE m.photo_id = ?
+            AND ((? = 'rider' AND t.rider_id = ?)
+              OR (? = 'driver' AND (t.driver_id = ?
+                                     OR t.current_offer_driver_id = ?)))
+          LIMIT 1`,
+        id, auth.role, auth.subjectId, auth.role, auth.subjectId, auth.subjectId);
+    }
+    if (!isAdmin && !isOwner && !isTripParticipant) {
+      return { status: 403, error: 'photo_forbidden' };
+    }
     return { __binary: Buffer.from(p.data), contentType: p.mime, status: 200 };
   }
   route('GET', '/api/v1/photos/:id', getPhoto);

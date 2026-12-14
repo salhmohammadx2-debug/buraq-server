@@ -81,6 +81,10 @@ async function main() {
   await j('POST', `/api/v1/trips/${trip.data.trip.id}/offer/respond`,
     { driver_id: capId, decision: 'accept' }, capH);
   check('seeded active trip', trip.status === 201);
+  const seedComplaint = await j('POST', '/api/v1/complaints', {
+    type: 'lost_item', description: 'نسيت محفظة في التوك توك',
+    rider_phone: '01077770001' }, bearer(rider.data.token));
+  check('seeded rider complaint', seedComplaint.status === 201);
 
   // ---- serve admin export ----
   const html = readFileSync(ADMIN_HTML);
@@ -297,6 +301,56 @@ async function main() {
     })()`);
     check(`header ${btn} -> ${page}`, r === page, r);
   }
+  // ---- bell events + complaint control through the real UI ----
+  const bellFlow = await ev(`(async () => {
+    go('dash', true); await new Promise(r => setTimeout(r, 1500));
+    const badge = document.querySelector('#hdrBellBadge');
+    const badgeText = badge ? badge.textContent : '';
+    document.querySelector('#hdrBell').click();
+    await new Promise(r => setTimeout(r, 1500));
+    const mainText = document.querySelector('#main').innerText;
+    const evBtn = [...document.querySelectorAll('[data-bell-event]')]
+      .find(b => b.innerText.includes('شكوى جديدة'));
+    const hasEvent = !!evBtn;
+    if (evBtn) evBtn.click();
+    await new Promise(r => setTimeout(r, 1500));
+    const detailPage = current;
+    const detailText = document.querySelector('#main').innerText;
+    const box = document.querySelector('#bqComplaintReply');
+    if (box) box.value = 'لقينا المحفظة، هنكلمك النهاردة';
+    const send = document.querySelector('#bqComplaintReplySend');
+    if (send) send.click();
+    await new Promise(r => setTimeout(r, 2000));
+    const afterReply = document.querySelector('#main').innerText;
+    const resolvedBtn = document.querySelector('[data-complaint-status="resolved"]');
+    if (resolvedBtn) resolvedBtn.click();
+    await new Promise(r => setTimeout(r, 2000));
+    return { badgeText, mainText: mainText.slice(0, 600), hasEvent,
+      detailPage, detailText: detailText.slice(0, 600),
+      afterReply: afterReply.slice(0, 600),
+      finalText: document.querySelector('#main').innerText.slice(0, 600) };
+  })()`);
+  check('bell badge shows unread count', /^[0-9١-٩]/.test(bellFlow.badgeText) &&
+    bellFlow.badgeText !== '0', bellFlow.badgeText);
+  check('bell page lists Arabic events (who did what)',
+    bellFlow.mainText.includes('أحداث بُراق') &&
+    bellFlow.mainText.includes('شكوى جديدة') && bellFlow.hasEvent,
+    bellFlow.mainText);
+  check('bell tap opens exact complaint detail',
+    bellFlow.detailPage === 'complaintDetail' &&
+    bellFlow.detailText.includes('نسيت محفظة') &&
+    bellFlow.detailText.includes('عميل حي'), bellFlow.detailText);
+  check('reply from UI shows on detail', bellFlow.afterReply.includes('لقينا المحفظة'),
+    bellFlow.afterReply);
+  const riderMine = await j('GET', '/api/v1/complaints/mine', undefined,
+    bearer(rider.data.token));
+  const myComp = (riderMine.data.complaints || [])
+    .find((c) => c.id === seedComplaint.data.complaint.id);
+  check('rider sees UI reply + تم الحل status', !!myComp &&
+    myComp.admin_reply.includes('لقينا المحفظة') &&
+    myComp.status === 'resolved' && myComp.status_ar === 'تم الحل',
+    JSON.stringify(myComp));
+
   const realErrors = consoleErrors.filter((e) =>
     !/favicon|net::ERR|Failed to load resource|maplibre|tiles\.openfreemap|router\.project-osrm/i.test(e));
   check('no page JS errors', realErrors.length === 0, realErrors.join(' | '));

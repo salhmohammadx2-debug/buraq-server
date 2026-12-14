@@ -87,8 +87,11 @@ import { cancelPenaltyQuote, createPenaltyForCancelledTrip,
   registerPenaltyRoutes } from './penalties.js';
 import { registerLedgerRoutes } from './ledger.js';
 import { registerPhotoRoutes, photoMetaList, deletePhotosFor,
-  normalizeOwnedPhotoEntries } from './photos.js';
+  normalizeOwnedPhotoEntries, validateChatPhoto } from './photos.js';
 import { registerMicrobusRoutes } from './microbus.js';
+import { recordAdminEvent, adminEventView, listAdminEvents,
+  adminEventsUnread, markAdminEventRead, markAllAdminEventsRead,
+  backfillAdminEvents } from './admin-events.js';
 // Flood limiters for surfaces the persisted auth lockout does not cover.
 // Generous defaults (real apps never hit them), env-tunable, 429 honest.
 const registerLimiter = createRateLimiter({
@@ -115,6 +118,7 @@ seedIfEmpty();
 runDemoCleanup(); // remove old seeded demo drivers/feed from existing DBs (once, exact-match)
 runRetiredVehicleTypes(); // excluded types (covered Toyota) deactivated/offline, records preserved
 ensureAdminToken(); // mints+prints once if needed; validation is by hash lookup
+try { backfillAdminEvents(); } catch (e) { console.log('[admin-bell] backfill skipped:', e.message); }
 function reqMeta(req) {
   return { ip: req?.ip || req?.socket?.remoteAddress || '',
     userAgent: req?.headers?.['user-agent'] || '',
@@ -1067,9 +1071,363 @@ function emitToTrip(tripId, event) {
   const msg = JSON.stringify(event);
   for (const ws of room) { if (ws.readyState === 1) ws.send(msg); }
 }
+// ---------- admin bell event feed (Saleh) ----------
+// Every emitToAdmins() event is ALSO derived into a persistent bell
+// entry (src/admin-events.js): Arabic who-did-what + exact tap target.
+// Heartbeats (driver.location) and pure sync noise are excluded; trip
+// status transitions are recorded once per real transition (dedupe
+// keys), never per broadcast storm.
+const tripStatusSeen = new Map(); // tripId -> last status this boot saw
+function bellName(table, id) {
+  if (!id) return '';
+  try { return row(`SELECT name FROM ${table} WHERE id=?`, id)?.name || ''; }
+  catch { return ''; }
+}
+const TRIP_KIND_AR = { ride: 'مشوار', order: 'أوردر', shipping: 'شحنة شحن',
+  shared: 'رحلة مشتركة' };
+function tripBellBody(t) {
+  const parts = [];
+  if (t.rider_name || t.rider_id) {
+    parts.push(`الراكب ${t.rider_name || bellName('riders', t.rider_id)}`.trim());
+  }
+  if (t.driver_id) parts.push(`الكابتن ${bellName('drivers', t.driver_id)}`.trim());
+  if (t.from_name || t.to_name) {
+    parts.push(`من ${t.from_name || 'مكان الركوب'} إلى ${t.to_name || 'الوجهة'}`);
+  }
+  const fare = t.amount_due_egp ?? t.fare;
+  if (fare != null) parts.push(`الأجرة ${fare} جنيه كاش`);
+  return parts.filter(Boolean).join(' — ');
+}
+function tripBellEvent(t, actionAr, kind, dedupeKey, actorRole, actorId, actorName) {
+  const kindAr = TRIP_KIND_AR[t.kind] || 'مشوار';
+  return recordAdminEvent({
+    kind, titleAr: `${actionAr} ${kindAr}${actorName ? ` — ${actorName}` : ''}`,
+    bodyAr: tripBellBody(t), actorRole, actorId, actorName,
+    targetPage: 'liveTrips', targetKind: 'trip', targetId: t.id,
+    meta: { trip_id: t.id, trip_kind: t.kind, status: t.status,
+      rider_id: t.rider_id || null, driver_id: t.driver_id || null },
+    dedupeKey });
+}
+function deriveAdminBellEvent(event) {
+  try {
+    const type = event?.type || '';
+    if (!type || type === 'admin.event' || type === 'driver.location') return null;
+    // --- trips: creation + real status transitions ---
+    if (type === 'trip.created' || type === 'trip.scheduled') {
+      const t = event.trip; if (!t?.id) return null;
+      tripStatusSeen.set(t.id, t.status);
+      return tripBellEvent(t,
+        type === 'trip.scheduled' ? 'حجز مجدول جديد:' : 'طلب جديد:',
+        type === 'trip.scheduled' ? 'trip.scheduled' : 'trip.created',
+        `trip-created:${t.id}`, 'rider', t.rider_id,
+        t.rider_name || bellName('riders', t.rider_id));
+    }
+    if (type === 'trip.updated' && event.trip?.id) {
+      const t = event.trip;
+      const prev = tripStatusSeen.get(t.id);
+      tripStatusSeen.set(t.id, t.status);
+      if (prev === t.status) return null;
+      // First sighting this boot: only a fresh trip counts as created;
+      // an old in-flight trip is seeded silently (no fake event).
+      const freshMs = Date.now() - Date.parse(
+        String(t.created_at || '').replace(' ', 'T') + 'Z');
+      if (prev === undefined && !(freshMs >= 0 && freshMs < 3 * 60000)) return null;
+      const riderName = t.rider_name || bellName('riders', t.rider_id);
+      const driverName = bellName('drivers', t.driver_id);
+      switch (t.status) {
+        case 'requested': case 'offered':
+          return tripBellEvent(t, 'طلب جديد:', 'trip.created',
+            `trip-created:${t.id}`, 'rider', t.rider_id, riderName);
+        case 'accepted': case 'en_route':
+          return tripBellEvent(t, 'الكابتن قبل', 'trip.accepted',
+            `trip-accepted:${t.id}:${t.driver_id || ''}`,
+            'captain', t.driver_id, driverName);
+        case 'arrived':
+          return tripBellEvent(t, 'الكابتن وصل عند الراكب في', 'trip.arrived',
+            `trip-arrived:${t.id}`, 'captain', t.driver_id, driverName);
+        case 'boarded':
+          return tripBellEvent(t, 'بدأ', 'trip.started',
+            `trip-started:${t.id}`, 'rider', t.rider_id, riderName);
+        case 'completed':
+          return tripBellEvent(t, 'اكتمل', 'trip.completed',
+            `trip-completed:${t.id}`, 'captain', t.driver_id, driverName);
+        case 'cancelled':
+          return tripBellEvent(t, 'اتلغى', 'trip.cancelled',
+            `trip-cancelled:${t.id}`, '', null, '');
+        case 'no_driver':
+          return tripBellEvent(t, 'مفيش كابتن متاح لـ', 'trip.no_driver',
+            `trip-no-driver:${t.id}`, 'rider', t.rider_id, riderName);
+        default: return null;
+      }
+    }
+    if (type === 'trip.cancelled' && event.trip?.id) {
+      const t = event.trip;
+      tripStatusSeen.set(t.id, 'cancelled');
+      const byAr = event.cancelled_by === 'driver' ? 'الكابتن لغى'
+        : event.cancelled_by === 'admin' ? 'الإدارة لغت' : 'الراكب لغى';
+      const actorName = event.cancelled_by === 'driver'
+        ? bellName('drivers', t.driver_id)
+        : event.cancelled_by === 'rider'
+          ? (t.rider_name || bellName('riders', t.rider_id)) : 'الإدارة';
+      return tripBellEvent(t, byAr, 'trip.cancelled',
+        `trip-cancelled:${t.id}`,
+        event.cancelled_by === 'driver' ? 'captain'
+          : event.cancelled_by === 'admin' ? 'admin' : 'rider',
+        event.cancelled_by === 'driver' ? t.driver_id : t.rider_id, actorName);
+    }
+    if (type.startsWith('trip.quote_') && event.trip?.id) {
+      const t = event.trip;
+      const ar = { 'trip.quote_submitted': 'الكابتن بعت سعر الشحنة',
+        'trip.quote_accepted': 'الراكب قبل سعر الشحنة',
+        'trip.quote_rejected': 'الراكب رفض سعر الشحنة' }[type];
+      return tripBellEvent(t, ar + ' —', type,
+        `${type}:${t.id}:${event.quote?.price_egp ?? ''}`,
+        type === 'trip.quote_submitted' ? 'captain' : 'rider',
+        type === 'trip.quote_submitted' ? t.driver_id : t.rider_id,
+        type === 'trip.quote_submitted' ? bellName('drivers', t.driver_id)
+          : (t.rider_name || bellName('riders', t.rider_id)));
+    }
+    if (type === 'trip.confirmation_timeout' && event.trip?.id) {
+      return tripBellEvent(event.trip, 'تأكيد راكب متأخر في',
+        'trip.confirmation_timeout',
+        `trip-confirm-timeout:${event.trip.id}:${event.awaiting_confirmation || ''}`,
+        'rider', event.trip.rider_id,
+        event.trip.rider_name || bellName('riders', event.trip.rider_id));
+    }
+    if (type === 'trip.scheduled_dispatched' && event.trip?.id) {
+      return tripBellEvent(event.trip, 'بدأ الحجز المجدول:', 'trip.scheduled_dispatched',
+        `trip-sched-dispatch:${event.trip.id}`, 'rider', event.trip.rider_id,
+        event.trip.rider_name || bellName('riders', event.trip.rider_id));
+    }
+    // --- complaints ---
+    if (type === 'complaint.created' && event.complaint?.id) {
+      const c = event.complaint;
+      const who = c.source_role === 'captain' ? 'الكابتن' : 'الراكب';
+      return recordAdminEvent({
+        kind: type, titleAr: `شكوى جديدة من ${who} ${c.source_name || ''}`.trim(),
+        bodyAr: `رقم التأكيد ${c.confirmation_number} — ${String(c.description || '').slice(0, 160)}`,
+        actorRole: c.source_role, actorId: c.source_id, actorName: c.source_name || '',
+        targetPage: 'inbox', targetKind: 'complaint', targetId: c.id,
+        meta: { complaint_id: c.id, confirmation_number: c.confirmation_number,
+          source_role: c.source_role },
+        dedupeKey: `complaint-created:${c.id}` });
+    }
+    if ((type === 'complaint.resolved' || type === 'complaint.replied' ||
+         type === 'complaint.status' || type === 'complaint.deleted') &&
+        (event.complaint?.id || event.complaint_id)) {
+      const c = event.complaint || {};
+      const ar = { 'complaint.resolved': 'اتقفلت شكوى كابتن بقرار إدارة',
+        'complaint.replied': 'الإدارة ردت على شكوى',
+        'complaint.status': 'اتغيرت حالة شكوى',
+        'complaint.deleted': 'الإدارة حذفت شكوى' }[type];
+      return recordAdminEvent({
+        kind: type, titleAr: ar,
+        bodyAr: [c.confirmation_number ? `رقم التأكيد ${c.confirmation_number}` : '',
+          event.status_ar || '', event.actor_name ? `بواسطة ${event.actor_name}` : '']
+          .filter(Boolean).join(' — '),
+        actorRole: 'admin', actorId: event.actor_id || null,
+        actorName: event.actor_name || 'الإدارة',
+        targetPage: 'inbox', targetKind: 'complaint',
+        targetId: c.id || event.complaint_id,
+        meta: { complaint_id: c.id || event.complaint_id,
+          confirmation_number: c.confirmation_number || null },
+        dedupeKey: event.dedupe_key || null });
+    }
+    // --- SOS + security ---
+    if (type === 'sos.alert' && event.sos?.id) {
+      const a = event.sos;
+      return recordAdminEvent({
+        kind: type,
+        titleAr: `نداء استغاثة SOS من ${a.subject_role === 'driver' ? 'الكابتن' : 'الراكب'} ${a.subject_name || ''}`.trim(),
+        bodyAr: a.message || 'طلب مساعدة عاجلة — الموقع في صفحة تنبيهات الأمان',
+        actorRole: a.subject_role === 'driver' ? 'captain' : 'rider',
+        actorId: a.subject_id, actorName: a.subject_name || '',
+        targetPage: 'alerts', targetKind: 'sos', targetId: a.id,
+        meta: { sos_id: a.id, trip_id: a.trip_id || null },
+        dedupeKey: `sos:${a.id}` });
+    }
+    if ((type === 'sos.acknowledged' || type === 'sos.resolved') && event.sos?.id) {
+      return recordAdminEvent({
+        kind: type,
+        titleAr: type === 'sos.acknowledged' ? 'الإدارة استلمت نداء SOS' : 'اتقفل نداء SOS',
+        bodyAr: event.sos.subject_name || '', actorRole: 'admin',
+        actorName: 'الإدارة', targetPage: 'alerts', targetKind: 'sos',
+        targetId: event.sos.id, meta: { sos_id: event.sos.id },
+        dedupeKey: `${type}:${event.sos.id}` });
+    }
+    if (type === 'security.alert' && event.alert) {
+      const a = event.alert;
+      return recordAdminEvent({
+        kind: type, titleAr: `تنبيه أمان: ${a.driver_name || 'كابتن'}`,
+        bodyAr: a.detail_ar || a.kind || '', actorRole: 'captain',
+        actorId: a.driver_id, actorName: a.driver_name || '',
+        targetPage: 'alerts', targetKind: 'security', targetId: a.id || null,
+        meta: { security_alert_id: a.id || null, captain_id: a.driver_id },
+        dedupeKey: a.id ? `security:${a.id}` : null });
+    }
+    // --- captain applications / vehicle change / registrations ---
+    if (type === 'captain.application' && event.driver?.id) {
+      const d = event.driver;
+      return recordAdminEvent({
+        kind: type, titleAr: `طلب تسجيل كابتن جديد: ${d.name}`,
+        bodyAr: 'مستني مراجعة الإدارة والموافقة أو الرفض',
+        actorRole: 'captain', actorId: d.id, actorName: d.name,
+        targetPage: 'applications', targetKind: 'captain', targetId: d.id,
+        meta: { captain_id: d.id, vehicle_type_key: d.vehicle_type_key || null },
+        dedupeKey: event.dedupe_key || `captain-application:${d.id}` });
+    }
+    if (type === 'rider.registered' && event.rider?.id) {
+      const r = event.rider;
+      return recordAdminEvent({
+        kind: type, titleAr: `راكب جديد سجّل: ${r.name}`,
+        bodyAr: 'حساب راكب جديد على بُراق', actorRole: 'rider',
+        actorId: r.id, actorName: r.name, targetPage: 'liveClients',
+        targetKind: 'rider', targetId: r.id, meta: { rider_id: r.id },
+        dedupeKey: `rider-registered:${r.id}` });
+    }
+    if (type === 'vehicle_change.requested' && event.vehicle_change?.id) {
+      const vc = event.vehicle_change;
+      const name = bellName('drivers', event.driver_id || vc.driver_id);
+      return recordAdminEvent({
+        kind: type, titleAr: `الكابتن ${name} طلب تغيير مركبة`.trim(),
+        bodyAr: 'مستني مراجعة الإدارة والموافقة أو الرفض',
+        actorRole: 'captain', actorId: event.driver_id || vc.driver_id,
+        actorName: name, targetPage: 'applications',
+        targetKind: 'vehicle_change', targetId: vc.id,
+        meta: { vehicle_change_id: vc.id,
+          captain_id: event.driver_id || vc.driver_id },
+        dedupeKey: `vehicle-change:${vc.id}` });
+    }
+    if ((type === 'vehicle_change.approved' || type === 'vehicle_change.rejected')) {
+      const name = bellName('drivers', event.driver_id);
+      return recordAdminEvent({
+        kind: type,
+        titleAr: type === 'vehicle_change.approved'
+          ? `الإدارة وافقت على تغيير مركبة الكابتن ${name}`.trim()
+          : `الإدارة رفضت تغيير مركبة الكابتن ${name}`.trim(),
+        actorRole: 'admin', actorName: 'الإدارة', targetPage: 'applications',
+        targetKind: 'vehicle_change', targetId: event.vehicle_change_id || null,
+        meta: { vehicle_change_id: event.vehicle_change_id || null,
+          captain_id: event.driver_id || null },
+        dedupeKey: `${type}:${event.vehicle_change_id || ''}` });
+    }
+    // --- people actions (admin decisions + captain mode) ---
+    const personAr = {
+      'driver.approved': 'الإدارة وافقت على الكابتن',
+      'driver.rejected': 'الإدارة رفضت طلب الكابتن',
+      'driver.suspended': 'الإدارة أوقفت الكابتن',
+      'driver.held': 'الإدارة علّقت حساب الكابتن',
+      'driver.activated': 'الإدارة فعّلت الكابتن',
+      'driver.deleted': 'اتحذف حساب الكابتن',
+      'rider.suspended': 'الإدارة أوقفت الراكب',
+      'rider.held': 'الإدارة علّقت حساب الراكب',
+      'rider.activated': 'الإدارة فعّلت الراكب',
+      'rider.deleted': 'اتحذف حساب الراكب',
+      'driver.subscription_updated': 'اتحدّث اشتراك الكابتن',
+    };
+    if (personAr[type]) {
+      const isDriver = type.startsWith('driver.');
+      const pid = isDriver ? event.driver_id : event.rider_id;
+      const name = bellName(isDriver ? 'drivers' : 'riders', pid);
+      return recordAdminEvent({
+        kind: type, titleAr: `${personAr[type]} ${name}`.trim(),
+        actorRole: 'admin', actorName: 'الإدارة',
+        targetPage: isDriver ? 'liveCaptains' : 'liveClients',
+        targetKind: isDriver ? 'captain' : 'rider', targetId: pid || null,
+        meta: isDriver ? { captain_id: pid } : { rider_id: pid } });
+    }
+    if (type === 'driver.work_mode_changed' && event.driver?.id) {
+      const d = event.driver;
+      const modeAr = { passengers: 'مشاوير ركاب', orders: 'أوردرات',
+        shipping: 'شحن', microbus_trips: 'رحلات ميكروباص' }[d.work_mode] || d.work_mode;
+      return recordAdminEvent({
+        kind: type, titleAr: `الكابتن ${d.name || ''} غيّر نمط شغله إلى ${modeAr}`.trim(),
+        actorRole: 'captain', actorId: d.id, actorName: d.name || '',
+        targetPage: 'liveCaptains', targetKind: 'captain', targetId: d.id,
+        meta: { captain_id: d.id, work_mode: d.work_mode } });
+    }
+    // --- microbus ---
+    if (type.startsWith('microbus.')) {
+      const line = event.line || {};
+      const booking = event.booking || {};
+      const riderName = booking.rider_name || bellName('riders', booking.rider_id);
+      const ar = { 'microbus.booking_created': `الراكب ${riderName} حجز كرسي ميكروباص`,
+        'microbus.booking_cancelled': `الراكب ${riderName} لغى حجز ميكروباص`,
+        'microbus.departed': 'الميكروباص اتحرك',
+        'microbus.arrived': 'الميكروباص وصل لآخر الخط',
+        'microbus.cancelled': 'اتلغت رحلة الميكروباص' }[type];
+      if (!ar) return null;
+      return recordAdminEvent({
+        kind: type, titleAr: ar.trim(),
+        bodyAr: [line.name ? `خط ${line.name}` : '',
+          booking.seats ? `${booking.seats} كرسي` : '',
+          booking.pickup_name && booking.dropoff_name
+            ? `من ${booking.pickup_name} إلى ${booking.dropoff_name}` : '']
+          .filter(Boolean).join(' — '),
+        actorRole: booking.rider_id ? 'rider' : 'captain',
+        actorId: booking.rider_id || line.captain_id || null,
+        actorName: riderName || line.captain_name || '',
+        targetPage: 'microbus', targetKind: 'microbus_line',
+        targetId: line.id || booking.line_id || null,
+        meta: { line_id: line.id || booking.line_id || null,
+          booking_id: booking.id || null, run_id: event.run_id || booking.run_id || null },
+        dedupeKey: booking.id ? `${type}:${booking.id}`
+          : event.run_id ? `${type}:${event.run_id}` : null });
+    }
+    // --- feed / penalties / misc admin-visible actions ---
+    if (type === 'feed.post_created' && event.post?.id) {
+      const p = event.post;
+      return recordAdminEvent({
+        kind: type,
+        titleAr: p.author_role === 'captain'
+          ? `الكابتن ${p.author_name || ''} نشر في المفقودات`.trim()
+          : 'الإدارة نشرت منشور جديد',
+        bodyAr: p.title || '', actorRole: p.author_role === 'captain' ? 'captain' : 'admin',
+        actorId: p.author_id || null, actorName: p.author_name || 'الإدارة',
+        targetPage: 'inbox', targetKind: 'feed_post', targetId: p.id,
+        meta: { post_id: p.id }, dedupeKey: `feed-post:${p.id}` });
+    }
+    if (type === 'penalty.created' || type === 'penalty.collected') {
+      const pen = event.penalty || {};
+      return recordAdminEvent({
+        kind: type,
+        titleAr: type === 'penalty.created' ? 'اتسجلت غرامة إلغاء على راكب'
+          : 'الكابتن قبض غرامة إلغاء',
+        bodyAr: pen.amount_egp != null ? `${pen.amount_egp} جنيه` : '',
+        actorRole: type === 'penalty.created' ? 'rider' : 'captain',
+        actorId: pen.rider_id || pen.driver_id || null,
+        targetPage: 'alerts', targetKind: 'penalty',
+        targetId: pen.id || event.trip_id || null,
+        meta: { penalty_id: pen.id || null, trip_id: event.trip_id || pen.trip_id || null },
+        dedupeKey: pen.id ? `${type}:${pen.id}` : null });
+    }
+    return null;
+  } catch (err) {
+    console.log(`[admin-bell] derive failed for ${event?.type}: ${err.message}`);
+    return null;
+  }
+}
 function emitToAdmins(event) {
+  const bell = deriveAdminBellEvent(event);
   const msg = JSON.stringify(event);
   for (const ws of adminSockets) { if (ws.readyState === 1) ws.send(msg); }
+  if (bell) {
+    const bellMsg = JSON.stringify({ type: 'admin.event',
+      event: adminEventView(bell) });
+    for (const ws of adminSockets) { if (ws.readyState === 1) ws.send(bellMsg); }
+  }
+}
+// Live delivery to ONE rider/captain account's sockets (complaint reply).
+function emitToUserAccount(role, id, event) {
+  const msg = JSON.stringify(event);
+  let sent = 0;
+  for (const ws of allSockets) {
+    const wsRole = ws._role === 'captain' ? 'driver' : ws._role;
+    if (wsRole === role && ws._subject === id && ws.readyState === 1) {
+      ws.send(msg); sent++;
+    }
+  }
+  return sent;
 }
 // Private delivery to ONE admin account's sockets only (owner -> one
 // helper notification / owner reply). ws._adminId is set from the session
@@ -1683,6 +2041,9 @@ function registerDriver(req, params, body, auth) {
       row('SELECT * FROM drivers WHERE id=?', existing.id), req, body).account;
     auditAuth(reapplying ? 'register' : 'login', { role: 'driver', subjectId: driver.id,
       identifier: phone, reason: reapplying ? 'reapply' : 're_register', ...meta });
+    if (reapplying) emitToAdmins({ type: 'captain.application',
+      dedupe_key: `captain-reapply:${driver.id}:${Date.now()}`,
+      driver: { id: driver.id, name: driver.name, vehicle_type_key: driver.vehicle_type_key } });
     return { status: 200, driver: selfDriver(driver),
       ...issueSession('driver', driver.id, meta),
       existing: true, reapplied: reapplying };
@@ -1701,6 +2062,8 @@ function registerDriver(req, params, body, auth) {
   const driver = bindOfferDevice('driver',
     row('SELECT * FROM drivers WHERE id=?', id), req, body).account;
   auditAuth('register', { role: 'driver', subjectId: driver.id, identifier: phone, ...meta });
+  emitToAdmins({ type: 'captain.application',
+    driver: { id: driver.id, name: driver.name, vehicle_type_key: driver.vehicle_type_key } });
   return { status: 201, driver: selfDriver(driver),
     ...issueSession('driver', driver.id, meta), existing: false };
 }
@@ -2123,6 +2486,8 @@ route('POST', '/api/v1/auth/register', async (req, params, body, auth) => {
   const session = issueSession('rider', rider.id, meta);
   auditAuth(isNew ? 'register' : 'login', { role: 'rider', subjectId: rider.id,
     identifier: phone, reason: isNew ? '' : 're_register', ...meta });
+  if (isNew) emitToAdmins({ type: 'rider.registered',
+    rider: { id: rider.id, name: rider.name } });
   // A suspended/held rider re-registering keeps his status (no bypass):
   // the client can show the honest reason from these fields.
   return { status: isNew ? 201 : 200, rider: riderView(rider),
@@ -2965,6 +3330,8 @@ function createTrip(req, params, body, auth) {
   const { offered, trip } = dispatchTrip(getTrip(id));
   if (scheduledAt) {
     emitToAdmins({ type: 'trip.scheduled', trip: publicTrip(trip) });
+  } else {
+    emitToAdmins({ type: 'trip.created', trip: publicTrip(trip) });
   }
   const view = publicTrip(trip);
   return { status: 201, trip: view, offer: offered,
@@ -4105,8 +4472,33 @@ route('POST', '/api/v1/trips/:id/confirmations', (req, params, body, auth) => {
 // delivered/read. The sender can never receipt his own message.
 function messageView(m) {
   if (!m) return null;
-  return { ...m, status: m.read_at ? 'read' : m.delivered_at ? 'delivered' : 'sent',
+  return { ...m, photo_id: m.photo_id || null,
+    status: m.read_at ? 'read' : m.delivered_at ? 'delivered' : 'sent',
     delivered: !!m.delivered_at, read: !!m.read_at };
+}
+// Trip-chat photo gate (HTTP + WS share it): a photo message MUST carry
+// a real photo_id the sender uploaded as kind='chat' — metadata-only
+// "photos" are refused honestly instead of pretending the other side
+// received a picture. Returns { photoId, mediaMeta } or an error result.
+function chatPhotoGate(kind, senderRole, senderId, photoIdRaw, mediaMeta) {
+  if (kind !== 'photo') {
+    if (photoIdRaw) return { status: 400, error: 'photo_id_only_for_photo' };
+    return { photoId: null, mediaMeta };
+  }
+  let pid = typeof photoIdRaw === 'string' ? photoIdRaw : '';
+  if (!pid && mediaMeta) {
+    try {
+      const parsed = JSON.parse(mediaMeta);
+      if (parsed && typeof parsed.photo_id === 'string') pid = parsed.photo_id;
+    } catch { /* not JSON: no photo id in there */ }
+  }
+  if (!pid) return { status: 400, error: 'photo_id_required' };
+  const v = validateChatPhoto(senderRole, senderId, pid);
+  if (v.error) return { status: v.status, error: v.error };
+  // media_meta is rewritten from the stored truth (name/size/type),
+  // never trusted from the client.
+  return { photoId: pid, mediaMeta: JSON.stringify({
+    photo_id: pid, name: v.photo.name, size: v.photo.size, type: v.photo.mime }) };
 }
 function markChatReceipts(trip, recipientRole, recipientId, { read = false, messageIds = null } = {}) {
   if (!trip || !recipientId) return [];
@@ -4218,14 +4610,18 @@ route('POST', '/api/v1/trips/:id/messages', (req, params, body, auth) => {
     return { status: 409, error: 'trip_ended', trip: publicTrip(trip) };
   }
   const msgBody = cleanLongText(body.body, 2000);
-  const mediaMeta = cleanText(body.media_meta, 2000);
-  if (msgBody === null || mediaMeta === null) return { status: 400, error: 'message_invalid' };
-  if (!msgBody && !mediaMeta) return { status: 400, error: 'message_empty' };
+  const mediaMetaRaw = cleanText(body.media_meta, 2000);
+  if (msgBody === null || mediaMetaRaw === null) return { status: 400, error: 'message_invalid' };
+  const senderId = auth.via === 'permissive-pilot'
+    ? (body.sender_id || auth.subjectId) : auth.subjectId;
+  const gate = chatPhotoGate(body.kind, senderRole, senderId,
+    body.photo_id, mediaMetaRaw);
+  if (gate.error) return gate;
+  if (!msgBody && !gate.mediaMeta) return { status: 400, error: 'message_empty' };
   const id = randomUUID();
-  run('INSERT INTO trip_messages (id, trip_id, sender_role, sender_id, kind, body, media_meta) VALUES (?,?,?,?,?,?,?)',
-    id, trip.id, senderRole,
-    auth.via === 'permissive-pilot' ? (body.sender_id || auth.subjectId) : auth.subjectId,
-    body.kind, msgBody, mediaMeta);
+  run('INSERT INTO trip_messages (id, trip_id, sender_role, sender_id, kind, body, media_meta, photo_id) VALUES (?,?,?,?,?,?,?,?)',
+    id, trip.id, senderRole, senderId,
+    body.kind, msgBody, gate.mediaMeta, gate.photoId);
   let m = row('SELECT * FROM trip_messages WHERE id=?', id);
   emitToTrip(trip.id, { type: 'chat.message', trip_id: trip.id, message: messageView(m) });
   const counterpart = counterpartInRoom(trip.id, m.sender_id);
@@ -4424,6 +4820,7 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
   // Joining the vehicle re-splits the total for everyone already seated
   // (and re-caps this seat's coupon discount to its new share).
   if (sharedDriver) refreshSharedGroup(sharedDriver.id);
+  emitToAdmins({ type: 'trip.created', trip: publicTrip(getTrip(id)) });
   const view = publicTrip(getTrip(id));
   return { status: 201, trip: view, coupon: view.coupon,
     discount_egp: view.discount_egp, payable_egp: view.payable_egp,
@@ -5135,7 +5532,8 @@ const CAPTAIN_FEED_KINDS = ['found_item', 'lost_item'];
 function complaintView(c, { admin = false } = {}) {
   if (!c) return null;
   const sourceRole = c.source_role === 'captain' ? 'captain' : 'rider';
-  const { target_rider_phone, resolution_reason, reviewed_by, ...rest } = c;
+  const { target_rider_phone, resolution_reason, reviewed_by,
+    admin_reply_by, admin_reply_by_name, ...rest } = c;
   const targetId = c.target_rider_id ?? null;
   const view = { ...rest, source_role: sourceRole,
     source_id: c.source_id ?? (sourceRole === 'captain' ? c.driver_id : c.rider_id) ?? null,
@@ -5148,6 +5546,11 @@ function complaintView(c, { admin = false } = {}) {
     reported_rider_id: targetId,
     target_rider_name: c.target_rider_name || '',
     status: c.status || 'received',
+    status_ar: { received: 'انتظار', in_progress: 'قيد المعالجة',
+      resolved: 'تم الحل', dismissed: 'اتقفلت' }[c.status] || 'انتظار',
+    admin_reply: c.admin_reply || '',
+    reply: c.admin_reply || '',
+    admin_reply_at: c.admin_reply_at ?? null,
     resolution_action: c.resolution_action || '',
     reviewed_at: c.reviewed_at ?? null,
     target_rider: targetId ? { id: targetId, name: c.target_rider_name || '' } : null,
@@ -5157,6 +5560,8 @@ function complaintView(c, { admin = false } = {}) {
     view.target_rider_phone = target_rider_phone || '';
     view.resolution_reason = resolution_reason || '';
     view.reviewed_by = reviewed_by || '';
+    view.admin_reply_by = admin_reply_by || '';
+    view.admin_reply_by_name = admin_reply_by_name || '';
     if (view.target_rider) view.target_rider.phone = target_rider_phone || '';
     if (view.captain) view.captain.phone = c.source_phone || '';
   }
@@ -5309,8 +5714,8 @@ route('GET', '/api/v1/complaints', (req, params, body, auth) => {
     return { status: 400, error: 'bad_source_role', source_roles: ['rider', 'captain'] };
   }
   const status = req.query.status;
-  if (status !== undefined && !['received', 'resolved', 'dismissed', 'all'].includes(status)) {
-    return { status: 400, error: 'bad_status', statuses: ['received', 'resolved', 'dismissed', 'all'] };
+  if (status !== undefined && !['received', 'in_progress', 'resolved', 'dismissed', 'all'].includes(status)) {
+    return { status: 400, error: 'bad_status', statuses: ['received', 'in_progress', 'resolved', 'dismissed', 'all'] };
   }
   const limitRaw = Number(req.query.limit);
   const limit = Number.isFinite(limitRaw) && limitRaw > 0
@@ -5322,6 +5727,157 @@ route('GET', '/api/v1/complaints', (req, params, body, auth) => {
   sql += ' ORDER BY created_at DESC LIMIT ?';
   p.push(limit);
   return { complaints: all(sql, ...p).map((c) => complaintView(c, { admin: true })) };
+});
+// ---------- admin bell feed + complaints control (Saleh) ----------
+// Bell: owner + helpers read the SAME event feed; read state is per
+// admin identity (owner bootstrap token and owner account are one
+// person, normalised to 'owner'; each helper has his own badge).
+function bellAdminId(auth) {
+  return isOwner(auth) ? 'owner' : (auth?.subjectId || 'admin');
+}
+route('GET', '/api/v1/admin/events', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const me = bellAdminId(auth);
+  return { events: listAdminEvents(me, {
+      limit: req.query.limit, before: req.query.before || null,
+      unreadOnly: req.query.unread === '1' || req.query.unread === 'true' }),
+    unread: adminEventsUnread(me) };
+});
+route('GET', '/api/v1/admin/events/unread-count', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  return { unread: adminEventsUnread(bellAdminId(auth)) };
+});
+route('POST', '/api/v1/admin/events/read-all', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const me = bellAdminId(auth);
+  const marked = markAllAdminEventsRead(me);
+  return { ok: true, marked, unread: adminEventsUnread(me) };
+});
+route('POST', '/api/v1/admin/events/:id/read', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const me = bellAdminId(auth);
+  const event = markAdminEventRead(me, params.id);
+  if (!event) return { status: 404, error: 'event_not_found' };
+  return { event, unread: adminEventsUnread(me) };
+});
+
+// Complaints control: open detail, reply (delivered to the sender's own
+// app + notification), set status انتظار/قيد المعالجة/تم الحل, delete.
+// Permissions (stated choice): owner AND helpers may reply + set status;
+// DELETE is owner-only, so a helper can never erase a complaint record.
+// Every action is audited (admin_audit) and lands in the bell feed.
+const COMPLAINT_STATUS_AR = { received: 'انتظار', in_progress: 'قيد المعالجة',
+  resolved: 'تم الحل', dismissed: 'اتقفلت' };
+function parseComplaintStatus(raw) {
+  if (typeof raw !== 'string') return null;
+  const v = raw.trim();
+  if (COMPLAINT_STATUS_AR[v]) return v;
+  const byAr = { 'انتظار': 'received', 'جديدة': 'received',
+    'قيد المعالجة': 'in_progress', 'تم الحل': 'resolved',
+    'اتقفلت': 'dismissed' };
+  return byAr[v] || null;
+}
+function notifyComplaintSender(c, title, bodyText, eventType) {
+  // Sender = rider or captain account from HIS complaint row, never body.
+  const role = c.source_role === 'captain' ? 'driver' : 'rider';
+  const subjectId = c.source_id || (role === 'driver' ? c.driver_id : c.rider_id);
+  let deliveredLive = 0;
+  if (subjectId) {
+    deliveredLive = emitToUserAccount(role, subjectId, {
+      type: eventType, complaint: complaintView(c) });
+    sendPush({ subjectRole: role, subjectId, title, body: bodyText });
+  }
+  return deliveredLive;
+}
+route('GET', '/api/v1/admin/complaints/:id', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const c = row('SELECT * FROM complaints WHERE id=?', params.id);
+  if (!c) return { status: 404, error: 'complaint_not_found' };
+  return { complaint: complaintView(c, { admin: true }),
+    can_delete: isOwner(auth) };
+});
+route('POST', '/api/v1/admin/complaints/:id/reply', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const c = row('SELECT * FROM complaints WHERE id=?', params.id);
+  if (!c) return { status: 404, error: 'complaint_not_found' };
+  const reply = cleanLongText(body.reply ?? body.body ?? body.message, 2000);
+  if (!reply) return { status: 400, error: 'reply_required' };
+  let status = c.status || 'received';
+  if (body.status !== undefined && body.status !== null && body.status !== '') {
+    status = parseComplaintStatus(body.status);
+    if (!status) return { status: 400, error: 'bad_status',
+      statuses: Object.keys(COMPLAINT_STATUS_AR) };
+  } else if (status === 'received') {
+    status = 'in_progress'; // replied = being handled, unless admin says else
+  }
+  const who = auth.subjectId || 'admin';
+  const whoName = adminDisplayName(auth) || 'الإدارة';
+  run(`UPDATE complaints SET admin_reply=?, admin_reply_at=?,
+         admin_reply_by=?, admin_reply_by_name=?, status=?,
+         reviewed_by=?, reviewed_at=?, updated_at=? WHERE id=?`,
+    reply, nowIso(), who, whoName, status, who, nowIso(), nowIso(), c.id);
+  const fresh = row('SELECT * FROM complaints WHERE id=?', c.id);
+  logAdminAudit(who, 'complaint.reply', { complaint_id: c.id,
+    confirmation_number: c.confirmation_number, source_role: c.source_role,
+    status, reply: reply.slice(0, 500) });
+  const deliveredLive = notifyComplaintSender(fresh, 'رد إدارة بُراق على شكواك',
+    reply.slice(0, 300), 'complaint.reply');
+  emitToAdmins({ type: 'complaint.replied', complaint: complaintView(fresh, { admin: true }),
+    actor_id: who, actor_name: whoName,
+    status_ar: `الحالة: ${COMPLAINT_STATUS_AR[status]}` });
+  return { complaint: complaintView(fresh, { admin: true }),
+    delivered_live: deliveredLive, notified_sender: true };
+});
+route('POST', '/api/v1/admin/complaints/:id/status', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  const c = row('SELECT * FROM complaints WHERE id=?', params.id);
+  if (!c) return { status: 404, error: 'complaint_not_found' };
+  const status = parseComplaintStatus(body.status);
+  if (!status) return { status: 400, error: 'bad_status',
+    statuses: Object.keys(COMPLAINT_STATUS_AR),
+    statuses_ar: Object.values(COMPLAINT_STATUS_AR) };
+  const who = auth.subjectId || 'admin';
+  const whoName = adminDisplayName(auth) || 'الإدارة';
+  run(`UPDATE complaints SET status=?, reviewed_by=?, reviewed_at=?,
+         updated_at=? WHERE id=?`, status, who, nowIso(), nowIso(), c.id);
+  const fresh = row('SELECT * FROM complaints WHERE id=?', c.id);
+  logAdminAudit(who, 'complaint.status', { complaint_id: c.id,
+    confirmation_number: c.confirmation_number, from: c.status, to: status });
+  const deliveredLive = notifyComplaintSender(fresh, 'حالة شكواك اتحدثت',
+    `شكواك برقم ${c.confirmation_number} بقت: ${COMPLAINT_STATUS_AR[status]}`,
+    'complaint.status');
+  emitToAdmins({ type: 'complaint.status', complaint: complaintView(fresh, { admin: true }),
+    actor_id: who, actor_name: whoName,
+    status_ar: `الحالة: ${COMPLAINT_STATUS_AR[status]}` });
+  return { complaint: complaintView(fresh, { admin: true }),
+    delivered_live: deliveredLive, notified_sender: true };
+});
+function deleteComplaintAdmin(req, params, body, auth) {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  if (!isOwner(auth)) return { status: 403, error: 'owner_only',
+    note: 'حذف الشكوى للمالك فقط — المساعد يقدر يرد ويغيّر الحالة بس.' };
+  const c = row('SELECT * FROM complaints WHERE id=?', params.id);
+  if (!c) return { status: 404, error: 'complaint_not_found' };
+  const who = auth.subjectId || 'admin';
+  const whoName = adminDisplayName(auth) || 'الإدارة';
+  run('DELETE FROM complaints WHERE id=?', c.id);
+  logAdminAudit(who, 'complaint.delete', { complaint_id: c.id,
+    confirmation_number: c.confirmation_number, source_role: c.source_role,
+    source_name: c.source_name || '', description: String(c.description || '').slice(0, 500) });
+  emitToAdmins({ type: 'complaint.deleted', complaint_id: c.id,
+    complaint: { id: c.id, confirmation_number: c.confirmation_number },
+    actor_id: who, actor_name: whoName });
+  return { deleted: true, id: c.id, confirmation_number: c.confirmation_number };
+}
+route('DELETE', '/api/v1/admin/complaints/:id', deleteComplaintAdmin);
+route('POST', '/api/v1/admin/complaints/:id/delete', deleteComplaintAdmin);
+// Rider's own complaints (reply + status from the admin show here).
+route('GET', '/api/v1/complaints/mine', (req, params, body, auth) => {
+  const r = riderFromAuth(auth);
+  if (!r) return { status: 403, error: 'rider_token_required' };
+  return { complaints: all(`SELECT * FROM complaints
+    WHERE source_role='rider' AND (source_id=? OR rider_id=?)
+    ORDER BY created_at DESC LIMIT 100`, r.id, r.id).map(complaintView) };
 });
 // Public post shape: author_role/author_name are shown (a captain's
 // lost&found post is trusted because it is his), but author_id and any
@@ -7547,8 +8103,16 @@ wss.on('connection', (ws, req) => {
         return;
       }
       const chatBody = cleanLongText(msg.body, 2000);
-      const chatMedia = cleanText(msg.media_meta, 2000);
-      if (chatBody === null || chatMedia === null) return;
+      const chatMediaRaw = cleanText(msg.media_meta, 2000);
+      if (chatBody === null || chatMediaRaw === null) return;
+      const gate = chatPhotoGate(msg.kind,
+        role === 'captain' ? 'driver' : role, subjectId,
+        msg.photo_id, chatMediaRaw);
+      if (gate.error) {
+        ws.send(JSON.stringify({ type: 'error', error: gate.error }));
+        return;
+      }
+      const chatMedia = gate.mediaMeta;
       const chatCfg = getAppConfig();
       if ((role === 'rider' && !chatCfg.rider_sections.chat) ||
           (role === 'driver' && !chatCfg.captain_sections.chat) ||
@@ -7557,8 +8121,8 @@ wss.on('connection', (ws, req) => {
         return;
       }
       const id = randomUUID();
-      run('INSERT INTO trip_messages (id, trip_id, sender_role, sender_id, kind, body, media_meta) VALUES (?,?,?,?,?,?,?)',
-        id, msg.trip_id, role === 'captain' ? 'driver' : role, subjectId, msg.kind, chatBody, chatMedia);
+      run('INSERT INTO trip_messages (id, trip_id, sender_role, sender_id, kind, body, media_meta, photo_id) VALUES (?,?,?,?,?,?,?,?)',
+        id, msg.trip_id, role === 'captain' ? 'driver' : role, subjectId, msg.kind, chatBody, chatMedia, gate.photoId);
       let m = row('SELECT * FROM trip_messages WHERE id=?', id);
       emitToTrip(msg.trip_id, { type: 'chat.message', trip_id: msg.trip_id, message: messageView(m) });
       const counterpart = counterpartInRoom(msg.trip_id, subjectId);

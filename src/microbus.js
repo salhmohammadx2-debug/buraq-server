@@ -685,6 +685,10 @@ export function registerMicrobusRoutes(route, helpers) {
       emitToUser('driver', line.captain_id,
         lineEvent('microbus.booking_created', line, {
           message_ar: 'راكب حجز كرسي على خطك' }));
+      // Admin bell: who booked what on which line (tap -> microbus page).
+      const bookingRow = row('SELECT * FROM microbus_bookings WHERE id=?', bookingId);
+      emitToAdmins(lineEvent('microbus.booking_created', line, {
+        booking: { ...bookingView(bookingRow), rider_name: rider.name } }));
       const departed = maybeAutoDepart(line);
       const booking = row('SELECT * FROM microbus_bookings WHERE id=?',
         bookingId);
@@ -717,6 +721,9 @@ export function registerMicrobusRoutes(route, helpers) {
         WHERE id=?`, nowIso(), b.id);
       const line = row('SELECT * FROM microbus_lines WHERE id=?', b.line_id);
       broadcastAll(lineEvent('microbus.line_updated', line));
+      emitToAdmins(lineEvent('microbus.booking_cancelled', line, {
+        booking: { ...bookingView(row('SELECT * FROM microbus_bookings WHERE id=?', b.id)),
+          rider_name: rider.name } }));
       return { ok: true, booking: bookingView(
         row('SELECT * FROM microbus_bookings WHERE id=?', b.id)),
         line: lineView(line) };
