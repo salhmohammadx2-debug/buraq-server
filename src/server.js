@@ -76,6 +76,8 @@ import { parseDeviceId, bindDevice, ensureRiderOffer, ensureCaptainOffer,
   adminGrantCaptainFreeMonth, markCaptainPaid, normalizeOfferKind,
   listOfferAudit, lookupEligibility, adminOfferViewFor, offerCounts,
   auditOffer, addMonths, monthlyPriceEgp } from './offers.js';
+import { validAppType, deviceSeen, deviceMigrated, resetMigrationRound,
+  migrationStats } from './devices.js';
 
 seedIfEmpty();
 runDemoCleanup(); // remove old seeded demo drivers/feed from existing DBs (once, exact-match)
@@ -1069,6 +1071,8 @@ const PUBLIC_ROUTES = new Set([
   'GET /api/v1/travel-offices',
   'GET /api/v1/ticket-prices',
   'GET /api/v1/app-config',
+  'POST /api/v1/devices/seen',
+  'POST /api/v1/devices/migrated',
   'GET /api/v1/shared/vehicles',
   'POST /api/v1/drivers/register',
   'POST /drivers/register',
@@ -5625,8 +5629,13 @@ route('GET', '/admin/app-config', adminGetAppConfig);
 function adminPutAppConfig(req, params, body, auth) {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
   const captainMaintWas = getAppConfig().maintenance.captain.enabled;
+  const migrationWas = getAppConfig().server_migration.new_address;
   const result = updateAppConfig(body, auth.subjectId || 'admin');
   if (result.error) return { status: 400, ...result };
+  // Announcing a different new address starts a fresh migration round:
+  // stats must describe this move, not a previous one.
+  const migrationNow = result.config.server_migration.new_address;
+  if (migrationNow && migrationNow !== migrationWas) resetMigrationRound();
   // Captain maintenance just turned ON: pending offers end honestly now
   // (no_driver) instead of hanging until their timeout — nobody may accept.
   let maintenancePassedOffers = 0;
@@ -5653,6 +5662,38 @@ function adminPutAppConfig(req, params, body, auth) {
 }
 route('PUT', '/api/v1/admin/app-config', adminPutAppConfig);
 route('PUT', '/admin/app-config', adminPutAppConfig);
+// Device registry for migration statistics (Saleh): each device migrates
+// independently; rider/captain report "seen" on config fetch (throttled
+// app-side) and confirm migration to the OLD server after a successful
+// probe, before switching. No address field/UI in rider/captain — these
+// are silent reports. Stats are admin-only, counts only.
+function deviceReport(req, params, body, migrated) {
+  const parsed = parseDeviceId(req, body || {});
+  if (parsed.error) return { status: 400, error: parsed.error };
+  if (!parsed.deviceId) return { status: 400, error: 'device_id_required' };
+  const appType = validAppType(body?.app);
+  if (!appType) return { status: 400, error: 'app_invalid' };
+  if (migrated) {
+    const announced = getAppConfig().server_migration.new_address;
+    if (!announced) return { status: 409, error: 'no_migration_announced' };
+    if (body.new_address !== undefined && body.new_address !== announced) {
+      return { status: 400, error: 'address_mismatch' };
+    }
+    deviceMigrated(parsed.deviceId, appType, announced);
+  } else {
+    deviceSeen(parsed.deviceId, appType);
+  }
+  return { ok: true };
+}
+route('POST', '/api/v1/devices/seen',
+  (req, params, body) => deviceReport(req, params, body, false));
+route('POST', '/api/v1/devices/migrated',
+  (req, params, body) => deviceReport(req, params, body, true));
+route('GET', '/api/v1/admin/migration-stats', (req, params, body, auth) => {
+  if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
+  return { stats: migrationStats(),
+    announced_address: getAppConfig().server_migration.new_address };
+});
 function adminAuditList(req, params, body, auth) {
   if (!adminOnly(auth)) return { status: 403, error: 'admin_only' };
   return { audit: listAdminAudit(req.query.limit) };
