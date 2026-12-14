@@ -19,6 +19,7 @@
 // endpoints, filtered out of the generic settings dump) and is only ever
 // returned masked. It is never logged.
 import { row, run, nowIso } from './db.js';
+import { isBlockedHost } from './app-config.js';
 
 const SETTINGS_KEY = 'sms_provider';
 
@@ -100,13 +101,16 @@ export function smsStatus(env = process.env) {
 function validateEndpoint(endpoint) {
   let u;
   try { u = new URL(endpoint); } catch { return 'sms_endpoint_invalid'; }
-  const local = ['127.0.0.1', 'localhost', '::1'].includes(u.hostname);
+  // An explicit loopback gateway (local pilot / fixture) stays allowed;
+  // every other blocked host (metadata, link-local, internal suffixes,
+  // trailing-dot and IPv4-mapped forms) is refused — the server POSTs
+  // the API key to this URL, so it must never be an internal service.
+  const local = ['127.0.0.1', 'localhost', '::1', '[::1]']
+    .includes(u.hostname.toLowerCase());
   if (u.protocol !== 'https:' && !(local && u.protocol === 'http:')) {
     return 'sms_endpoint_must_be_https';
   }
-  if (u.hostname === '169.254.169.254' || u.hostname === 'metadata.google.internal') {
-    return 'sms_endpoint_invalid';
-  }
+  if (!local && isBlockedHost(u.hostname)) return 'sms_endpoint_invalid';
   if (u.username || u.password) return 'sms_endpoint_invalid';
   return null;
 }

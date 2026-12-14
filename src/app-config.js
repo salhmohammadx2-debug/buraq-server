@@ -250,11 +250,14 @@ function normalizeWhatsapp(raw) {
 // migration target is the intended use — but only the OWNER may announce
 // one (enforced in server.js), never a helper.
 export function isBlockedHost(hostname) {
-  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  // Trailing-dot FQDNs resolve identically (localhost. == localhost) —
+  // strip them before every suffix check or they bypass the guard.
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
   if (!h || h === 'localhost' || h.endsWith('.localhost') ||
       h.endsWith('.local') || h.endsWith('.internal') ||
       h === 'metadata.google.internal' || h === 'instance-data' ||
-      h.startsWith('metadata.')) return true;
+      h.startsWith('metadata.') || h.startsWith('instance-data.')) return true;
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
   if (v4) {
     const [a, b] = [Number(v4[1]), Number(v4[2])];
@@ -272,6 +275,14 @@ export function isBlockedHost(hostname) {
     if (/^f[cd]/.test(h)) return true; // unique-local fc00::/7
     if (h.startsWith('ff')) return true; // multicast
     if (h.startsWith('2001:db8')) return true;
+    // IPv4-mapped/compatible forms: URL normalises ::ffff:127.0.0.1 to
+    // ::ffff:7f00:1, so decode the hex groups back to dotted IPv4 and
+    // apply the IPv4 rules (::ffff:a9fe:a9fe == 169.254.169.254).
+    const mapped = /^::(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
+    if (mapped) {
+      const hi = parseInt(mapped[1], 16), lo = parseInt(mapped[2], 16);
+      return isBlockedHost(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+    }
     if (h.startsWith('::ffff:')) return isBlockedHost(h.slice(7));
     return false;
   }

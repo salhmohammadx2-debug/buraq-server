@@ -166,6 +166,12 @@ export function pendingPenaltyTotal(riderId) {
 // Returns the total added on top of that transaction's payable price.
 export function attachPendingPenalties(trip) {
   if (!trip || !trip.rider_id) return 0;
+  // Never park a penalty on a future scheduled booking: it would sit
+  // 'attached' for up to 30 days while the rider takes immediate trips
+  // penalty-free. It attaches when the booking actually dispatches
+  // (sweepScheduledTrips) or to the next immediate transaction.
+  if (trip.scheduled_at && !trip.dispatched_at &&
+      new Date(trip.scheduled_at).getTime() > Date.now()) return 0;
   const pending = pendingPenaltiesForRider(trip.rider_id);
   if (!pending.length) return 0;
   const total = round2(pending.reduce(

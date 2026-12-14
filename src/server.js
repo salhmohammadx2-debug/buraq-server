@@ -98,6 +98,10 @@ const complaintLimiter = createRateLimiter({
   max: envLimit('COMPLAINT_MAX_PER_HOUR', 60), windowMs: 3600000 });
 const captainFeedLimiter = createRateLimiter({
   max: envLimit('CAPTAIN_FEED_MAX_PER_HOUR', 5), windowMs: 3600000 });
+// Unauthenticated OTP/reset requests: per-phone caps exist in otp.js, but
+// SMS pumping rotates victim phones — cap the requesting IP as well.
+const otpRequestLimiter = createRateLimiter({
+  max: envLimit('OTP_REQUEST_MAX_PER_HOUR_IP', 30), windowMs: 3600000 });
 function rateLimited(limiter, key) {
   const r = limiter.hit(key);
   return r.allowed ? null
@@ -1190,7 +1194,8 @@ function sweepScheduledTrips() {
     AND scheduled_at IS NOT NULL AND dispatched_at IS NULL
     AND scheduled_at <= ? ORDER BY scheduled_at`, new Date().toISOString());
   for (const t of due) {
-    const { trip } = dispatchTrip(t);
+    attachPendingPenalties(t); // penalty rides it now that it dispatches
+    const { trip } = dispatchTrip(getTrip(t.id));
     emitToTrip(trip.id, { type: 'trip.scheduled_dispatched', trip: publicTrip(trip) });
     emitToAdmins({ type: 'trip.scheduled_dispatched', trip: publicTrip(trip) });
     if (trip.rider_id) {
@@ -1795,8 +1800,8 @@ function updateDriverPresence(params, body, auth, req = null) {
           : null,
         { lat, lng,
           accuracy: body.accuracy == null ? null : Number(body.accuracy),
-          mock: body.mock === true || body.mock_location === true ||
-            body.is_mock === true });
+          mock: [body.mock, body.mock_location, body.is_mock]
+            .some((v) => v === true || v === 1 || v === 'true') });
       for (const alert of recordGpsAlerts(d, anomalies)) {
         emitToAdmins({ type: 'security.alert', alert });
       }
@@ -2134,6 +2139,8 @@ route('GET', '/api/v1/riders/me/status', riderMeStatus);
 route('GET', '/riders/me/status', riderMeStatus);
 
 route('POST', '/api/v1/auth/otp/request', async (req, params, body) => {
+  const rl = rateLimited(otpRequestLimiter, req.ip || '');
+  if (rl) return rl;
   const phone = normalizeEgyptianPhone(body.phone);
   if (!phone) return { status: 400, error: 'invalid_phone' };
   const ban = riderPhoneBan(phone);
@@ -2470,6 +2477,8 @@ route('POST', '/api/v1/auth/password/change', setOwnPassword);
 // explicit dev-OTP mode otherwise (and it says so); the admin reset
 // endpoints below are the honest recovery path while neither exists.
 route('POST', '/api/v1/auth/password/reset/request', async (req, params, body) => {
+  const rl = rateLimited(otpRequestLimiter, req.ip || '');
+  if (rl) return rl;
   const phone = normalizeEgyptianPhone(body.phone);
   if (!phone) return { status: 400, error: 'invalid_phone' };
   const otp = await requestOtp(phone, reqMeta(req));
@@ -2611,6 +2620,12 @@ function createTrip(req, params, body, auth) {
   const gate = riderOrderGate(body, auth);
   if (gate.error) return gate;
   const appCfg = getAppConfig();
+  // Voice orders are ride-only: voice_request on order/shipping/shared
+  // must never bypass that section's admin toggle (it did — the section
+  // check below is skipped for voice trips).
+  if (body.voice_request && body.kind !== undefined && body.kind !== 'ride') {
+    return { status: 400, error: 'voice_request_not_for_kind', kind: body.kind };
+  }
   if (body.voice_request &&
       (!appCfg.rider.voice_order_enabled || !appCfg.rider_sections.voice_order)) {
     return { status: 403, error: 'voice_order_disabled' };
@@ -2714,6 +2729,19 @@ function createTrip(req, params, body, auth) {
     if (active >= activeMax) {
       return { status: 429, error: 'too_many_active_trips', active_trips: active,
         max_active_trips: activeMax };
+    }
+    // Scheduled bookings are excluded from the active cap above (they do
+    // not dispatch yet) — cap pending bookings separately or one rider
+    // floods the DB / future dispatch with unlimited reservations.
+    if (scheduledAt) {
+      const schedMax = envLimit('SCHEDULED_TRIP_MAX_PER_RIDER', 20);
+      const pending = row(`SELECT COUNT(*) AS c FROM trips WHERE rider_id=?
+        AND status='requested' AND scheduled_at IS NOT NULL
+        AND dispatched_at IS NULL`, gate.riderId).c;
+      if (pending >= schedMax) {
+        return { status: 429, error: 'too_many_scheduled_trips',
+          scheduled_trips: pending, max_scheduled_trips: schedMax };
+      }
     }
   }
   // Pricing by kind (Saleh 2026-12-13):
@@ -3466,6 +3494,37 @@ route('POST', '/api/v1/trips/:id/set-destination', (req, params, body, auth) => 
         : repriced.fare;
     }
   }
+  if (body.to_lat != null && newDistance > 2000) {
+    return { status: 400, error: 'distance_invalid', trip: publicTrip(trip) };
+  }
+  // Fare-shrink fraud: once a captain is committed (accepted/boarded),
+  // moving the destination to the pickup point must not collapse the
+  // fare he accepted (160 -> flag-fall). The destination may move and
+  // the fare may RISE, never fall below the accepted price. The same
+  // floor protects a live cancel-penalty basis (shrink-then-cancel
+  // would shrink the 25%/5% penalty). A voice captain setting the
+  // destination may price an unpriced trip, but never inflate a price
+  // that is already set.
+  const committed = ['accepted', 'en_route', 'arrived', 'boarded']
+    .includes(trip.status);
+  if (body.to_lat != null && (committed || cancelPenaltyQuote(trip))) {
+    if (auth && auth.role === 'driver') {
+      if (trip.fare != null && newFare != null) {
+        newFare = Math.min(newFare, trip.fare);
+      }
+      if (trip.total_fare != null && newTotal != null) {
+        newTotal = Math.min(newTotal, trip.total_fare);
+      }
+    } else {
+      if (trip.fare != null && newFare != null) {
+        newFare = Math.max(newFare, trip.fare);
+      }
+      if (trip.total_fare != null && newTotal != null) {
+        newTotal = Math.max(newTotal, trip.total_fare);
+        if (trip.kind === 'shared') newFare = newTotal;
+      }
+    }
+  }
   // A reserved free trip stays 0 EGP; the ORIGINAL fare/discount follow
   // the new destination price honestly.
   const freeReserved = trip.free_trip && trip.free_trip_status === 'reserved';
@@ -3502,8 +3561,23 @@ route('POST', '/api/v1/trips/:id/confirmations', (req, params, body, auth) => {
   const trip = getTrip(params.id);
   if (!trip) return { status: 404, error: 'trip_not_found' };
   if (!tripParticipant(trip, auth)) return { status: 403, error: 'not_your_trip' };
+  // A merely-OFFERED captain is not a party to the trip yet: he must not
+  // pre-write a confirmation (first answer wins, so his 'completed: no'
+  // would block the rider's real answer with a 409 forever).
+  if (auth && auth.role === 'driver' && auth.subjectId !== trip.driver_id) {
+    return { status: 403, error: 'not_your_trip' };
+  }
   if (!['loaded', 'delivered', 'boarded', 'completed'].includes(body.kind)) return { status: 400, error: 'bad_kind' };
   if (!['yes', 'no'].includes(body.answer)) return { status: 400, error: 'answer_must_be_yes_or_no' };
+  // The event must be reachable from the trip's real state: nobody
+  // confirms boarding/completion before it can have happened.
+  if (body.kind === 'boarded' &&
+      !['boarded', 'completed'].includes(trip.status)) {
+    return { status: 409, error: 'confirmation_too_early', trip: publicTrip(trip) };
+  }
+  if (body.kind === 'completed' && trip.status !== 'completed') {
+    return { status: 409, error: 'confirmation_too_early', trip: publicTrip(trip) };
+  }
   // 'completed' still accepts the rider's end-of-trip confirmation (the
   // app asks after completion); cancelled/no_driver are truly ended.
   if (['cancelled', 'no_driver'].includes(trip.status)) {
@@ -3722,6 +3796,19 @@ route('POST', '/api/v1/shared/request', (req, params, body, auth) => {
   if (!getAppConfig().rider_sections.shared && !(auth && auth.role === 'admin')) {
     return { status: 403, error: 'section_disabled', section: 'shared' };
   }
+  // Seat flood cap (shared seats bypass the trips active cap): one rider
+  // cannot hold unlimited live seats / park penalties on dead seats.
+  if (gate.riderId && auth && auth.role === 'rider') {
+    const seatMax = envLimit('SHARED_SEAT_MAX_PER_RIDER', 10);
+    const seats = row(`SELECT COUNT(*) AS c FROM trips WHERE rider_id=?
+      AND kind='shared'
+      AND status IN ('requested','offered','accepted','en_route','arrived','boarded')`,
+      gate.riderId).c;
+    if (seats >= seatMax) {
+      return { status: 429, error: 'too_many_shared_seats',
+        shared_seats: seats, max_shared_seats: seatMax };
+    }
+  }
   if (body.region_id !== undefined && body.region_id !== null && body.region_id !== '' &&
       (typeof body.region_id !== 'string' ||
        !row('SELECT id FROM regions WHERE id=?', body.region_id))) {
@@ -3929,6 +4016,13 @@ route('POST', '/api/v1/places', (req, params, body, auth) => {
   const dup = row(`SELECT * FROM places WHERE owner_id=? AND COALESCE(is_public,0)=0
     AND name_ar=? AND lat=? AND lng=?`, ownerId, nameAr, Number(body.lat), Number(body.lng));
   if (dup) return { status: 200, place: dup, idempotent: true };
+  const placeMax = envLimit('PLACES_MAX_PER_OWNER', 200);
+  const placeCount = row(`SELECT COUNT(*) AS c FROM places
+    WHERE owner_id=? AND COALESCE(is_public,0)=0`, ownerId).c;
+  if (placeCount >= placeMax) {
+    return { status: 429, error: 'too_many_places', places: placeCount,
+      max_places: placeMax };
+  }
   const id = randomUUID();
   // is_public is forced 0: only the admin landmark route can publish a place.
   run('INSERT INTO places (id, owner_id, name_ar, lat, lng, is_favorite, category, region_id, is_public) VALUES (?,?,?,?,?,?,?,?,0)',
@@ -4833,12 +4927,17 @@ route('POST', '/api/v1/feed/posts/:id/like', (req, params, body, auth) => {
   // account, never a body claim (one person cannot inflate/deflate likes
   // by inventing liker ids). The body fallback exists only for the
   // permissive-pilot mode without tokens, exactly as before.
-  const liker = auth && (auth.role === 'rider' || auth.role === 'driver')
+  // Body liker_id is honoured ONLY in permissive-pilot mode: an admin
+  // (helper included) naming a rider here could toggle OFF that rider's
+  // like — impersonation, not moderation.
+  const liker = auth && ['rider', 'driver', 'admin'].includes(auth.role)
     ? auth.subjectId
-    : typeof body.liker_id === 'string' && body.liker_id.length <= 80
+    : auth && auth.via === 'permissive-pilot' &&
+        typeof body.liker_id === 'string' && body.liker_id.length <= 80
       ? body.liker_id : 'anonymous';
   const likerRole = auth && auth.role === 'driver' ? 'captain'
-    : auth && auth.role === 'rider' ? 'rider' : 'anonymous';
+    : auth && auth.role === 'rider' ? 'rider'
+    : auth && auth.role === 'admin' ? 'admin' : 'anonymous';
   const existing = row('SELECT * FROM feed_likes WHERE post_id=? AND liker_id=?', post.id, liker);
   if (existing) {
     run('DELETE FROM feed_likes WHERE post_id=? AND liker_id=?', post.id, liker);
@@ -4880,6 +4979,14 @@ route('POST', '/api/v1/push/tokens', (req, params, body, auth) => {
   run('DELETE FROM push_tokens WHERE token=?', String(body.token));
   run('INSERT INTO push_tokens (id, subject_role, subject_id, token, platform) VALUES (?,?,?,?,?)',
     randomUUID(), subject.role, subject.id, String(body.token), body.platform || '');
+  // Per-account device cap: unlimited tokens = DB growth + FCM fan-out
+  // amplification on every notification. Keep the newest few devices.
+  const pushMax = envLimit('PUSH_TOKENS_MAX_PER_SUBJECT', 10);
+  run(`DELETE FROM push_tokens WHERE subject_role=? AND subject_id=?
+       AND id NOT IN (SELECT id FROM push_tokens
+         WHERE subject_role=? AND subject_id=?
+         ORDER BY created_at DESC, rowid DESC LIMIT ?)`,
+    subject.role, subject.id, subject.role, subject.id, pushMax);
   return { status: 201, stored: true, fcm_configured: fcmConfigured(),
     note: fcmConfigured()
       ? 'Device token stored; closed-app push will be sent via FCM.'
@@ -6864,13 +6971,32 @@ wss.on('connection', (ws, req) => {
           (locTrip.driver_id !== msg.driver_id &&
            locTrip.current_offer_driver_id !== msg.driver_id) ||
           !validCoords(msg.lat, msg.lng)) return;
-      if (true) {
-        const regionId = regionForCoords(Number(msg.lat), Number(msg.lng));
-        run(`UPDATE drivers SET lat=?, lng=?, region_id=COALESCE(?, region_id),
-             location_updated_at=?, updated_at=?
-             WHERE id=? AND is_demo=0 AND status='approved'`,
-          Number(msg.lat), Number(msg.lng), regionId, nowIso(), nowIso(), msg.driver_id);
-      }
+      const locDriver = row('SELECT * FROM drivers WHERE id=? AND is_demo=0',
+        msg.driver_id);
+      // Suspended/pending captains emit no live location (the UPDATE
+      // below already refused to store it; the emit must not lie either).
+      if (!locDriver || locDriver.status !== 'approved') return;
+      // Same fake-GPS guard as HTTP presence — WS was a silent bypass:
+      // teleport/mock fixes stored + emitted with no admin alert.
+      try {
+        const anomalies = gpsAnomalies(
+          locDriver.lat != null && locDriver.location_updated_at
+            ? { lat: locDriver.lat, lng: locDriver.lng,
+                atMs: Date.parse(locDriver.location_updated_at) }
+            : null,
+          { lat: Number(msg.lat), lng: Number(msg.lng),
+            accuracy: msg.accuracy == null ? null : Number(msg.accuracy),
+            mock: [msg.mock, msg.mock_location, msg.is_mock]
+              .some((v) => v === true || v === 1 || v === 'true') });
+        for (const alert of recordGpsAlerts(locDriver, anomalies)) {
+          emitToAdmins({ type: 'security.alert', alert });
+        }
+      } catch { /* guard must never break live location */ }
+      const regionId = regionForCoords(Number(msg.lat), Number(msg.lng));
+      run(`UPDATE drivers SET lat=?, lng=?, region_id=COALESCE(?, region_id),
+           location_updated_at=?, updated_at=?
+           WHERE id=? AND is_demo=0 AND status='approved'`,
+        Number(msg.lat), Number(msg.lng), regionId, nowIso(), nowIso(), msg.driver_id);
       emitToTrip(msg.trip_id, { type: 'trip.location', trip_id: msg.trip_id,
         lat: Number(msg.lat), lng: Number(msg.lng), driver_id: msg.driver_id });
     }
