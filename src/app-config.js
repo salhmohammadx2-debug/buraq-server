@@ -53,6 +53,11 @@ export function defaultAppConfig() {
       verified_only_dispatch: false,
     },
     rider: { voice_order_enabled: true },
+    // Admin-announced server migration (Saleh: control stays with admin
+    // only — no manual address field in rider/captain). Empty = no move.
+    // Apps probe the new address and switch only if it answers as a
+    // Buraq server; admin switches last via its own address setting.
+    server_migration: { new_address: '' },
     // Saleh's pricing rules (2026-12-13): shared microbus total is
     // split among the passengers; shipping (tricycle/quarter-truck) is
     // priced by the vehicle owner quoting on cargo type/weight/distance,
@@ -176,6 +181,7 @@ const SCHEMA = {
     subscription_amount_egp: 'money_or_null',
     verified_only_dispatch: 'bool' },
   rider: { voice_order_enabled: 'bool' },
+  server_migration: { new_address: 'server_address' },
   pricing: {
     orders: {
       base_egp: ['number', 0, 100000, 'invalid_order_base_egp'],
@@ -277,6 +283,23 @@ function validateLeaf(kind, value, path) {
         return bad('invalid_website_url');
       }
       return { value: t };
+    }
+    case 'server_address': {
+      // Origin only (http/https://host[:port]); empty clears. No
+      // credentials, path, query or fragment — apps append /health etc.
+      if (typeof value !== 'string') return bad('invalid_server_address');
+      const t = value.trim().replace(/\/+$/, '');
+      if (t === '') return { value: '' };
+      if (t.length > 200) return bad('invalid_server_address');
+      let u;
+      try { u = new URL(t); } catch { return bad('invalid_server_address'); }
+      if (!['http:', 'https:'].includes(u.protocol) || u.username ||
+          u.password || u.pathname !== '/' || u.search || u.hash ||
+          !(u.hostname.includes('.') || u.hostname === 'localhost' ||
+            /^\d{1,3}(\.\d{1,3}){3}$/.test(u.hostname))) {
+        return bad('invalid_server_address');
+      }
+      return { value: u.origin };
     }
     case 'version': {
       if (typeof value !== 'string') return bad('invalid_version');
