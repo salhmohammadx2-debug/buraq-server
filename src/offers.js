@@ -494,8 +494,12 @@ export function markFreeTripReserved(trip, actor = 'system') {
 export function settleFreeTrip(trip, outcome, actor = 'system') {
   if (!trip || trip.free_trip_status !== 'reserved') return false;
   const status = outcome === 'consumed' ? 'consumed' : 'released';
-  run('UPDATE trips SET free_trip_status=?, updated_at=? WHERE id=?',
+  // Atomic flip: only the caller that moves reserved->settled counts
+  // the free trip; repeats of completion/cancel settle nothing twice.
+  const flipped = run(`UPDATE trips SET free_trip_status=?, updated_at=?
+    WHERE id=? AND free_trip_status='reserved'`,
     status, nowIso(), trip.id);
+  if (!flipped.changes) return false;
   if (status === 'consumed' && trip.rider_id) {
     const rider = accountRow('rider', trip.rider_id);
     if (rider && rider.free_trip_period_started_at ===

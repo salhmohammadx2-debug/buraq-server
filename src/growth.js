@@ -291,20 +291,28 @@ export function syncCouponForTrip(trip) {
     const view = couponViewForTrip(row('SELECT * FROM trips WHERE id=?', t.id));
     if (view.below_min_fare) {
       run(`UPDATE coupon_redemptions SET status='released', released_at=?,
-          release_reason='below_min_fare' WHERE trip_id=?`, nowIso(), t.id);
+          release_reason='below_min_fare'
+          WHERE trip_id=? AND status='reserved'`, nowIso(), t.id);
       run(`UPDATE trips SET coupon_status='released', discount_egp=0,
-          payable_egp=? WHERE id=?`, view.fare_before_discount_egp, t.id);
+          payable_egp=? WHERE id=? AND coupon_status='reserved'`,
+        view.fare_before_discount_egp, t.id);
     } else {
+      // Redeem exactly once: only a still-reserved hold can flip, so
+      // hammering completion never re-burns or re-prices the coupon.
       run(`UPDATE coupon_redemptions SET status='redeemed', redeemed_at=?,
-          fare_egp=?, discount_egp=?, payable_egp=? WHERE trip_id=?`,
+          fare_egp=?, discount_egp=?, payable_egp=?
+          WHERE trip_id=? AND status='reserved'`,
         nowIso(), view.fare_before_discount_egp, view.discount_egp,
         view.payable_egp, t.id);
-      run("UPDATE trips SET coupon_status='redeemed' WHERE id=?", t.id);
+      run(`UPDATE trips SET coupon_status='redeemed'
+           WHERE id=? AND coupon_status='reserved'`, t.id);
     }
   } else if (['cancelled', 'no_driver'].includes(t.status)) {
     run(`UPDATE coupon_redemptions SET status='released', released_at=?,
-        release_reason=? WHERE trip_id=?`, nowIso(), t.status, t.id);
-    run("UPDATE trips SET coupon_status='released' WHERE id=?", t.id);
+        release_reason=? WHERE trip_id=? AND status='reserved'`,
+      nowIso(), t.status, t.id);
+    run(`UPDATE trips SET coupon_status='released'
+         WHERE id=? AND coupon_status='reserved'`, t.id);
   }
   return couponViewForTrip(row('SELECT * FROM trips WHERE id=?', t.id));
 }

@@ -87,7 +87,7 @@ async function main() {
       to_name: 'المحطة', to_lat: QUS.lat + 0.01, to_lng: QUS.lng,
       distance_km: 2, ...extra });
 
-    // ---------- 1. captain cancel -> notify + re-dispatch ----------
+    // ---------- 1. captain cancel -> terminal both sides (Saleh) ----------
     const t1 = await j('POST', '/api/v1/trips', tripBody(), rider1.h);
     check('1: trip offered to nearest captain A',
       t1.status === 201 && t1.data.trip.current_offer_driver_id === capA.id,
@@ -101,10 +101,10 @@ async function main() {
       { driver_id: capA.id, decision: 'accept' }, capA.h);
     const cancelled = await j('POST', `/api/v1/trips/${t1Id}/captain-cancel`,
       { reason: 'العجلة نامت' }, capA.h);
-    check('1: captain cancel re-dispatches to captain B (trip alive)',
-      cancelled.status === 200 && cancelled.data.trip.status === 'offered' &&
-      cancelled.data.trip.current_offer_driver_id === capB.id &&
-      cancelled.data.redispatch.offered === true,
+    check('1: captain cancel cancels terminally on both, no re-dispatch',
+      cancelled.status === 200 && cancelled.data.trip.status === 'cancelled' &&
+      cancelled.data.trip.cancelled_by === 'driver' &&
+      cancelled.data.trip.current_offer_driver_id === null,
       JSON.stringify(cancelled.data).slice(0, 300));
     check('1: cancel recorded with reason + count',
       cancelled.data.captain_cancel.reason === 'العجلة نامت' &&
@@ -112,18 +112,36 @@ async function main() {
       cancelled.data.trip.captain_cancel_count === 1);
     const riderNotifs = await j('GET', '/api/v1/notifications', undefined, rider1.h);
     check('1: rider notified of captain cancel',
-      riderNotifs.data.notifications.some((n) => n.title.includes('اعتذر')),
+      riderNotifs.data.notifications.some((n) => n.title.includes('اتلغى')),
       JSON.stringify(riderNotifs.data.notifications.map((n) => n.title)));
-    await j('POST', `/api/v1/trips/${t1Id}/offer/respond`,
-      { driver_id: capB.id, decision: 'accept' }, capB.h);
-    for (const s of ['en_route','arrived','boarded']) await j('POST', `/api/v1/trips/${t1Id}/progress`, { status: s }, capB.h);
-    const boardedCancel = await j('POST', `/api/v1/trips/${t1Id}/captain-cancel`,
-      {}, capB.h);
-    check('1: boarded rider can never be captain-cancelled (409)',
-      boardedCancel.status === 409 && boardedCancel.data.error === 'trip_boarded');
-    const done1 = await j('POST', `/api/v1/trips/${t1Id}/progress`,
-      { status: 'completed' }, capB.h);
+    // New trip with captain B completes through rider confirmations.
+    const t1b = await j('POST', '/api/v1/trips', tripBody(), rider1.h);
+    const t1bId = t1b.data.trip.id;
+    const t1bCap = t1b.data.trip.current_offer_driver_id === capB.id ? capB : capA;
+    await j('POST', `/api/v1/trips/${t1bId}/offer/respond`,
+      { driver_id: t1bCap.id, decision: 'accept' }, t1bCap.h);
+    for (const s of ['en_route','arrived','boarded'])
+      await j('POST', `/api/v1/trips/${t1bId}/progress`, { status: s }, t1bCap.h);
+    await j('POST', `/api/v1/trips/${t1bId}/confirmations`,
+      { kind: 'boarded', answer: 'yes' }, rider1.h);
+    const done1 = await j('POST', `/api/v1/trips/${t1bId}/progress`,
+      { status: 'completed' }, t1bCap.h);
     const fare1 = done1.data.trip.fare;
+    await j('POST', `/api/v1/trips/${t1bId}/confirmations`,
+      { kind: 'completed', answer: 'yes' }, rider1.h);
+    // Boarded captain cancel is also terminal (either side, instantly).
+    const t1c = await j('POST', '/api/v1/trips', tripBody(), rider1.h);
+    const t1cId = t1c.data.trip.id;
+    const t1cCap = t1c.data.trip.current_offer_driver_id === capB.id ? capB : capA;
+    await j('POST', `/api/v1/trips/${t1cId}/offer/respond`,
+      { driver_id: t1cCap.id, decision: 'accept' }, t1cCap.h);
+    for (const s of ['en_route','arrived','boarded'])
+      await j('POST', `/api/v1/trips/${t1cId}/progress`, { status: s }, t1cCap.h);
+    const boardedCancel = await j('POST', `/api/v1/trips/${t1cId}/captain-cancel`,
+      {}, t1cCap.h);
+    check('1: boarded captain cancel terminal both sides',
+      boardedCancel.status === 200 &&
+      boardedCancel.data.trip.status === 'cancelled');
 
     // ---------- 2. chat receipts ----------
     const t2 = await j('POST', '/api/v1/trips', tripBody(), rider1.h);
@@ -207,8 +225,8 @@ async function main() {
     const weekly = await j('GET', '/api/v1/drivers/me/weekly-report', undefined, capB.h);
     const wr = weekly.data.weekly_report;
     check('6: weekly report totals (this week only, incl. real trip)',
-      weekly.status === 200 && wr.trips === 4 &&
-      Math.abs(wr.total_egp - (180 + fare1)) < 0.01 &&
+      weekly.status === 200 && wr.trips === 3 &&
+      Math.abs(wr.total_egp - 180) < 0.01 &&
       wr.previous_week.total_egp === 999 && wr.days.length === 7,
       JSON.stringify(wr).slice(0, 300));
     check('6: weekly by-kind + best day + averages',
@@ -216,7 +234,7 @@ async function main() {
       wr.best_day.total_egp >= 100 && wr.avg_per_trip_egp > 0);
     const weeklyA = await j('GET', '/api/v1/drivers/me/earnings/weekly', undefined, capA.h);
     check('6: captain-cancel count in his weekly report',
-      weeklyA.data.weekly_report.captain_cancels === 1);
+      weeklyA.data.weekly_report.captain_cancels === 2);
     const noSub = await j('GET', '/api/v1/drivers/me/status', undefined, capB.h);
     check('6: no subscription set = honest none, no reminder',
       noSub.data.subscription.status === 'none' &&

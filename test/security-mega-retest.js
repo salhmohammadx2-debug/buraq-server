@@ -259,7 +259,9 @@ async function main() {
     check('WS teleport/mock raises security alerts',
       (alerts.data.security_alerts || []).length >= 2,
       JSON.stringify(alerts.data.security_alerts?.map((a) => a.kind)));
-    check('rider confirms completion after completion',
+    await j('POST', `/api/v1/trips/${tid}/confirmations`,
+      { kind: 'boarded', answer: 'yes' }, r3.h);
+    check('rider confirms completion after captain ended',
       (await j('POST', `/api/v1/trips/${tid}/progress`,
         { status: 'completed' }, cap1.h)).status === 200 &&
       (await j('POST', `/api/v1/trips/${tid}/confirmations`,

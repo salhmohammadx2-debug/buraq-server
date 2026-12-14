@@ -169,8 +169,12 @@ async function main() {
     check('captain accepts free trip (fare 0 visible)',
       accept1.status === 200 && accept1.data.trip.fare === 0);
     for (const s of ['en_route','arrived','boarded']) await j('POST', `/api/v1/trips/${t1.data.trip.id}/progress`, { status: s }, capA.h);
-    const done1 = await j('POST', `/api/v1/trips/${t1.data.trip.id}/progress`,
+    await j('POST', `/api/v1/trips/${t1.data.trip.id}/confirmations`,
+      { kind: 'boarded', answer: 'yes' }, rider1.h);
+    await j('POST', `/api/v1/trips/${t1.data.trip.id}/progress`,
       { status: 'completed' }, capA.h);
+    const done1 = await j('POST', `/api/v1/trips/${t1.data.trip.id}/confirmations`,
+      { kind: 'completed', answer: 'yes' }, rider1.h);
     check('completion consumes the free trip',
       done1.data.trip.free_trip_status === 'consumed' &&
       done1.data.free_trips.used === 1 && done1.data.free_trips.remaining === 2,

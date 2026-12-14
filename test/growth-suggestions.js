@@ -126,8 +126,12 @@ async function main() {
     await j('POST', `/api/v1/trips/${t1.data.trip.id}/offer/respond`,
       { driver_id: tuk.id, decision: 'accept' }, tuk.h);
     for (const s of ['en_route','arrived','boarded']) await j('POST', `/api/v1/trips/${t1.data.trip.id}/progress`, { status: s }, tuk.h);
-    const done1 = await j('POST', `/api/v1/trips/${t1.data.trip.id}/progress`,
+    await j('POST', `/api/v1/trips/${t1.data.trip.id}/confirmations`,
+      { kind: 'boarded', answer: 'yes' }, r1.h);
+    await j('POST', `/api/v1/trips/${t1.data.trip.id}/progress`,
       { status: 'completed' }, tuk.h);
+    const done1 = await j('POST', `/api/v1/trips/${t1.data.trip.id}/confirmations`,
+      { kind: 'completed', answer: 'yes' }, r1.h);
     check('completion redeems the coupon',
       done1.data.trip.coupon.status === 'redeemed' &&
       done1.data.trip.payable_egp === 30);
@@ -233,7 +237,13 @@ async function main() {
       shipAccept.data.trip.discount_egp === 10 &&
       shipAccept.data.trip.payable_egp === 90,
       JSON.stringify(shipAccept.data.trip).slice(0, 250));
-    for (const s of ['en_route','arrived','boarded','completed']) await j('POST', `/api/v1/trips/${ship.data.trip.id}/progress`, { status: s }, tri.h);
+    for (const s of ['en_route','arrived','boarded']) await j('POST', `/api/v1/trips/${ship.data.trip.id}/progress`, { status: s }, tri.h);
+    await j('POST', `/api/v1/trips/${ship.data.trip.id}/confirmations`,
+      { kind: 'loaded', answer: 'yes' }, r4.h);
+    await j('POST', `/api/v1/trips/${ship.data.trip.id}/progress`,
+      { status: 'completed' }, tri.h);
+    await j('POST', `/api/v1/trips/${ship.data.trip.id}/confirmations`,
+      { kind: 'delivered', answer: 'yes' }, r4.h);
 
     // Shared coupon discounts one seat's share and re-caps on join.
     await j('POST', '/api/v1/admin/coupons', { code: 'SHARE20',
@@ -460,11 +470,11 @@ async function main() {
       { driver_id: ccOffered, decision: 'accept' }, ccCaptain.h);
     const cc = await j('POST', `/api/v1/trips/${ccTrip.data.trip.id}/captain-cancel`,
       { driver_id: ccOffered, reason: 'عطل' }, ccCaptain.h);
-    check('captain-cancel re-dispatch keeps coupon reserved for next captain',
-      cc.data.trip.coupon.status === 'reserved' &&
-      cc.data.trip.current_offer_driver_id !== ccOffered,
+    check('captain-cancel terminal both sides releases coupon',
+      cc.data.trip.status === 'cancelled' &&
+      cc.data.trip.coupon.status === 'released' &&
+      cc.data.trip.current_offer_driver_id === null,
       JSON.stringify(cc.data.trip).slice(0, 250));
-    await j('POST', `/api/v1/trips/${ccTrip.data.trip.id}/cancel`, {}, r2.h);
 
     // ---- restart persistence ----
     child.kill('SIGKILL'); await sleep(300);

@@ -222,32 +222,44 @@ export function collectPenaltiesForTrip(trip, driverId) {
     WHERE attached_trip_id=? AND status='attached'`, trip.id);
   const already = all(`SELECT * FROM rider_penalties
     WHERE attached_trip_id=? AND status='collected'`, trip.id);
+  const balance = () => round2(row(
+    'SELECT subscription_credit_egp FROM drivers WHERE id=?',
+    driverId)?.subscription_credit_egp || 0);
   if (!attached.length) {
-    const d = row('SELECT subscription_credit_egp FROM drivers WHERE id=?',
-      driverId);
-    return { collected_egp: 0, already_collected: already.length > 0,
+    // Idempotent repeat: the SAME result as the first confirmation
+    // (same collected total, same balance), never a second credit.
+    return { collected_egp: round2(already.reduce(
+        (s, p) => s + Number(p.amount_egp || 0), 0)),
+      already_collected: already.length > 0,
+      idempotent: already.length > 0,
       penalties: already.map(penaltyView),
-      subscription_credit_balance_egp:
-        round2(d?.subscription_credit_egp || 0) };
+      subscription_credit_balance_egp: balance() };
   }
-  const total = round2(attached.reduce(
-    (s, p) => s + Number(p.amount_egp || 0), 0));
   const ts = nowIso();
+  // Only penalties this call actually flips attached->collected are
+  // credited; a concurrent repeat flips none and credits nothing.
+  let total = 0;
   for (const p of attached) {
-    run(`UPDATE rider_penalties SET status='collected',
+    const flipped = run(`UPDATE rider_penalties SET status='collected',
         collected_by_driver_id=?, collected_at=?,
         subscription_credit_egp=?, updated_at=?
         WHERE id=? AND status='attached'`,
       driverId, ts, p.amount_egp, ts, p.id);
+    if (flipped.changes) total = round2(total + Number(p.amount_egp || 0));
   }
-  run(`UPDATE drivers SET
-      subscription_credit_egp=COALESCE(subscription_credit_egp,0)+?,
-      updated_at=? WHERE id=?`, total, ts, driverId);
-  const d = row('SELECT subscription_credit_egp FROM drivers WHERE id=?',
-    driverId);
-  return { collected_egp: total, already_collected: false,
+  if (total > 0) {
+    run(`UPDATE drivers SET
+        subscription_credit_egp=COALESCE(subscription_credit_egp,0)+?,
+        updated_at=? WHERE id=?`, total, ts, driverId);
+  }
+  const settled = penaltiesForTrip(trip.id)
+    .filter((p) => p.status === 'collected');
+  return { collected_egp: round2(settled.reduce(
+      (s, p) => s + Number(p.amount_egp || 0), 0)),
+    already_collected: total === 0 && settled.length > 0,
+    idempotent: total === 0 && settled.length > 0,
     penalties: penaltiesForTrip(trip.id),
-    subscription_credit_balance_egp: round2(d?.subscription_credit_egp || 0) };
+    subscription_credit_balance_egp: balance() };
 }
 
 export function registerPenaltyRoutes(route, ctx) {

@@ -201,10 +201,21 @@ async function main() {
     check('chat message stored', chat.status === 201 && chat.data.message.body === 'أنا عند الباب');
     await sleep(200);
     check('WebSocket got chat.message', events.some((e) => e.type === 'chat.message'));
-    for (const s of ['arrived', 'boarded', 'completed']) {
+    for (const s of ['arrived', 'boarded']) {
       const p = await j('POST', `/api/v1/trips/${tripId}/progress`, { status: s }, cap2H);
       check(`progress -> ${s}`, p.data.trip.status === s);
     }
+    const boardedConf = await j('POST', `/api/v1/trips/${tripId}/confirmations`,
+      { kind: 'boarded', answer: 'yes' }, riderH);
+    check('rider «ركبت» starts trip', boardedConf.data.trip.sync_state === 'in_progress');
+    const ended = await j('POST', `/api/v1/trips/${tripId}/progress`, { status: 'completed' }, cap2H);
+    check('captain «انتهت» awaits rider confirmation',
+      ended.data.trip.status === 'boarded' &&
+      ended.data.trip.sync_state === 'awaiting_rider_completion');
+    const doneConf = await j('POST', `/api/v1/trips/${tripId}/confirmations`,
+      { kind: 'completed', answer: 'yes' }, riderH);
+    check('progress -> completed after rider «نزلت ودفعت»',
+      doneConf.data.trip.status === 'completed');
     const hist = await j('GET', `/api/v1/trips?rider_id=${riderId}`);
     check('trip in rider history', hist.data.trips.some((t) => t.id === tripId && t.status === 'completed'));
     ws.close();
@@ -269,8 +280,9 @@ async function main() {
       { decision: 'accept' }, riderH);
     check('shipping customer accepts quote -> accepted, fare = quote',
       shipAccept.data.trip.status === 'accepted' && shipAccept.data.trip.fare === 150);
-    const conf = await j('POST', `/api/v1/trips/${ship.data.trip.id}/confirmations`, { kind: 'loaded', answer: 'yes' });
-    check('load confirmation logged', conf.status === 201 && conf.data.confirmation.answer === 'yes');
+    const conf = await j('POST', `/api/v1/trips/${ship.data.trip.id}/confirmations`, { kind: 'loaded', answer: 'yes' }, riderH);
+    check('load confirmation before captain arrival rejected too-early',
+      conf.status === 409 && conf.data.error === 'confirmation_too_early');
     const shipGet = await j('GET', `/api/v1/trips/${ship.data.trip.id}`);
     check('shipping NOT auto-completed by confirmation', shipGet.data.trip.status === 'accepted');
 

@@ -797,8 +797,8 @@ async function main() {
         { to_name: 'مكان', to_lat: 25.93, to_lng: 32.77 }, rider.h)).status === 409);
     check('retry cancelled -> 409',
       (await j('POST', `/api/v1/trips/${tripAId}/retry-offer`, {}, rider.h)).status === 409);
-    check('cancel cancelled -> 409',
-      (await j('POST', `/api/v1/trips/${tripAId}/cancel`, {}, rider.h)).status === 409);
+    check('cancel cancelled -> 200 idempotent (same result)',
+      (await j('POST', `/api/v1/trips/${tripAId}/cancel`, {}, rider.h)).status === 200);
     check('progress cancelled -> 409',
       (await j('POST', `/api/v1/trips/${tripAId}/progress`, { status: 'completed' }, adminH)).status === 409);
     void capA;
@@ -841,8 +841,8 @@ async function main() {
     }
     check('progress backwards -> 409',
       (await j('POST', `/api/v1/trips/${tB}/progress`, { status: 'arrived' }, capB.h)).status === 409);
-    check('driver cancel while boarded -> 409',
-      (await j('POST', `/api/v1/trips/${tB}/cancel`, {}, capB.h)).status === 409);
+    check('ended before rider «ركبت» -> 409 (trip not started)',
+      (await j('POST', `/api/v1/trips/${tB}/progress`, { status: 'completed' }, capB.h)).status === 409);
     // busy driver is not offered a second trip
     const riderC = await makeRider('راكب مشغول');
     const tripBusy = await j('POST', '/api/v1/trips',
@@ -871,17 +871,22 @@ async function main() {
         { kind: 'completed', answer: 'maybe' }, riderB.h)).status === 400);
     const beforeCount = (await adm('GET', '/api/v1/admin/drivers')).data.drivers
       .find((d) => d.id === capB.id).trips_count;
-    check('complete -> 200',
-      (await j('POST', `/api/v1/trips/${tB}/progress`, { status: 'completed' }, capB.h)).status === 200);
-    check('complete again -> 409',
-      (await j('POST', `/api/v1/trips/${tB}/progress`, { status: 'completed' }, capB.h)).status === 409);
+    const endedB = await j('POST', `/api/v1/trips/${tB}/progress`, { status: 'completed' }, capB.h);
+    check('captain «انتهت» -> 200 awaiting rider, not settled',
+      endedB.status === 200 && endedB.data.trip.status === 'boarded' &&
+      endedB.data.trip.sync_state === 'awaiting_rider_completion');
+    check('complete again -> 200 idempotent same result',
+      (await j('POST', `/api/v1/trips/${tB}/progress`, { status: 'completed' }, capB.h)).data.idempotent === true);
+    check('rider «نزلت ودفعت» finalizes -> 201',
+      (await j('POST', `/api/v1/trips/${tB}/confirmations`,
+        { kind: 'completed', answer: 'yes' }, riderB.h)).status === 201);
     const afterCount = (await adm('GET', '/api/v1/admin/drivers')).data.drivers
       .find((d) => d.id === capB.id).trips_count;
     check('trips_count incremented exactly once', afterCount === beforeCount + 1,
       `${beforeCount}->${afterCount}`);
-    check('confirmation after completion allowed (rider end question)',
+    check('confirmation repeat after completion idempotent',
       (await j('POST', `/api/v1/trips/${tB}/confirmations`,
-        { kind: 'completed', answer: 'yes' }, riderB.h)).status === 201);
+        { kind: 'completed', answer: 'yes' }, riderB.h)).status === 200);
     check('cancel completed -> 409',
       (await j('POST', `/api/v1/trips/${tB}/cancel`, {}, riderB.h)).status === 409);
     check('retry completed -> 409',

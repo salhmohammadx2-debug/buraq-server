@@ -242,6 +242,7 @@ async function main() {
       { ...near(0.0006), online: true, work_mode: 'orders' }, motoOrders.h);
     check('heartbeat carrying current mode works mid-trip', hbSame.status === 200);
     for (const s of ['en_route','arrived','boarded','completed']) await j('POST', `/api/v1/trips/${order.data.trip.id}/progress`, { status: s }, motoOrders.h);
+    await j('POST', `/api/v1/trips/${order.data.trip.id}/confirmations`, { kind: 'delivered', answer: 'yes' }, riderH);
     const afterTrip = await j('PUT', '/api/v1/drivers/me/work-mode',
       { work_mode: 'passengers' }, motoOrders.h);
     check('mode change allowed again after trip completes',

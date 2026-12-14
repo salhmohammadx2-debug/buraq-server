@@ -662,6 +662,13 @@ function cleanRiderPhoto(v) {
   if (v.length <= 500 && /^https:\/\/[^\s"'<>]+$/.test(v)) return v;
   return null;
 }
+function syncTimeoutMs(kind) {
+  const raw = Number(kind === 'boarded'
+    ? process.env.BURAQ_BOARDED_CONFIRM_TIMEOUT_MS
+    : process.env.BURAQ_COMPLETION_CONFIRM_TIMEOUT_MS);
+  if (Number.isFinite(raw) && raw > 0) return raw;
+  return kind === 'boarded' ? 5 * 60 * 1000 : 10 * 60 * 1000;
+}
 function publicTrip(t) {
   if (!t) return null;
   const out = { ...t, offered_driver_ids: JSON.parse(t.offered_driver_ids || '[]') };
@@ -684,6 +691,36 @@ function publicTrip(t) {
     : t.dispatched_at ? 'dispatched'
     : t.status === 'cancelled' ? 'cancelled' : 'scheduled';
   out.dispatch_at = t.scheduled_at || null;
+  // Captain/rider sync (Saleh): who we are waiting on right now.
+  out.sync_state = t.sync_state || '';
+  out.awaiting_confirmation = out.sync_state === 'awaiting_rider_boarded'
+    ? 'boarded' : out.sync_state === 'awaiting_rider_completion'
+    ? 'completed' : null;
+  out.confirmation_deadline_at = out.awaiting_confirmation &&
+      t.sync_awaiting_since
+    ? new Date(new Date(t.sync_awaiting_since).getTime() +
+        (out.awaiting_confirmation === 'boarded'
+          ? syncTimeoutMs('boarded') : syncTimeoutMs('completed')))
+        .toISOString() : null;
+  out.confirmation_timed_out = !!(out.awaiting_confirmation &&
+    (t.sync_alerted_at || (out.confirmation_deadline_at &&
+      Date.now() > new Date(out.confirmation_deadline_at).getTime())));
+  out.arrived_via = t.arrived_via || '';
+  out.arrived_question_at = t.arrived_question_at || null;
+  out.boarded_question = out.sync_state === 'awaiting_rider_boarded'
+    ? (t.kind === 'shipping'
+        ? 'لقد وصل عندك الكابتن، هل تم تحميل الشحنة؟'
+        : 'لقد وصل عندك الكابتن، هل ركبت أم لا؟') : null;
+  out.trip_started_at = t.trip_started_at || null;
+  // Server truth for the captain app lock: no destination directions
+  // and no fare meter until the rider pressed «ركبت» and the trip
+  // actually started.
+  out.directions_unlocked = ['in_progress',
+    'awaiting_rider_completion'].includes(out.sync_state) ||
+    t.status === 'completed' ||
+    (t.status === 'boarded' && !out.sync_state);
+  out.fare_meter_started = !!t.trip_started_at ||
+    (t.status === 'boarded' && !out.sync_state);
   // Free trip: fare is honestly 0, the original fare and discount are kept
   // visible to rider, captain and admin. amount_due_egp is what is paid.
   out.free_trip = t.free_trip ? 1 : 0;
@@ -1811,9 +1848,16 @@ function updateDriverPresence(params, body, auth, req = null) {
       }
     } catch { /* guard must never break presence */ }
   }
-  run('UPDATE drivers SET lat=?, lng=?, online=?, region_id=?, work_mode=?, location_updated_at=?, updated_at=? WHERE id=?',
+  run('UPDATE drivers SET lat=?, lng=?, online=?, region_id=?, work_mode=?, location_updated_at=?, location_accuracy=?, updated_at=? WHERE id=?',
     lat, lng, wantOnline ? 1 : 0, regionId, nextWorkMode,
-    hasCoords ? nowIso() : d.location_updated_at, nowIso(), d.id);
+    hasCoords ? nowIso() : d.location_updated_at,
+    hasCoords ? (body.accuracy == null ? null : Number(body.accuracy))
+      : d.location_accuracy,
+    nowIso(), d.id);
+  if (hasCoords) {
+    try { noteCaptainProximity(d.id, lat, lng,
+      body.accuracy == null ? null : Number(body.accuracy)); } catch {}
+  }
   const updated = row('SELECT * FROM drivers WHERE id=?', d.id);
   emitToAdmins({ type: 'driver.location', driver: publicDriver(updated, { location: true }) });
   if (nextWorkMode !== driverWorkMode(d)) {
@@ -3283,73 +3327,420 @@ route('POST', '/api/v1/trips/:id/retry-offer', (req, params, body, auth) => {
     ...(retryRider ? { free_trips: freeTripsView(retryRider) } : {}) };
 });
 const PROGRESS_ORDER = ['accepted', 'en_route', 'arrived', 'boarded', 'completed'];
+// Arrival gate (Saleh): «وصلت/ركب/انتهت» only at the target — raw GPS
+// distance at most 30 m, accuracy-aware effective distance
+// (dist - min(accuracy, 10 m credit cap)) at most 25 m. A fix claiming
+// worse than 50 m accuracy is honestly too weak to prove arrival.
+// Enforced server-side whenever the captain supplies GPS with the
+// transition (the app always does, snapshotted at tap time so an
+// offline-queued step replays with the position where he tapped).
+// No GPS supplied (legacy/admin) keeps the old behaviour; a target
+// with no coordinates (voice destination not set yet) cannot be gated.
+export const ARRIVAL_GATE = { maxRawM: 30, maxEffectiveM: 25,
+  accuracyCreditCapM: 10, weakAccuracyM: 50 };
+function arrivalGateCheck(trip, status, body) {
+  if (!['arrived', 'boarded', 'completed'].includes(status)) return null;
+  const hasGps = body && body.lat != null && body.lng != null;
+  if (!hasGps) return null;
+  if (!validCoords(body.lat, body.lng)) {
+    return { status: 400, error: 'invalid_coordinates',
+      message: 'إحداثيات موقعك مش مظبوطة — استنى تحديد الموقع وحاول تاني.' };
+  }
+  const target = status === 'completed'
+    ? { lat: trip.to_lat, lng: trip.to_lng }
+    : { lat: trip.from_lat, lng: trip.from_lng };
+  if (target.lat == null || target.lng == null ||
+      !validCoords(target.lat, target.lng)) return null;
+  const distM = haversineKm(Number(body.lat), Number(body.lng),
+    Number(target.lat), Number(target.lng)) * 1000;
+  const accRaw = Number(body.accuracy);
+  const acc = Number.isFinite(accRaw) && accRaw > 0 ? accRaw : 0;
+  const effectiveM = Math.max(0,
+    distM - Math.min(acc, ARRIVAL_GATE.accuracyCreditCapM));
+  const view = { distance_m: Math.round(distM),
+    effective_distance_m: Math.round(effectiveM),
+    accuracy_m: acc ? Math.round(acc) : null,
+    max_distance_m: ARRIVAL_GATE.maxRawM, trip: publicTrip(trip) };
+  if (acc > ARRIVAL_GATE.weakAccuracyM) {
+    return { status: 409, error: 'gps_too_weak', ...view,
+      message: 'إشارة GPS ضعيفة دلوقتي — استنى لحظة لحد ما موقعك يتحدد بدقة وحاول تاني.' };
+  }
+  if (distM > ARRIVAL_GATE.maxRawM ||
+      effectiveM > ARRIVAL_GATE.maxEffectiveM) {
+    return { status: 409, error: 'too_far_from_target', ...view,
+      message: `لسه ما وصلتش للمكان — باقي ${Math.round(distM)} متر. قرّب لحد ٣٠ متر ودوس تاني.` };
+  }
+  return null;
+}
+function progressResult(trip, idempotent) {
+  const rider = trip.rider_id
+    ? row('SELECT * FROM riders WHERE id=?', trip.rider_id) : null;
+  return { trip: publicTrip(trip), idempotent: !!idempotent,
+    ...(rider ? { free_trips: freeTripsView(rider) } : {}) };
+}
+// ---- captain/rider sync state machine (Saleh) ----
+// Captain is the authority for arrived/boarded/ended declarations;
+// the rider routinely confirms «ركبت» then «نزلت ودفعت». The trip
+// cannot start (or unlock directions in the captain app) until the
+// rider confirms boarded, and it completes exactly once only after
+// the rider confirms completion. No confirmation = no fake start /
+// no fake completion: the trip stays visibly awaiting, admins are
+// alerted after the timeout, and either side may cancel (terminal
+// on both apps instantly) or an admin may confirm as fallback.
+function recordConfirmation(trip, kind, answer, auth) {
+  const id = randomUUID();
+  run(`INSERT INTO trip_confirmations
+      (id, trip_id, kind, answer, answer_by_role, answer_by_id)
+      VALUES (?,?,?,?,?,?)`, id, trip.id, kind, answer,
+    auth?.role || '', auth?.subjectId || null);
+  return row('SELECT * FROM trip_confirmations WHERE id=?', id);
+}
+function finalizeTripCompletion(trip, actorRole) {
+  const ts = nowIso();
+  const flipped = run(`UPDATE trips SET status='completed',
+      sync_state='', sync_awaiting_since=NULL, sync_alerted_at=NULL,
+      proximity_since=NULL, rider_completed_at=CASE WHEN ? IN ('rider','admin')
+        THEN COALESCE(rider_completed_at, ?) ELSE rider_completed_at END,
+      current_offer_driver_id=NULL, offer_expires_at=NULL,
+      offer_status='completed', updated_at=?
+    WHERE id=? AND status='boarded'`,
+    actorRole || '', ts, ts, trip.id);
+  if (!flipped.changes) {
+    const fresh = getTrip(trip.id);
+    return { trip: fresh, idempotent: fresh?.status === 'completed' };
+  }
+  syncCouponForTrip(getTrip(trip.id));
+  if (trip.driver_id) {
+    run('UPDATE drivers SET trips_count = trips_count + 1, updated_at=? WHERE id=?',
+      ts, trip.driver_id);
+  }
+  settleFreeTrip(getTrip(trip.id), 'consumed');
+  const fresh = getTrip(trip.id);
+  notifyTripEvent(fresh, 'تمت الرحلة بنجاح', 'مشوارك: تمت الرحلة بنجاح');
+  if (fresh.driver_id) {
+    sendPush({ subjectRole: 'driver', subjectId: fresh.driver_id,
+      tripId: fresh.id, title: 'تمت الرحلة',
+      body: 'الراكب أكّد النزول والدفع — انت متاح لطلب جديد.' });
+  }
+  broadcastTrip(fresh);
+  return { trip: fresh, idempotent: false };
+}
+function cancelTripTerminal(trip, cancelledBy, reason = '') {
+  const ts = nowIso();
+  const flipped = run(`UPDATE trips SET status='cancelled',
+      cancelled_by=?, sync_state='', sync_awaiting_since=NULL,
+      sync_alerted_at=NULL, proximity_since=NULL, current_offer_driver_id=NULL,
+      offer_expires_at=NULL, offer_status='cancelled', updated_at=?
+    WHERE id=? AND status NOT IN ('completed','cancelled','no_driver')`,
+    cancelledBy, ts, trip.id);
+  if (!flipped.changes) {
+    const fresh = getTrip(trip.id);
+    return { trip: fresh, idempotent: fresh?.status === 'cancelled' };
+  }
+  syncCouponForTrip(getTrip(trip.id));
+  settleFreeTrip(getTrip(trip.id), 'released');
+  releaseAttachedPenalties(trip.id);
+  const fresh = getTrip(trip.id);
+  const byAr = cancelledBy === 'driver' ? 'الكابتن لغى المشوار'
+    : cancelledBy === 'admin' ? 'الإدارة لغت المشوار' : 'الراكب لغى المشوار';
+  emitToTrip(fresh.id, { type: 'trip.cancelled', trip_id: fresh.id,
+    cancelled_by: cancelledBy, reason, trip: publicTrip(fresh) });
+  emitToAdmins({ type: 'trip.cancelled', trip_id: fresh.id,
+    cancelled_by: cancelledBy, reason, trip: publicTrip(fresh) });
+  if (fresh.rider_id) {
+    sendPush({ subjectRole: 'rider', subjectId: fresh.rider_id,
+      tripId: fresh.id, title: 'اتلغى المشوار', body: byAr + '.' });
+  }
+  if (fresh.driver_id) {
+    sendPush({ subjectRole: 'driver', subjectId: fresh.driver_id,
+      tripId: fresh.id, title: 'اتلغى المشوار',
+      body: byAr + ' — انت متاح لطلب جديد.' });
+  }
+  broadcastTrip(fresh);
+  if (fresh.kind === 'shared' && fresh.driver_id) {
+    refreshSharedGroup(fresh.driver_id);
+  }
+  return { trip: getTrip(fresh.id), idempotent: false };
+}
+// Awaiting-confirmation timeout: admin-visible, never auto-transition.
+function sweepAwaitingConfirmations() {
+  const waiting = all(`SELECT * FROM trips WHERE status IN ('arrived','boarded')
+    AND sync_state IN ('awaiting_rider_boarded','awaiting_rider_completion')
+    AND sync_awaiting_since IS NOT NULL AND sync_alerted_at IS NULL`);
+  for (const trip of waiting) {
+    const kind = trip.sync_state === 'awaiting_rider_boarded'
+      ? 'boarded' : 'completed';
+    const deadline = new Date(trip.sync_awaiting_since).getTime() +
+      syncTimeoutMs(kind);
+    if (Date.now() <= deadline) continue;
+    const flipped = run(`UPDATE trips SET sync_alerted_at=?, updated_at=?
+      WHERE id=? AND sync_state=? AND sync_alerted_at IS NULL`,
+      nowIso(), nowIso(), trip.id, trip.sync_state);
+    if (!flipped.changes) continue;
+    const fresh = getTrip(trip.id);
+    emitToAdmins({ type: 'trip.confirmation_timeout', trip_id: trip.id,
+      awaiting_confirmation: kind, trip: publicTrip(fresh) });
+    sendPush({ subjectRole: 'admin', subjectId: 'admin', tripId: trip.id,
+      title: 'تأكيد راكب متأخر',
+      body: kind === 'boarded'
+        ? 'الراكب لسه ما أكّدش «ركبت» — المشوار واقف ومش هيبدأ من غير تأكيده.'
+        : 'الراكب لسه ما أكّدش «نزلت ودفعت» — المشوار مش هيتقفل من غير تأكيده.' });
+    broadcastTrip(fresh);
+  }
+}
+const BOARDED_QUESTION_AR = 'لقد وصل عندك الكابتن، هل ركبت أم لا؟';
+function proximityArrivedMs() {
+  const raw = Number(process.env.BURAQ_PROXIMITY_ARRIVED_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 15000;
+}
+function insideArrivalGate(lat, lng, accuracy, targetLat, targetLng) {
+  if (!validCoords(lat, lng) || !validCoords(targetLat, targetLng)) return false;
+  const acc = Number.isFinite(Number(accuracy)) && Number(accuracy) > 0
+    ? Number(accuracy) : 0;
+  if (acc > ARRIVAL_GATE.weakAccuracyM) return false;
+  const distM = haversineKm(Number(lat), Number(lng),
+    Number(targetLat), Number(targetLng)) * 1000;
+  const effectiveM = Math.max(0,
+    distM - Math.min(acc, ARRIVAL_GATE.accuracyCreditCapM));
+  return distM <= ARRIVAL_GATE.maxRawM &&
+    effectiveM <= ARRIVAL_GATE.maxEffectiveM;
+}
+// Ask the rider «هل ركبت؟» exactly once per arrival episode. Called
+// only by the atomic flip that enters awaiting_rider_boarded, so a
+// captain press + proximity timer can never double-ask.
+function askRiderBoardedQuestion(trip, via) {
+  const fresh = getTrip(trip.id);
+  const question = fresh.kind === 'shipping'
+    ? 'لقد وصل عندك الكابتن، هل تم تحميل الشحنة؟'
+    : BOARDED_QUESTION_AR;
+  emitToTrip(fresh.id, { type: 'trip.boarded_question',
+    trip_id: fresh.id, arrived_via: via,
+    question, trip: publicTrip(fresh) });
+  emitToAdmins({ type: via === 'proximity'
+      ? 'trip.arrived_proximity' : 'trip.boarded_question',
+    trip_id: fresh.id, arrived_via: via,
+    question, trip: publicTrip(fresh) });
+  if (fresh.rider_id) {
+    sendPush({ subjectRole: 'rider', subjectId: fresh.rider_id,
+      tripId: fresh.id, title: 'لقد وصل عندك الكابتن',
+      body: question });
+  }
+  broadcastTrip(fresh);
+  return fresh;
+}
+function markArrived(trip, via) {
+  const ts = nowIso();
+  const sync = trip.rider_id && trip.kind !== 'order'
+    ? 'awaiting_rider_boarded' : '';
+  const flipped = run(`UPDATE trips SET status='arrived', sync_state=?,
+      sync_awaiting_since=CASE WHEN ?='' THEN NULL ELSE ? END,
+      sync_alerted_at=NULL, arrived_via=?,
+      arrived_question_at=CASE WHEN ?='' THEN arrived_question_at ELSE ? END,
+      proximity_since=NULL, updated_at=?
+    WHERE id=? AND status IN ('accepted','en_route')`,
+    sync, sync, ts, via, sync, ts, ts, trip.id);
+  if (!flipped.changes) return { trip: getTrip(trip.id), idempotent: true };
+  const fresh = sync
+    ? askRiderBoardedQuestion(getTrip(trip.id), via)
+    : getTrip(trip.id);
+  if (!sync) broadcastTrip(fresh);
+  return { trip: fresh, idempotent: false };
+}
+// Captain physically at pickup (<=30 m gate) for 15 s without pressing
+// «وصلت»: the server asks the rider the same question automatically,
+// marked arrived-by-proximity and visible to admin. Leaving the radius
+// (or weak GPS) resets the timer; nothing is faked from stale fixes.
+function noteCaptainProximity(driverId, lat, lng, accuracy) {
+  const trips = all(`SELECT * FROM trips WHERE driver_id=?
+    AND status IN ('accepted','en_route')`, driverId);
+  for (const trip of trips) {
+    const inside = insideArrivalGate(lat, lng, accuracy,
+      trip.from_lat, trip.from_lng);
+    if (!inside) {
+      if (trip.proximity_since) {
+        run('UPDATE trips SET proximity_since=NULL WHERE id=?', trip.id);
+      }
+      continue;
+    }
+    if (!trip.proximity_since) {
+      run('UPDATE trips SET proximity_since=? WHERE id=? AND proximity_since IS NULL',
+        nowIso(), trip.id);
+      continue;
+    }
+    if (Date.now() - new Date(trip.proximity_since).getTime() >=
+        proximityArrivedMs()) {
+      markArrived(trip, 'proximity');
+    }
+  }
+}
+function sweepProximityArrivals() {
+  const trips = all(`SELECT * FROM trips
+    WHERE status IN ('accepted','en_route')
+      AND proximity_since IS NOT NULL`);
+  for (const trip of trips) {
+    if (Date.now() - new Date(trip.proximity_since).getTime() <
+        proximityArrivedMs()) continue;
+    const d = trip.driver_id
+      ? row('SELECT * FROM drivers WHERE id=?', trip.driver_id) : null;
+    const freshFix = d && d.lat != null && d.location_updated_at &&
+      Date.now() - new Date(d.location_updated_at).getTime() <= 30000;
+    if (freshFix && insideArrivalGate(d.lat, d.lng, d.location_accuracy,
+        trip.from_lat, trip.from_lng)) {
+      markArrived(trip, 'proximity');
+    } else if (!freshFix) {
+      run('UPDATE trips SET proximity_since=NULL WHERE id=?', trip.id);
+    }
+  }
+}
 route('POST', '/api/v1/trips/:id/progress', (req, params, body, auth) => {
   const trip = getTrip(params.id);
   if (!trip) return { status: 404, error: 'trip_not_found' };
   if (!PROGRESS_ORDER.includes(body.status)) return { status: 400, error: 'bad_status' };
-  if (trip.status === 'cancelled' || trip.status === 'completed' || trip.status === 'no_driver') {
-    return { status: 409, error: 'trip_ended', trip: publicTrip(trip) };
-  }
-  // Only the ASSIGNED captain (or admin) progresses a trip — never the
-  // rider, never a stranger, never before acceptance. A captain suspended
-  // while the rider is already boarded may still complete that one trip.
   const isAssignedDriver = auth && auth.role === 'driver' &&
     trip.driver_id && auth.subjectId === trip.driver_id;
-  if (!isAssignedDriver && !isOwner(auth) &&
+  const isAdmin = isOwner(auth) || (auth && auth.role === 'admin');
+  if (!isAssignedDriver && !isAdmin &&
       !(auth && auth.via === 'permissive-pilot' && trip.driver_id)) {
     return { status: 403, error: 'not_your_trip' };
   }
   if (!trip.driver_id) return { status: 409, error: 'trip_not_assigned', trip: publicTrip(trip) };
+  if (trip.status === 'completed') {
+    return body.status === 'completed'
+      ? progressResult(trip, true)
+      : { status: 409, error: 'trip_ended', trip: publicTrip(trip) };
+  }
+  if (trip.status === 'cancelled' || trip.status === 'no_driver') {
+    return { status: 409, error: 'trip_ended', trip: publicTrip(trip) };
+  }
+  const sync = trip.sync_state || '';
+  // Captain «انتهت»: a declaration, not final completion. Settlement
+  // waits for the rider's «نزلت ودفعت» (admin / no-rider trips are
+  // the honest fallback and finalize directly).
+  if (body.status === 'completed') {
+    if (trip.status !== 'boarded') {
+      return { status: 409, error: 'progress_skip', trip: publicTrip(trip),
+        expected_status: PROGRESS_ORDER[PROGRESS_ORDER.indexOf(trip.status) + 1] || null };
+    }
+    if (sync === 'awaiting_rider_boarded' || sync === 'rider_boarded') {
+      return { status: 409, error: 'awaiting_rider_boarded',
+        message: 'المشوار لسه ما بدأش — مستنيين الراكب يأكد «ركبت» الأول.',
+        trip: publicTrip(trip) };
+    }
+    if (sync === 'awaiting_rider_completion') {
+      return progressResult(trip, true);
+    }
+    const gate = arrivalGateCheck(trip, 'completed', body);
+    if (gate) return gate;
+    if (isAdmin || !trip.rider_id) {
+      const done = finalizeTripCompletion(trip, isAdmin ? 'admin' : 'driver');
+      return progressResult(done.trip, done.idempotent);
+    }
+    const ts = nowIso();
+    const flipped = run(`UPDATE trips SET
+        sync_state='awaiting_rider_completion', sync_awaiting_since=?,
+        sync_alerted_at=NULL, captain_ended_at=?, updated_at=?
+      WHERE id=? AND status='boarded'
+        AND sync_state IN ('in_progress','')`, ts, ts, ts, trip.id);
+    if (!flipped.changes) return progressResult(getTrip(trip.id), true);
+    const fresh = getTrip(trip.id);
+    notifyTripEvent(fresh, 'الكابتن قال وصلنا',
+      'نزلت ودفعت؟ أكّد من التطبيق عشان المشوار يتقفل.');
+    broadcastTrip(fresh);
+    return progressResult(fresh, false);
+  }
+  if (trip.status === body.status) return progressResult(trip, true);
   const curIdx = PROGRESS_ORDER.indexOf(trip.status);
   const nextIdx = PROGRESS_ORDER.indexOf(body.status);
   if (nextIdx < curIdx) return { status: 409, error: 'progress_backwards', trip: publicTrip(trip) };
-  if (nextIdx === curIdx) return { trip: publicTrip(trip), idempotent: true };
-  // No skipping: accepted -> completed would fake a finished trip
-  // (earnings, trips_count, free-trip consumption) without the rider
-  // ever boarding. Each step is taken in order; the captain app queues
-  // every step offline and replays them in order.
   if (nextIdx > curIdx + 1) {
     return { status: 409, error: 'progress_skip', trip: publicTrip(trip),
       expected_status: PROGRESS_ORDER[curIdx + 1] || null };
   }
-  run('UPDATE trips SET status=?, updated_at=? WHERE id=?', body.status, nowIso(), trip.id);
-  if (body.status === 'completed') syncCouponForTrip(getTrip(trip.id));
-  if (body.status === 'completed' && trip.driver_id) {
-    run('UPDATE drivers SET trips_count = trips_count + 1, updated_at=? WHERE id=?', nowIso(), trip.driver_id);
+  const gate = arrivalGateCheck(trip, body.status, body);
+  if (gate) return gate;
+  const ts = nowIso();
+  // Captain «وصلت»: rider is asked «هل ركبت أم لا؟» IMMEDIATELY, once.
+  if (body.status === 'arrived') {
+    const done = markArrived(trip, 'captain');
+    return progressResult(done.trip, done.idempotent);
   }
-  if (body.status === 'completed') settleFreeTrip(getTrip(trip.id), 'consumed');
-  const t = getTrip(trip.id);
-  const titles = { en_route: 'السواق في الطريق إليك', arrived: 'السواق وصل', boarded: 'ركبت — المشوار بدأ', completed: 'تمت الرحلة بنجاح' };
-  if (titles[body.status]) notifyTripEvent(t, titles[body.status], `مشوارك: ${titles[body.status]}`);
-  broadcastTrip(t);
-  const progressRider = t.rider_id
-    ? row('SELECT * FROM riders WHERE id=?', t.rider_id) : null;
-  return { trip: publicTrip(t),
-    ...(progressRider ? { free_trips: freeTripsView(progressRider) } : {}) };
+  // Captain «ركب»: declaration only. The trip does NOT start, no
+  // directions, no fare meter, until the rider pressed «ركبت» — in
+  // either order. If the rider already pressed, this starts it; if
+  // the question is already out, no duplicate question is sent.
+  if (body.status === 'boarded') {
+    const riderPressed = sync === 'rider_boarded';
+    const questionOut = sync === 'awaiting_rider_boarded';
+    const startsNow = isAdmin || !trip.rider_id ||
+      trip.kind === 'order' || riderPressed;
+    const nextSync = startsNow ? 'in_progress' : 'awaiting_rider_boarded';
+    const flipped = run(`UPDATE trips SET status='boarded', sync_state=?,
+        sync_awaiting_since=CASE WHEN ?='awaiting_rider_boarded'
+          THEN COALESCE(sync_awaiting_since, ?) ELSE NULL END,
+        sync_alerted_at=CASE WHEN ?='awaiting_rider_boarded'
+          THEN sync_alerted_at ELSE NULL END,
+        arrived_question_at=CASE WHEN ?='awaiting_rider_boarded' AND ?=''
+          THEN ? ELSE arrived_question_at END,
+        trip_started_at=CASE WHEN ?='in_progress'
+          THEN COALESCE(trip_started_at, ?) ELSE trip_started_at END,
+        proximity_since=NULL, updated_at=?
+      WHERE id=? AND status='arrived'`,
+      nextSync, nextSync, ts, nextSync, nextSync, sync, ts,
+      nextSync, ts, ts, trip.id);
+    if (!flipped.changes) {
+      const fresh = getTrip(trip.id);
+      if (fresh && fresh.status === 'boarded') return progressResult(fresh, true);
+      return { status: 409, error: 'trip_ended', trip: publicTrip(fresh) };
+    }
+    let fresh = getTrip(trip.id);
+    if (nextSync === 'awaiting_rider_boarded' && !questionOut) {
+      fresh = askRiderBoardedQuestion(fresh, fresh.arrived_via || 'captain');
+    } else {
+      if (startsNow) {
+        notifyTripEvent(fresh, 'ركبت — المشوار بدأ',
+          'مشوارك: ركبت — المشوار بدأ');
+      }
+      broadcastTrip(fresh);
+    }
+    return progressResult(fresh, false);
+  }
+  const flipped = run(`UPDATE trips SET status=?, updated_at=?
+    WHERE id=? AND status=?`, body.status, ts, trip.id, trip.status);
+  if (!flipped.changes) {
+    const fresh = getTrip(trip.id);
+    if (fresh && fresh.status === body.status) return progressResult(fresh, true);
+    return { status: 409, error: 'trip_ended', trip: publicTrip(fresh) };
+  }
+  const fresh = getTrip(trip.id);
+  if (body.status === 'en_route') {
+    notifyTripEvent(fresh, 'السواق في الطريق إليك', 'مشوارك: السواق في الطريق إليك');
+  }
+  broadcastTrip(fresh);
+  return progressResult(fresh, false);
 });
 route('POST', '/api/v1/trips/:id/cancel', (req, params, body, auth) => {
   const trip = getTrip(params.id);
   if (!trip) return { status: 404, error: 'trip_not_found' };
   if (!tripParticipant(trip, auth)) return { status: 403, error: 'not_your_trip' };
-  if (trip.status === 'completed' || trip.status === 'cancelled') return { status: 409, error: 'trip_ended', trip: publicTrip(trip) };
-  // A captain never kills the rider's trip through the generic cancel:
-  // an offered captain rejects (offer/respond), an assigned captain
-  // captain-cancels (recorded + re-dispatched). Only rider/admin end it.
-  if (auth && auth.role === 'driver') {
-    return { status: 409, error: 'use_captain_cancel', trip: publicTrip(trip) };
+  // Cancel by either side instantly cancels on both (Saleh). An
+  // offered captain rejecting is offer/respond, not this endpoint.
+  if (auth && auth.role === 'driver' && auth.subjectId !== trip.driver_id) {
+    return { status: 403, error: 'not_your_trip' };
   }
-  // Rider already in the vehicle: the captain cannot cancel mid-ride and
-  // strand him; the rider's own cancel right stays (settled rule).
-  if (trip.status === 'boarded' && auth && auth.role === 'driver') {
-    return { status: 409, error: 'trip_boarded', trip: publicTrip(trip) };
+  if (trip.status === 'completed' || trip.status === 'no_driver') {
+    return { status: 409, error: 'trip_ended', trip: publicTrip(trip) };
   }
   const cancelledBy = auth && auth.role === 'admin' ? 'admin'
     : auth && auth.role === 'driver' ? 'driver' : 'rider';
-  // Cancel penalties (Saleh): scheduled booking free within 1h after
-  // booking then 25%; immediate trip free before captain acceptance
-  // and within 10 minutes after it, then 5%. Paid on the NEXT trip.
-  // The cancel is refused until the app shows the amount and he
-  // confirms it; admin cancels never penalize the rider.
+  if (trip.status === 'cancelled') {
+    const cancelRider0 = trip.rider_id
+      ? row('SELECT * FROM riders WHERE id=?', trip.rider_id) : null;
+    return { trip: publicTrip(trip), idempotent: true, penalty: null,
+      penalty_egp: 0,
+      pending_penalty_total_egp: cancelRider0
+        ? pendingPenaltyTotal(cancelRider0.id) : 0,
+      ...(cancelRider0 ? { free_trips: freeTripsView(cancelRider0) } : {}) };
+  }
   const penaltyQuote = cancelledBy === 'rider'
     ? cancelPenaltyQuote(trip) : null;
   if (penaltyQuote && body?.confirm_penalty !== true) {
@@ -3360,36 +3751,26 @@ route('POST', '/api/v1/trips/:id/cancel', (req, params, body, auth) => {
         : `عدّت ساعة على حجزك، فإلغاء الحجز دلوقتي عليه غرامة ${String(penaltyQuote.amount_egp).replace(/[0-9]/g,(d)=>'٠١٢٣٤٥٦٧٨٩'[Number(d)])} جنيه (ربع الأجرة)، هتتضاف على مشوارك الجاي.`,
       trip: publicTrip(trip) };
   }
-  run(`UPDATE trips SET status='cancelled', cancelled_by=?, current_offer_driver_id=NULL, offer_expires_at=NULL, updated_at=? WHERE id=?`, cancelledBy, nowIso(), trip.id);
-  syncCouponForTrip(getTrip(trip.id)); // coupon hold released, eligibility kept
-  settleFreeTrip(getTrip(trip.id), 'released'); // free trip back to the rider
-  releaseAttachedPenalties(trip.id); // carried penalty back to pending
+  const reason = cleanLongText(body?.reason, 500) || '';
+  const { trip: fresh } = cancelTripTerminal(trip, cancelledBy, reason);
   const penalty = penaltyQuote
-    ? createPenaltyForCancelledTrip(getTrip(trip.id), penaltyQuote) : null;
+    ? createPenaltyForCancelledTrip(fresh, penaltyQuote) : null;
   if (penalty) {
     emitToAdmins({ type: 'penalty.created', penalty,
       trip: publicTrip(getTrip(trip.id)) });
   }
-  const t = getTrip(trip.id);
-  notifyTripEvent(t, 'تم إلغاء المشوار', 'ألغيت المشوار بنفسك.');
-  broadcastTrip(t);
-  // A shared seat leaving re-splits the total among those who remain.
-  if (t.kind === 'shared' && t.driver_id) refreshSharedGroup(t.driver_id);
-  const cancelRider = t.rider_id
-    ? row('SELECT * FROM riders WHERE id=?', t.rider_id) : null;
+  const cancelRider = fresh.rider_id
+    ? row('SELECT * FROM riders WHERE id=?', fresh.rider_id) : null;
   return { trip: publicTrip(getTrip(trip.id)), penalty,
     penalty_egp: penalty ? penalty.amount_egp : 0,
     pending_penalty_total_egp: cancelRider
       ? pendingPenaltyTotal(cancelRider.id) : 0,
     ...(cancelRider ? { free_trips: freeTripsView(cancelRider) } : {}) };
 });
-// Captain cancel (Saleh): the ASSIGNED captain cancels his acceptance —
-// the rider's trip does NOT die. The captain is recorded + excluded from
-// this search cycle, the rider is notified instantly, and the trip
-// re-dispatches sequentially to the next captain (or ends honestly
-// no_driver if nobody is left; the rider may retry-offer). A boarded
-// rider can never be stranded this way. A merely-offered captain uses
-// offer/respond reject instead.
+// Captain cancel: recorded, and the trip is cancelled terminally on
+// BOTH apps instantly (Saleh sync rule — no silent re-dispatch, no
+// boarded rider stranded in a zombie trip). A merely-offered captain
+// uses offer/respond reject instead.
 function captainCancelTrip(req, params, body, auth) {
   const trip = getTrip(params.id);
   if (!trip) return { status: 404, error: 'trip_not_found' };
@@ -3398,48 +3779,21 @@ function captainCancelTrip(req, params, body, auth) {
   if (!driverId || !authorizeDriverSelf(auth, driverId)) {
     return { status: 403, error: 'driver_token_required' };
   }
-  if (trip.status === 'boarded' && trip.driver_id === driverId) {
-    return { status: 409, error: 'trip_boarded', trip: publicTrip(trip) };
-  }
   if (trip.driver_id !== driverId ||
-      !['accepted', 'en_route', 'arrived'].includes(trip.status)) {
+      !['accepted', 'en_route', 'arrived', 'boarded'].includes(trip.status)) {
     return { status: 409, error: 'not_assigned_captain', trip: publicTrip(trip) };
   }
   const reason = cleanLongText(body.reason, 500);
   if (reason === null) return { status: 400, error: 'reason_invalid' };
   const cancelId = randomUUID();
-  const offered = JSON.parse(trip.offered_driver_ids || '[]');
-  if (!offered.includes(driverId)) offered.push(driverId);
   run(`INSERT INTO trip_captain_cancels (id, trip_id, driver_id, reason, from_status)
        VALUES (?,?,?,?,?)`, cancelId, trip.id, driverId, reason, trip.status);
-  const oldDriverId = trip.driver_id;
-  run(`UPDATE trips SET status='requested', driver_id=NULL,
-       current_offer_driver_id=NULL, offer_expires_at=NULL,
-       offer_status='captain_cancelled', offered_driver_ids=?,
-       captain_cancel_count=COALESCE(captain_cancel_count,0)+1,
-       quote_price=NULL, quote_status='', quote_driver_id=NULL,
-       quote_submitted_at=NULL, quote_responded_at=NULL, accepted_at=NULL,
-       fare=CASE WHEN kind='shipping' THEN NULL ELSE fare END,
-       updated_at=? WHERE id=?`,
-    JSON.stringify(offered), nowIso(), trip.id);
-  // A shared seat leaving this vehicle re-splits the remaining seats.
-  if (trip.kind === 'shared') refreshSharedGroup(oldDriverId);
+  run(`UPDATE trips SET captain_cancel_count=COALESCE(captain_cancel_count,0)+1
+       WHERE id=?`, trip.id);
+  const { trip: fresh } = cancelTripTerminal(getTrip(trip.id), 'driver', reason);
   const cancel = row('SELECT * FROM trip_captain_cancels WHERE id=?', cancelId);
-  // Rider first: instant WS event + push, before re-dispatch answers.
-  emitToTrip(trip.id, { type: 'trip.captain_cancelled', trip_id: trip.id,
-    captain_cancel: cancel, reason });
-  emitToAdmins({ type: 'trip.captain_cancelled', trip_id: trip.id,
-    captain_cancel: cancel, reason });
-  if (trip.rider_id) {
-    sendPush({ subjectRole: 'rider', subjectId: trip.rider_id, tripId: trip.id,
-      title: 'الكابتن اعتذر عن المشوار',
-      body: 'الكابتن لغى قبوله، وبندور لك على كابتن تاني دلوقتي من غير ما تطلب من جديد.' });
-  }
-  const { offered: redispatch, trip: fresh } = dispatchTrip(getTrip(trip.id));
-  broadcastTrip(fresh);
   return { trip: publicTrip(fresh), captain_cancel: cancel,
-    cancelled_by: 'driver', reason, redispatch,
-    offer: redispatch };
+    cancelled_by: 'driver', reason };
 }
 route('POST', '/api/v1/trips/:id/captain-cancel', captainCancelTrip);
 route('POST', '/api/v1/trips/:id/driver-cancel', captainCancelTrip);
@@ -3569,44 +3923,180 @@ route('POST', '/api/v1/trips/:id/confirmations', (req, params, body, auth) => {
   const trip = getTrip(params.id);
   if (!trip) return { status: 404, error: 'trip_not_found' };
   if (!tripParticipant(trip, auth)) return { status: 403, error: 'not_your_trip' };
-  // A merely-OFFERED captain is not a party to the trip yet: he must not
-  // pre-write a confirmation (first answer wins, so his 'completed: no'
-  // would block the rider's real answer with a 409 forever).
   if (auth && auth.role === 'driver' && auth.subjectId !== trip.driver_id) {
     return { status: 403, error: 'not_your_trip' };
   }
   if (!['loaded', 'delivered', 'boarded', 'completed'].includes(body.kind)) return { status: 400, error: 'bad_kind' };
   if (!['yes', 'no'].includes(body.answer)) return { status: 400, error: 'answer_must_be_yes_or_no' };
-  // The event must be reachable from the trip's real state: nobody
-  // confirms boarding/completion before it can have happened.
-  if (body.kind === 'boarded' &&
-      !['boarded', 'completed'].includes(trip.status)) {
-    return { status: 409, error: 'confirmation_too_early', trip: publicTrip(trip) };
+  const kind = body.kind === 'loaded' ? 'boarded'
+    : body.kind === 'delivered' ? 'completed' : body.kind;
+  const isAdmin = auth && auth.role === 'admin';
+  const isRider = auth && auth.role === 'rider' &&
+    trip.rider_id && auth.subjectId === trip.rider_id;
+  // The captain declares; he can never confirm his own declaration.
+  if (auth && auth.role === 'driver') {
+    return { status: 409, error: 'rider_confirmation_required',
+      message: 'التأكيد ده من الراكب، مش من الكابتن.',
+      trip: publicTrip(trip) };
   }
-  if (body.kind === 'completed' && trip.status !== 'completed') {
-    return { status: 409, error: 'confirmation_too_early', trip: publicTrip(trip) };
+  if (!isRider && !isAdmin &&
+      !(auth && auth.via === 'permissive-pilot')) {
+    return { status: 403, error: 'not_your_trip' };
   }
-  // 'completed' still accepts the rider's end-of-trip confirmation (the
-  // app asks after completion); cancelled/no_driver are truly ended.
   if (['cancelled', 'no_driver'].includes(trip.status)) {
     return { status: 409, error: 'trip_ended', trip: publicTrip(trip) };
   }
-  const existingConf = row('SELECT * FROM trip_confirmations WHERE trip_id=? AND kind=? AND answer=?',
-    trip.id, body.kind, body.answer);
-  if (existingConf) return { status: 200, confirmation: existingConf, idempotent: true };
-  const contradictory = row('SELECT * FROM trip_confirmations WHERE trip_id=? AND kind=?',
-    trip.id, body.kind);
-  if (contradictory) {
-    return { status: 409, error: 'confirmation_conflict', confirmation: contradictory };
+  const sync = trip.sync_state || '';
+  const ts = nowIso();
+  const reply = (confirmation, fresh, idempotent, status = 201) => {
+    const r = fresh.rider_id
+      ? row('SELECT * FROM riders WHERE id=?', fresh.rider_id) : null;
+    return { status, confirmation, trip: publicTrip(fresh),
+      idempotent: !!idempotent,
+      ...(r ? { free_trips: freeTripsView(r) } : {}) };
+  };
+  if (kind === 'boarded') {
+    if (trip.status === 'completed' ||
+        (trip.status === 'boarded' &&
+          ['in_progress','awaiting_rider_completion'].includes(sync))) {
+      if (body.answer === 'no') {
+        return { status: 409, error: 'confirmation_conflict',
+          trip: publicTrip(trip) };
+      }
+      const existing = row(`SELECT * FROM trip_confirmations
+        WHERE trip_id=? AND kind IN ('boarded','loaded') AND answer='yes'
+        ORDER BY created_at DESC`, trip.id);
+      return reply(existing || recordConfirmation(trip, body.kind, 'yes', auth),
+        trip, true, 200);
+    }
+    const questionOut = sync === 'awaiting_rider_boarded' &&
+      ['arrived','boarded'].includes(trip.status);
+    const riderPressed = sync === 'rider_boarded' && trip.status === 'arrived';
+    if (!questionOut && !riderPressed) {
+      return { status: 409, error: 'confirmation_too_early',
+        message: 'الكابتن لسه ما وصلش عندك.',
+        trip: publicTrip(trip) };
+    }
+    if (riderPressed && body.answer === 'yes') {
+      const existing = row(`SELECT * FROM trip_confirmations
+        WHERE trip_id=? AND kind IN ('boarded','loaded') AND answer='yes'
+        ORDER BY created_at DESC`, trip.id);
+      return reply(existing || recordConfirmation(trip, body.kind, 'yes', auth),
+        trip, true, 200);
+    }
+    const confirmation = recordConfirmation(trip, body.kind, body.answer, auth);
+    if (body.answer === 'yes' && trip.status === 'arrived') {
+      // Rider pressed «ركبت — ابدأ المشوار» first: recorded, but the
+      // trip still does not start until the captain declares boarded.
+      const flipped = run(`UPDATE trips SET sync_state='rider_boarded',
+          sync_awaiting_since=NULL, sync_alerted_at=NULL,
+          rider_boarded_at=?, updated_at=?
+        WHERE id=? AND status='arrived'
+          AND sync_state='awaiting_rider_boarded'`, ts, ts, trip.id);
+      const fresh = getTrip(trip.id);
+      if (flipped.changes) {
+        if (fresh.driver_id) sendPush({ subjectRole: 'driver',
+          subjectId: fresh.driver_id, tripId: fresh.id,
+          title: 'الراكب أكّد «ركبت»',
+          body: 'دوس «ركب» عشان المشوار يبدأ والاتجاهات تتفتح.' });
+        emitToTrip(fresh.id, { type: 'trip.confirmation',
+          trip_id: fresh.id, confirmation });
+        broadcastTrip(fresh);
+      }
+      return reply(confirmation, fresh, !flipped.changes,
+        flipped.changes ? 201 : 200);
+    }
+    if (body.answer === 'yes') {
+      const flipped = run(`UPDATE trips SET sync_state='in_progress',
+          sync_awaiting_since=NULL, sync_alerted_at=NULL,
+          rider_boarded_at=?,
+          trip_started_at=COALESCE(trip_started_at, ?), updated_at=?
+        WHERE id=? AND status='boarded'
+          AND sync_state='awaiting_rider_boarded'`, ts, ts, ts, trip.id);
+      const fresh = getTrip(trip.id);
+      if (flipped.changes) {
+        if (fresh.driver_id) sendPush({ subjectRole: 'driver',
+          subjectId: fresh.driver_id, tripId: fresh.id,
+          title: 'الراكب أكّد «ركبت»',
+          body: 'المشوار بدأ — الاتجاهات اتفتحت.' });
+        emitToTrip(fresh.id, { type: 'trip.confirmation',
+          trip_id: fresh.id, confirmation });
+        broadcastTrip(fresh);
+      }
+      return reply(confirmation, fresh, !flipped.changes,
+        flipped.changes ? 201 : 200);
+    }
+    // Rider says not boarded yet: question episode closes honestly,
+    // captain waits at pickup; a later «ركب» asks again as a new episode.
+    const flipped = run(`UPDATE trips SET status='arrived', sync_state='',
+        sync_awaiting_since=NULL, sync_alerted_at=NULL, updated_at=?
+      WHERE id=? AND status IN ('arrived','boarded')
+        AND sync_state IN ('awaiting_rider_boarded','rider_boarded')`,
+      ts, trip.id);
+    const fresh = getTrip(trip.id);
+    if (flipped.changes) {
+      if (fresh.driver_id) sendPush({ subjectRole: 'driver',
+        subjectId: fresh.driver_id, tripId: fresh.id,
+        title: 'الراكب لسه ما ركبش',
+        body: 'الراكب قال إنه لسه ما ركبش — استناه عند مكان الركوب.' });
+      emitToAdmins({ type: 'trip.confirmation_no', trip_id: fresh.id,
+        kind, confirmation, trip: publicTrip(fresh) });
+      emitToTrip(fresh.id, { type: 'trip.confirmation',
+        trip_id: fresh.id, confirmation });
+      broadcastTrip(fresh);
+    }
+    return reply(confirmation, fresh, !flipped.changes,
+      flipped.changes ? 201 : 200);
   }
-  const id = randomUUID();
-  run('INSERT INTO trip_confirmations (id, trip_id, kind, answer) VALUES (?,?,?,?)', id, trip.id, body.kind, body.answer);
-  const c = row('SELECT * FROM trip_confirmations WHERE id=?', id);
-  emitToTrip(trip.id, { type: 'trip.confirmation', trip_id: trip.id, confirmation: c });
-  if (body.answer === 'no') {
-    sendPush({ subjectRole: 'admin', subjectId: 'admin', tripId: trip.id, title: 'إجابة «لا» على تأكيد', body: `عملية ${trip.id}: ${body.kind} = لا` });
+  // kind === 'completed': rider «نزلت ودفعت» finalizes exactly once.
+  if (trip.status === 'completed') {
+    if (body.answer === 'no') {
+      return { status: 409, error: 'confirmation_conflict',
+        trip: publicTrip(trip) };
+    }
+    const existing = row(`SELECT * FROM trip_confirmations
+      WHERE trip_id=? AND kind IN ('completed','delivered') AND answer='yes'
+      ORDER BY created_at DESC`, trip.id);
+    return reply(existing || recordConfirmation(trip, body.kind, 'yes', auth),
+      trip, true, 200);
   }
-  return { status: 201, confirmation: c };
+  if (!(trip.status === 'boarded' &&
+        sync === 'awaiting_rider_completion')) {
+    return { status: 409, error: 'confirmation_too_early',
+      message: 'الكابتن لسه ما قالش إن المشوار انتهى.',
+      trip: publicTrip(trip) };
+  }
+  const confirmation = recordConfirmation(trip, body.kind, body.answer, auth);
+  if (body.answer === 'yes') {
+    const done = finalizeTripCompletion(trip, isAdmin ? 'admin' : 'rider');
+    emitToTrip(trip.id, { type: 'trip.confirmation',
+      trip_id: trip.id, confirmation });
+    return reply(confirmation, done.trip, done.idempotent,
+      done.idempotent ? 200 : 201);
+  }
+  // Rider says not done: trip continues, admin sees the dispute.
+  const flipped = run(`UPDATE trips SET sync_state='in_progress',
+      sync_awaiting_since=NULL, sync_alerted_at=NULL,
+      captain_ended_at=NULL, updated_at=?
+    WHERE id=? AND status='boarded'
+      AND sync_state='awaiting_rider_completion'`, ts, trip.id);
+  const fresh = getTrip(trip.id);
+  if (flipped.changes) {
+    if (fresh.driver_id) sendPush({ subjectRole: 'driver',
+      subjectId: fresh.driver_id, tripId: fresh.id,
+      title: 'الراكب قال لسه ما نزلش',
+      body: 'المشوار لسه شغال — كمّل لحد ما ينزل ويدفع.' });
+    emitToAdmins({ type: 'trip.confirmation_no', trip_id: fresh.id,
+      kind, confirmation, trip: publicTrip(fresh) });
+    sendPush({ subjectRole: 'admin', subjectId: 'admin', tripId: fresh.id,
+      title: 'الراكب قال لسه ما نزلش',
+      body: 'الكابتن قال انتهينا والراكب قال لسه — المشوار رجع شغال.' });
+    emitToTrip(fresh.id, { type: 'trip.confirmation',
+      trip_id: fresh.id, confirmation });
+    broadcastTrip(fresh);
+  }
+  return reply(confirmation, fresh, !flipped.changes,
+    flipped.changes ? 201 : 200);
 });
 // Chat receipts (Saleh): delivered = the other side's app got it, read =
 // opened it. Server-side truth: fetching messages (or subscribing to the
@@ -7036,6 +7526,11 @@ wss.on('connection', (ws, req) => {
            location_updated_at=?, updated_at=?
            WHERE id=? AND is_demo=0 AND status='approved'`,
         Number(msg.lat), Number(msg.lng), regionId, nowIso(), nowIso(), msg.driver_id);
+      run('UPDATE drivers SET location_accuracy=? WHERE id=?',
+        msg.accuracy == null ? null : Number(msg.accuracy), msg.driver_id);
+      try { noteCaptainProximity(msg.driver_id, Number(msg.lat),
+        Number(msg.lng),
+        msg.accuracy == null ? null : Number(msg.accuracy)); } catch {}
       emitToTrip(msg.trip_id, { type: 'trip.location', trip_id: msg.trip_id,
         lat: Number(msg.lat), lng: Number(msg.lng), driver_id: msg.driver_id });
     }
@@ -7086,7 +7581,7 @@ wss.on('connection', (ws, req) => {
 // dispatches on the first sweep after boot).
 sweepExpiredOffers();
 sweepScheduledTrips();
-setInterval(() => { sweepExpiredOffers(); sweepScheduledTrips(); },
+setInterval(() => { sweepExpiredOffers(); sweepScheduledTrips(); sweepAwaitingConfirmations(); sweepProximityArrivals(); },
   config.offerSweepMs).unref();
 // Rolling rating (recent trips) is the headline rating now: recompute
 // stored driver ratings once at boot so existing captains switch over

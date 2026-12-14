@@ -205,9 +205,12 @@ async function main() {
       trip.data.trip.current_offer_driver_id === capId, JSON.stringify(trip.data).slice(0, 200));
     const tid = trip.data.trip.id;
     await j('POST', `/api/v1/trips/${tid}/offer/respond`, { driver_id: capId, decision: 'accept' }, capH);
-    for (const st of ['en_route', 'arrived', 'boarded', 'completed']) {
+    for (const st of ['en_route', 'arrived', 'boarded']) {
       await j('POST', `/api/v1/trips/${tid}/progress`, { status: st }, capH);
     }
+    await j('POST', `/api/v1/trips/${tid}/confirmations`, { kind: 'boarded', answer: 'yes' }, rH3);
+    await j('POST', `/api/v1/trips/${tid}/progress`, { status: 'completed' }, capH);
+    await j('POST', `/api/v1/trips/${tid}/confirmations`, { kind: 'completed', answer: 'yes' }, rH3);
     const fare = trip.data.trip.fare;
     const earn = await j('GET', '/api/v1/drivers/me/earnings', undefined, capH);
     check('captain earnings from server (completed trip, cash)',

@@ -131,7 +131,10 @@ async function main() {
     check('rider delete blocked during accepted trip (409)',
       riderDelActive.status === 409 &&
       riderDelActive.data.error === 'active_trip_in_progress');
-    for (const s of ['en_route','arrived','boarded','completed']) await j('POST', `/api/v1/trips/${trip1.data.trip.id}/progress`, { status: s }, cap1.h);
+    for (const s of ['en_route','arrived','boarded']) await j('POST', `/api/v1/trips/${trip1.data.trip.id}/progress`, { status: s }, cap1.h);
+    await j('POST', `/api/v1/trips/${trip1.data.trip.id}/confirmations`, { kind: 'boarded', answer: 'yes' }, rider1.h);
+    await j('POST', `/api/v1/trips/${trip1.data.trip.id}/progress`, { status: 'completed' }, cap1.h);
+    await j('POST', `/api/v1/trips/${trip1.data.trip.id}/confirmations`, { kind: 'completed', answer: 'yes' }, rider1.h);
 
     // --- captain self-delete after trip ends: gone, anonymized, re-register fresh ---
     const delCap = await j('DELETE', '/api/v1/drivers/me', { id: cap2.id }, cap1.h);

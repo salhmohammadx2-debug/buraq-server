@@ -84,7 +84,10 @@ async function main() {
     const accept = await j('POST', `/api/v1/trips/${trip1.data.trip.id}/offer/respond`,
       { driver_id: cap1.id, decision: 'accept' }, cap1.h);
     check('captain accepts', accept.status === 200 && accept.data.trip.status === 'accepted');
-    for (const s of ['en_route','arrived','boarded','completed']) await j('POST', `/api/v1/trips/${trip1.data.trip.id}/progress`, { status: s }, cap1.h);
+    for (const s of ['en_route','arrived','boarded']) await j('POST', `/api/v1/trips/${trip1.data.trip.id}/progress`, { status: s }, cap1.h);
+    await j('POST', `/api/v1/trips/${trip1.data.trip.id}/confirmations`, { kind: 'boarded', answer: 'yes' }, rider1.h);
+    await j('POST', `/api/v1/trips/${trip1.data.trip.id}/progress`, { status: 'completed' }, cap1.h);
+    await j('POST', `/api/v1/trips/${trip1.data.trip.id}/confirmations`, { kind: 'completed', answer: 'yes' }, rider1.h);
 
     // --- admin-only + protected accounts ---
     const noAdmin = await j('POST', `/api/v1/admin/drivers/${cap1.id}/suspend`, {}, cap1.h);

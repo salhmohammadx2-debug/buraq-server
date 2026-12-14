@@ -74,15 +74,19 @@ async function main() {
     vehicle_type_key: 'tuk-tuk', from_name: 'قوص',
     from_lat: QUS.lat, from_lng: QUS.lng, to_name: 'المحطة',
     to_lat: QUS.lat + 0.01, to_lng: QUS.lng, distance_km: 2, ...extra });
-  async function complete(tripId, cap) {
+  async function complete(tripId, cap, riderH) {
     await j('POST', `/api/v1/trips/${tripId}/offer/respond`,
       { driver_id: cap.id, decision: 'accept' }, cap.h);
-    let last;
-    for (const s of ['en_route', 'arrived', 'boarded', 'completed']) {
-      last = await j('POST', `/api/v1/trips/${tripId}/progress`,
+    for (const s of ['en_route', 'arrived', 'boarded']) {
+      await j('POST', `/api/v1/trips/${tripId}/progress`,
         { status: s }, cap.h);
     }
-    return last;
+    await j('POST', `/api/v1/trips/${tripId}/confirmations`,
+      { kind: 'boarded', answer: 'yes' }, riderH);
+    await j('POST', `/api/v1/trips/${tripId}/progress`,
+      { status: 'completed' }, cap.h);
+    return j('POST', `/api/v1/trips/${tripId}/confirmations`,
+      { kind: 'completed', answer: 'yes' }, riderH);
   }
   try {
     const cap = await captain('android-id-orders-cap-01');
@@ -109,7 +113,7 @@ async function main() {
     check('toggle ON: free trip reserved, fare 0',
       free.data.trip.fare === 0 && free.data.trip.free_trip === 1 &&
       free.data.free_trips.remaining === 2);
-    await complete(free.data.trip.id, cap);
+    await complete(free.data.trip.id, cap, r1.h);
     const afterFree = await j('GET', '/api/v1/riders/me/status',
       undefined, r1.h);
     check('toggle ON completion consumes exactly one',
@@ -154,7 +158,7 @@ async function main() {
       reuseAfterCancel.status === 201 &&
       reuseAfterCancel.data.trip.coupon.status === 'reserved',
       JSON.stringify(reuseAfterCancel.data));
-    await complete(reuseAfterCancel.data.trip.id, cap);
+    await complete(reuseAfterCancel.data.trip.id, cap, r1.h);
     const doneTrip = await j('GET',
       `/api/v1/trips/${reuseAfterCancel.data.trip.id}`, undefined, r1.h);
     check('completion consumes the coupon (redeemed)',
@@ -255,7 +259,7 @@ async function main() {
     check('collection before completion refused',
       earlyCollect.status === 409 &&
       earlyCollect.data.error === 'trip_not_completed');
-    await complete(next2.data.trip.id, cap);
+    await complete(next2.data.trip.id, cap, r1.h);
     const stranger = await captain('android-id-orders-cap-02', 0.003);
     const wrongCap = await j('POST',
       `/api/v1/trips/${next2.data.trip.id}/penalty-collected`, {},
@@ -273,7 +277,7 @@ async function main() {
     const again = await j('POST',
       `/api/v1/trips/${next2.data.trip.id}/penalty-collected`, {}, cap.h);
     check('repeat confirmation is idempotent (no double credit)',
-      again.data.collected_egp === 0 &&
+      again.data.collected_egp === penaltyAmt && again.data.idempotent === true &&
       again.data.already_collected === true &&
       again.data.subscription_credit_balance_egp === penaltyAmt);
     const capStatus = await j('GET', '/api/v1/drivers/me/status',
@@ -365,7 +369,7 @@ async function main() {
     check('immediate penalty added to next trip',
       immNext.data.trip.penalty_egp ===
         immConfirmed.data.penalty.amount_egp);
-    await complete(immNext.data.trip.id, cap);
+    await complete(immNext.data.trip.id, cap, r3.h);
     const immCollect = await j('POST',
       `/api/v1/trips/${immNext.data.trip.id}/penalty-collected`, {}, cap.h);
     check('next captain collects immediate penalty, subscription credit',
@@ -419,7 +423,7 @@ async function main() {
       ledAttached.transaction_type === 'order' &&
       ledAttached.attached_trip_id === order.data.trip.id,
       JSON.stringify(ledAttached));
-    await complete(order.data.trip.id, motoCap);
+    await complete(order.data.trip.id, motoCap, rOrder.h);
     const orderCollect = await j('POST',
       `/api/v1/trips/${order.data.trip.id}/penalty-collected`, {},
       motoCap.h);
@@ -455,10 +459,16 @@ async function main() {
       shipAccept.data.trip.penalty_egp === 10 &&
       shipAccept.data.trip.amount_due_egp === 30,
       JSON.stringify(shipAccept.data.trip));
-    for (const st of ['en_route', 'arrived', 'boarded', 'completed']) {
+    for (const st of ['en_route', 'arrived', 'boarded']) {
       await j('POST', `/api/v1/trips/${ship.data.trip.id}/progress`,
         { status: st }, triCap.h);
     }
+    await j('POST', `/api/v1/trips/${ship.data.trip.id}/confirmations`,
+      { kind: 'loaded', answer: 'yes' }, rShip.h);
+    await j('POST', `/api/v1/trips/${ship.data.trip.id}/progress`,
+      { status: 'completed' }, triCap.h);
+    await j('POST', `/api/v1/trips/${ship.data.trip.id}/confirmations`,
+      { kind: 'delivered', answer: 'yes' }, rShip.h);
     const shipCollect = await j('POST',
       `/api/v1/trips/${ship.data.trip.id}/penalty-collected`, {},
       triCap.h);

@@ -567,12 +567,45 @@ From `no_driver`/`requested` only: starts a NEW search cycle (previously
 offered drivers may be offered again). While an offer is pending →
 `409 offer_pending`. → `{ trip, offer }`
 
-### `POST /api/v1/trips/:id/progress`
-Body: `{ status: "en_route" | "arrived" | "boarded" | "completed" }`
-→ `{ trip }` (each transition emits a WebSocket event + a stubbed push log entry).
+### `POST /api/v1/trips/:id/progress` — captain declarations + sync machine
+Body: `{ status: "en_route" | "arrived" | "boarded" | "completed",
+lat?, lng?, accuracy? }` → `{ trip, idempotent }`.
+**Arrival gate (Saleh):** `arrived`/`boarded` (pickup) and `completed`
+(destination) with GPS supplied require raw distance ≤ 30 m AND
+accuracy-aware effective distance `dist − min(accuracy, 10)` ≤ 25 m;
+accuracy worse than 50 m → `409 gps_too_weak`; farther →
+`409 too_far_from_target` (Arabic message + `distance_m`).
+**Sync:** captain `arrived` immediately asks the rider
+«لقد وصل عندك الكابتن، هل ركبت أم لا؟» once (`trip.boarded_question`
+WS + push, `sync_state:"awaiting_rider_boarded"`, `arrived_via:"captain"`).
+A captain physically inside the gate at pickup for 15 s without pressing
+(location updates + sweeper) gets the same question automatically with
+`arrived_via:"proximity"` (admin WS `trip.arrived_proximity`); leaving the
+radius resets the timer; the question is never duplicated per episode.
+Captain `boarded` is a declaration only: the trip does **not** start
+(`trip_started_at:null`, `directions_unlocked:false`,
+`fare_meter_started:false`) until the rider presses «ركبت — ابدأ المشوار»
+**and** the captain declared boarded, in either order
+(`sync_state:"rider_boarded"` while only the rider pressed, then
+`"in_progress"`). `completed` before that → `409 awaiting_rider_boarded`.
+Captain `completed` («انتهت») only moves to
+`sync_state:"awaiting_rider_completion"`; settlement (earnings,
+`trips_count`, coupon, free trip, penalty) happens exactly once when the
+rider confirms «نزلت ودفعت». Every repeat of a declaration/completion
+returns `200 { idempotent:true }` with the same result — hammering
+complete/collect never double-settles. A completed trip's offer pointer
+is cleared and it is never re-offered/re-shown; the captain is
+immediately dispatch-eligible for a new trip. Rider silence past
+5 min (boarded) / 10 min (completion) alerts admins
+(`trip.confirmation_timeout`, `confirmation_timed_out:true`) and never
+fakes a transition; an admin confirmation is the honest fallback.
 
 ### `POST /api/v1/trips/:id/cancel`
-Only the rider cancels. Body: `{}` → `{ trip }` with `status: "cancelled"`, `cancelled_by: "rider"`.
+Either side cancels: rider, assigned captain, or admin. Terminal on
+both apps instantly (WS `trip.cancelled` + push to both), no
+re-dispatch. Repeat cancel → `200 { idempotent:true }`; cancelling a
+completed trip → `409 trip_ended`. Rider penalty quote/confirmation
+rules are unchanged for rider cancels.
 
 ### `POST /api/v1/trips/:id/set-destination`
 Body: `{ to_name, to_lat, to_lng }` — used by the driver (voice requests) or admin.
@@ -581,10 +614,17 @@ shipping updates the cargo distance and invalidates a pending quote (the
 captain re-quotes; an accepted quote stays final).
 → `{ trip }`
 
-### `POST /api/v1/trips/:id/confirmations`
+### `POST /api/v1/trips/:id/confirmations` — rider routine confirmation
 Body: `{ kind: "loaded" | "delivered" | "boarded" | "completed", answer: "yes" | "no" }`
-→ `201 { confirmation }`. Confirmations never auto-complete anything; a `no`
-answer notifies the admin (stubbed push log).
+→ `201 { confirmation, trip, idempotent, free_trips? }`. Rider (or admin
+fallback) only: the captain can never confirm his own declaration
+(`409 rider_confirmation_required`); confirming before the captain's
+declaration/question → `409 confirmation_too_early`. `boarded:yes` after
+the arrived question records «ركبت» (starts the trip once the captain
+also declared boarded); `boarded:no` closes the question episode and the
+captain waits at pickup. `completed:yes` while awaiting completion
+finalizes exactly once; `completed:no` returns the trip to
+`in_progress` and alerts admins. Repeats are idempotent `200`.
 
 ### `GET /api/v1/trips/:id/messages` → `{ messages: [] }`
 ### `POST /api/v1/trips/:id/messages`
@@ -1300,15 +1340,16 @@ max 5 rapid retries, then it stays down and `status` reports
 ## Suggestions (Saleh approved): captain-cancel, receipts, scheduled, weekly, SOS, rolling rating
 
 ### 1. `POST /api/v1/trips/:id/captain-cancel` (alias `driver-cancel`) — captain token
-The ASSIGNED captain (`accepted`/`en_route`/`arrived`) cancels his acceptance
-with optional `{ reason }`. The rider's trip does **not** die: the cancel is
-recorded (`trip_captain_cancels`, `trip.captain_cancel_count`), the captain is
-excluded from this search cycle, the rider is notified instantly (WS
-`trip.captain_cancelled` + push), and the trip re-dispatches sequentially to
-the next captain (or ends honestly `no_driver`). →
-`{ trip, captain_cancel, cancelled_by:'driver', reason, redispatch, offer }`.
-Boarded → `409 trip_boarded`; not the assigned captain →
-`409 not_assigned_captain` (a merely-offered captain uses offer/respond reject).
+The ASSIGNED captain (`accepted`/`en_route`/`arrived`/`boarded`) cancels
+with optional `{ reason }`. Cancel by either side instantly cancels on
+both (Saleh sync rule): the cancel is recorded
+(`trip_captain_cancels`, `trip.captain_cancel_count`), the trip is
+terminally `cancelled` with `cancelled_by:'driver'`, coupon/free-trip/
+attached penalties are released, both sides get WS `trip.cancelled` +
+push, and there is **no re-dispatch** of the same trip. →
+`{ trip, captain_cancel, cancelled_by:'driver', reason }`.
+Not the assigned captain → `409 not_assigned_captain` (a merely-offered
+captain uses offer/respond reject).
 
 ### 2. Chat delivered/read receipts
 Every message carries `delivered_at`, `read_at`, `receipt_by_role/id` and a

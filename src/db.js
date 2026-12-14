@@ -1252,6 +1252,32 @@ db.exec(`UPDATE trips SET penalty_egp = COALESCE(penalty_egp, 0);
          UPDATE drivers SET subscription_credit_egp =
            COALESCE(subscription_credit_egp, 0);`);
 
+// ---------- captain/rider sync state machine (Saleh) ----------
+// Captain declares arrived/boarded/ended; the rider confirms
+// «ركبت» / «نزلت ودفعت». sync_state: '' | awaiting_rider_boarded |
+// in_progress | awaiting_rider_completion. Legacy boarded rows keep
+// '' and are treated as already-started, never stuck awaiting.
+addColumnIfMissing('trips', 'sync_state', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('trips', 'sync_awaiting_since', 'TEXT');
+addColumnIfMissing('trips', 'sync_alerted_at', 'TEXT');
+addColumnIfMissing('trips', 'rider_boarded_at', 'TEXT');
+addColumnIfMissing('trips', 'captain_ended_at', 'TEXT');
+addColumnIfMissing('trips', 'rider_completed_at', 'TEXT');
+addColumnIfMissing('trip_confirmations', 'answer_by_role',
+  "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('trip_confirmations', 'answer_by_id', 'TEXT');
+// Arrived question (Saleh): captain «وصلت» asks the rider immediately;
+// 15 s physically at pickup without pressing asks the same question
+// automatically (arrived_via='proximity', admin-visible). The trip
+// itself starts (trip_started_at, directions, fare meter) only after
+// the rider presses «ركبت — ابدأ المشوار» AND the captain declares
+// boarded, in either order.
+addColumnIfMissing('trips', 'arrived_via', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('trips', 'arrived_question_at', 'TEXT');
+addColumnIfMissing('trips', 'proximity_since', 'TEXT');
+addColumnIfMissing('trips', 'trip_started_at', 'TEXT');
+addColumnIfMissing('drivers', 'location_accuracy', 'REAL');
+
 // ---------- real photos (Saleh): image bytes as DB BLOBs ----------
 // Personal / vehicle / document / vehicle-change photos uploaded by the
 // rider/captain himself (src/photos.js). Stored under a random UUID id —

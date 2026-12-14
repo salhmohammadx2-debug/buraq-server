@@ -97,7 +97,10 @@ async function main() {
         accepted = await j('POST', `/api/v1/trips/${trip.id}/offer/respond`,
           { driver_id: cap.id, decision: 'accept' }, cap.h);
         if (complete && accepted.data.trip?.driver_id) {
-          for (const s of ['en_route','arrived','boarded','completed']) await j('POST', `/api/v1/trips/${trip.id}/progress`, { status: s }, cap.h);
+          for (const s of ['en_route','arrived','boarded']) await j('POST', `/api/v1/trips/${trip.id}/progress`, { status: s }, cap.h);
+          await j('POST', `/api/v1/trips/${trip.id}/confirmations`, { kind: 'boarded', answer: 'yes' }, r.h);
+          await j('POST', `/api/v1/trips/${trip.id}/progress`, { status: 'completed' }, cap.h);
+          await j('POST', `/api/v1/trips/${trip.id}/confirmations`, { kind: 'completed', answer: 'yes' }, r.h);
         }
       }
       return { create: t, trip, offeredTo, accepted };
